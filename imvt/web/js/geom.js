@@ -179,8 +179,8 @@ function representativeLane(kind, lanes) {
 function pointOnArm(arm, s, offset) {
   return [arm.u[0] * s + arm.p[0] * offset, arm.u[1] * s + arm.p[1] * offset];
 }
-const entryOffset = (arm, i) => MEDIAN_HALF + (arm.nEntry - i - 0.5) * arm.laneWidth;
-const exitOffset = (arm, i) => -(MEDIAN_HALF + (arm.nExit - i - 0.5) * arm.laneWidth);
+const entryOffset = (arm, i) => arm.mh + (arm.nEntry - i - 0.5) * arm.laneWidth;
+const exitOffset = (arm, i) => -(arm.mh + (arm.nExit - i - 0.5) * arm.laneWidth);
 
 /** Intersection of arm i's +p kerb line with arm j's -p kerb line: { si, sj } or null. */
 function kerbCorner(ai, aj) {
@@ -204,8 +204,11 @@ function buildArms(scenario, roundabout) {
     const w = a.lane_width_m;
     const nEntry = a.exit_only ? 0 : a.lanes;
     const nExit = a.exit_lanes;
-    const kerbOffset = MEDIAN_HALF + Math.max(nEntry, nExit, 1) * w;
-    return { id: a.id, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset,
+    const medianW = Math.max(0, Math.min(30, Number(a.median_m) || 0));
+    const mh = Math.max(MEDIAN_HALF, medianW / 2);   // half the central gap (painted line or kerbed median)
+    const len = Math.max(40, Math.min(400, Number(a.length_m) || ARM_LENGTH));
+    const kerbOffset = mh + Math.max(nEntry, nExit, 1) * w;
+    return { id: a.id, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
              freeLeftFlag: !!a.free_left && !roundabout, stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
   });
   // stop-line distance: clear of the neighbouring road's kerb at both corners
@@ -221,7 +224,7 @@ function buildArms(scenario, roundabout) {
       ai.kerbClear = Math.max(ai.kerbClear, c.si + t); aj.kerbClearLeft = Math.max(aj.kerbClearLeft, c.sj + t);
     }
   }
-  const rOuter = roundabout ? Math.max(5, scenario.control.inscribed_diameter_m / 2) : 0;
+  const rOuter = roundabout ? Math.max(5, (scenario.control.inscribed_diameter_m || 40) / 2) : 0;
   for (const a of arms) {
     a.stopDist = roundabout ? rOuter + 5 : Math.min(60, a.stopDist);
     const D = a.stopDist;
@@ -229,17 +232,33 @@ function buildArms(scenario, roundabout) {
       const o = entryOffset(a, i);
       a.entry.push({
         index: i, width: a.laneWidth,
-        centre: [pointOnArm(a, D + ARM_LENGTH, o), pointOnArm(a, D, o)],
+        centre: [pointOnArm(a, D + a.len, o), pointOnArm(a, D, o)],
         stopLine: [pointOnArm(a, D, o - a.laneWidth / 2), pointOnArm(a, D, o + a.laneWidth / 2)],
       });
     }
     for (let i = 0; i < a.nExit; i++) {
       const o = exitOffset(a, i);
-      a.exit.push({ index: i, width: a.laneWidth, centre: [pointOnArm(a, D, o), pointOnArm(a, D + ARM_LENGTH, o)] });
+      a.exit.push({ index: i, width: a.laneWidth, centre: [pointOnArm(a, D, o), pointOnArm(a, D + a.len, o)] });
     }
     a.mouth = [pointOnArm(a, D, -a.kerbOffset), pointOnArm(a, D, a.kerbOffset)];
+    if (a.medianW > 0) a.median = medianPolygon(a, D);
   }
   return arms;
+}
+
+/** Kerbed median island of an arm: straight sides from the far end to the junction mouth, rounded (semicircular) nose at the mouth. */
+function medianPolygon(a, D) {
+  const hw = Math.min(a.medianW / 2, a.mh);
+  const r = hw;
+  const far = D + a.len;
+  const pts = [pointOnArm(a, far, -hw), pointOnArm(a, far, hw), pointOnArm(a, D + r, hw)];
+  const steps = 10;
+  for (let i = 1; i < steps; i++) {
+    const t = (i / steps) * Math.PI;                 // sweep +hw -> -hw around the nose
+    pts.push(pointOnArm(a, D + r - r * Math.sin(t), hw * Math.cos(t)));
+  }
+  pts.push(pointOnArm(a, D + r, -hw));
+  return pts;
 }
 
 function junctionPolygon(arms, roundabout, rOuter, corners) {
@@ -277,13 +296,13 @@ function slipPath(ai, aj, laneIdx, exitIdx) {
   const exOff = exitOffset(aj, exitIdx);
   const slipOffJ = exOff - (w + GAP);
   const Di = ai.stopDist, Dj = aj.stopDist;
-  const start = pointOnArm(ai, Di + ARM_LENGTH, off0);
-  const A = pointOnArm(ai, Di + 44, off0);
+  const start = pointOnArm(ai, Di + ai.len, off0);
+  const A = pointOnArm(ai, Di + Math.min(44, ai.len - 4), off0);
   const B = pointOnArm(ai, Di + 24, slipOffI);
   const C = pointOnArm(aj, Dj + 24, slipOffJ);
   const C2 = pointOnArm(aj, Dj + 34, slipOffJ);
-  const C3 = pointOnArm(aj, Dj + 58, exOff);
-  const end = pointOnArm(aj, Dj + ARM_LENGTH, exOff);
+  const C3 = pointOnArm(aj, Dj + Math.min(58, aj.len - 3), exOff);
+  const end = pointOnArm(aj, Dj + aj.len, exOff);
   const din = mul(ai.u, -1);
   const taper = bezier3(A, add(A, mul(din, 10)), sub(B, mul(din, 10)), B);
   const k = Math.max(4, dist(B, C) * 0.4);
@@ -305,10 +324,10 @@ function slipPath(ai, aj, laneIdx, exitIdx) {
 function normalPath(ai, aj, laneIdx, exitIdx, turn) {
   const D = ai.stopDist;
   const oe = entryOffset(ai, laneIdx);
-  const start = pointOnArm(ai, D + ARM_LENGTH, oe);
+  const start = pointOnArm(ai, D + ai.len, oe);
   const E = pointOnArm(ai, D, oe);
   const X = pointOnArm(aj, aj.stopDist, exitOffset(aj, exitIdx));
-  const end = pointOnArm(aj, aj.stopDist + ARM_LENGTH, exitOffset(aj, exitIdx));
+  const end = pointOnArm(aj, aj.stopDist + aj.len, exitOffset(aj, exitIdx));
   const chord = dist(E, X);
   const k = turn === "u_turn" ? Math.max(chord * 0.5 + 3, 6) : Math.max(chord * 0.38, 3);
   const curve = bezier3(E, add(E, mul(ai.u, -k)), sub(X, mul(aj.u, k)), X);
@@ -320,10 +339,10 @@ function roundaboutPath(ai, aj, laneIdx, exitIdx, rc) {
   const D = ai.stopDist;
   const oe = entryOffset(ai, laneIdx);
   const ox = -exitOffset(aj, exitIdx);
-  const start = pointOnArm(ai, D + ARM_LENGTH, oe);
+  const start = pointOnArm(ai, D + ai.len, oe);
   const E = pointOnArm(ai, D, oe);
   const X = pointOnArm(aj, aj.stopDist, exitOffset(aj, exitIdx));
-  const end = pointOnArm(aj, aj.stopDist + ARM_LENGTH, exitOffset(aj, exitIdx));
+  const end = pointOnArm(aj, aj.stopDist + aj.len, exitOffset(aj, exitIdx));
   const bi = ai.bearing * DEG, bj = aj.bearing * DEG;
   const phiIn = bi + Math.asin(Math.min(0.9, oe / rc));
   const phiOut = bj - Math.asin(Math.min(0.9, ox / rc));
@@ -517,8 +536,8 @@ export function buildGeometry(scenario) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   const grow = (pt) => { minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]); minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]); };
   for (const a of arms) {
-    grow(pointOnArm(a, a.stopDist + ARM_LENGTH, a.kerbOffset));
-    grow(pointOnArm(a, a.stopDist + ARM_LENGTH, -a.kerbOffset));
+    grow(pointOnArm(a, a.stopDist + a.len, a.kerbOffset));
+    grow(pointOnArm(a, a.stopDist + a.len, -a.kerbOffset));
   }
   for (const pt of polygon) grow(pt);
   if (!arms.length) { minX = minY = -20; maxX = maxY = 20; }
@@ -526,7 +545,7 @@ export function buildGeometry(scenario) {
   const outArms = arms.map((a) => ({
     id: a.id, bearing: a.bearing, name: a.name, entry: a.entry, exit: a.exit,
     kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft,
-    stopDist: a.stopDist, laneWidth: a.laneWidth, u: a.u, p: a.p,
+    stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),
   }));
   return {

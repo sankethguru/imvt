@@ -5,17 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>IMVT - Infrastructure Modeller for Vehicular Traffic</title>
-  <meta name="description" content="Compare baseline and proposed junction designs: delay, v/c, queues and level of service.">
+  <meta name="description" content="Design a junction on the map and watch the traffic move. Compare Design A and Design B: queues, delay, v/c and level of service.">
   <link rel="icon" type="image/svg+xml" href="/static/img/icon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/static/img/icon-32.png">
   <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="/static/css/map-editor.css">
 </head>
 <body>
-  <a class="skip" href="#editor-panel">Skip to editor</a>
+  <a class="skip" href="#workspace">Skip to the map</a>
   <header class="app-header">
-    <img src="/static/img/icon.svg" alt="" width="40" height="40" class="logo">
+    <img src="/static/img/icon.svg" alt="" width="36" height="36" class="logo">
     <div class="titles">
       <h1>IMVT</h1>
       <p>Infrastructure Modeller for Vehicular Traffic</p>
@@ -29,58 +30,110 @@
     </div>
   </header>
 
+  <div class="pane-tags" hidden><div class="pane-tag" id="tag-baseline"><span class="dot a"></span><span class="t">Design A</span></div><div class="pane-tag" id="tag-proposed"><span class="dot b"></span><span class="t">Design B</span></div></div>
+
   <div id="status" class="status" role="status" aria-live="polite" hidden></div>
 
   <main class="layout">
-    <div class="layout-top">
-    <section id="map-panel" class="panel" aria-label="Map and junction finder">
-      <form id="locate-form" class="row" autocomplete="off">
-        <label for="locate-input" class="sr-only">Google or Apple Maps link, or latitude and longitude</label>
-        <input id="locate-input" type="text" placeholder="Paste Google/Apple Maps link or lat,lon">
-        <button type="submit" id="locate-btn">Locate</button>
-      </form>
-      <div id="map" role="application" aria-label="Map. Click to drop a pin at the junction."></div>
-      <p id="pin-info" class="hint">No pin yet. Click the map, or paste a link above.</p>
-      <div class="row wrap">
+    <section id="workspace" class="workspace" aria-label="Junction workspace">
+      <div class="ws-find">
+        <form id="locate-form" class="locate" autocomplete="off">
+          <label for="locate-input" class="sr-only">Google or Apple Maps link, or latitude and longitude</label>
+          <input id="locate-input" type="text" placeholder="Paste a Google/Apple Maps link or lat,lon">
+          <button type="submit" id="locate-btn">Locate</button>
+        </form>
         <button type="button" id="find-btn" class="primary" disabled>Find junction</button>
+        <span class="sep" aria-hidden="true"></span>
         <button type="button" id="blank3-btn">Blank 3-arm</button>
         <button type="button" id="blank4-btn">Blank 4-arm</button>
       </div>
-      <div class="row wrap">
-        <button type="button" id="export-btn">Export JSON</button>
-        <button type="button" id="import-btn">Import JSON</button>
+      <div id="candidates" class="candidates" hidden></div>
+
+      <div class="ws-bar">
+        <div class="tabs design-tabs" role="tablist" aria-label="Design">
+          <button type="button" role="tab" id="tab-baseline" aria-controls="editor" aria-selected="true" data-tab="baseline"><span class="dot a"></span>Design A</button>
+          <button type="button" role="tab" id="tab-proposed" aria-controls="editor" aria-selected="false" tabindex="-1" data-tab="proposed"><span class="dot b"></span>Design B</button>
+        </div>
+        <button type="button" id="copy-btn" class="ghost small" title="Replace Design B with a copy of Design A">Copy A &rarr; B</button>
+        <label class="switch" title="Show Design A and Design B side by side on one clock">
+          <input type="checkbox" id="split-toggle"><span class="track" aria-hidden="true"></span><span>Split view</span>
+        </label>
+        <a id="est-badge" class="badge-est" href="#volumes" hidden title="Traffic volumes are estimates until you enter counted values">Estimated volumes<span class="go">enter counts</span></a>
+        <span class="grow"></span>
+        <span class="sim-clock" id="sim-clock" aria-live="off">0:00</span>
+      </div>
+
+      <div class="ws-maps" id="ws-maps" data-split="0">
+        <figure class="ws-pane" id="pane-baseline" data-design="baseline">
+          <div class="map-wrap">
+            <div id="map" class="map" role="application" aria-label="Map of the junction. Vehicles animate on the road drawing."></div>
+            <div class="empty-hint" id="empty-hint">Click the map to drop a pin, then <b>Find junction</b>, or start from a blank template.</div>
+            <div class="simbar" id="simbar" role="group" aria-label="Simulation controls">
+              <button type="button" id="play-btn" class="play" aria-label="Pause simulation" title="Play / pause (space)"></button>
+              <div class="seg" role="group" aria-label="Simulation speed">
+                <button type="button" data-speed="1">1&times;</button><button type="button" data-speed="2">2&times;</button><button type="button" data-speed="5">5&times;</button><button type="button" data-speed="10">10&times;</button>
+              </div>
+              <button type="button" id="tune-btn" class="tune" aria-expanded="false" aria-controls="tune-panel" title="Demand, two-wheelers, road opacity">Tune</button>
+              <div class="tune-panel" id="tune-panel">
+                <label>Demand <input type="range" id="demand-range" min="0.25" max="2" step="0.05" value="1"><b id="demand-val">1.00&times;</b></label>
+                <label>Two-wheelers <input type="range" id="tw-range" min="0" max="80" step="1" value="55"><b id="tw-val">55%</b></label>
+                <label>Roads <input type="range" id="opacity-range" min="0.35" max="1" step="0.05" value="0.85"><b id="opacity-val">85%</b></label>
+              </div>
+            </div>
+          </div>
+          <div class="metric-strip" id="metrics-baseline" aria-label="Design A live metrics"></div>
+        </figure>
+        <figure class="ws-pane" id="pane-proposed" data-design="proposed" hidden>
+          <div class="map-wrap">
+            <div id="map-b" class="map" role="application" aria-label="Map of Design B. Vehicles animate on the road drawing."></div>
+          </div>
+          <div class="metric-strip" id="metrics-proposed" aria-label="Design B live metrics"></div>
+        </figure>
+      </div>
+
+      <div class="hl-row">
+        <div id="headline" class="headline" role="status" aria-live="polite" hidden></div>
+        <button type="button" id="compare-btn" class="primary" disabled title="Run the analytic engine on both designs and open the numbers below">Compare Design A vs B</button>
+      </div>
+
+      <div class="ws-foot">
+        <button type="button" id="export-btn" class="small ghost">Export JSON</button>
+        <button type="button" id="import-btn" class="small ghost">Import JSON</button>
         <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
-        <button type="button" id="reset-btn" class="ghost">Clear saved data</button>
-      </div>
-      <details class="how">
-        <summary>How it works and limitations</summary>
-        <p>IMVT gives a <strong>planning-level estimate</strong>. It combines the Highway Capacity Manual delay
-          formulas, Webster signal timing and IRC width-based saturation flows, with traffic counted left-hand (India).</p>
-        <ul>
-          <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey.</li>
-          <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
-          <li>It does not model pedestrians, parking, bus stops, spillback between junctions or detailed driver behaviour.</li>
-          <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
-        </ul>
-      </details>
-    </section>
-
-    <section id="editor-panel" class="panel" aria-label="Scenario editor">
-      <div class="tabs" role="tablist" aria-label="Scenario">
-        <button type="button" role="tab" id="tab-baseline" aria-controls="editor" aria-selected="true" data-tab="baseline">Baseline</button>
-        <button type="button" role="tab" id="tab-proposed" aria-controls="editor" aria-selected="false" tabindex="-1" data-tab="proposed">Proposed</button>
-        <button type="button" id="copy-btn" class="ghost" title="Replace Proposed with a copy of Baseline">Copy baseline &rarr; proposed</button>
-      </div>
-      <div id="editor" role="tabpanel" aria-labelledby="tab-baseline">
-        <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
-      </div>
-      <div class="row">
-        <button type="button" id="compare-btn" class="primary big" disabled>Compare baseline vs proposed</button>
+        <button type="button" id="reset-btn" class="small ghost">Clear saved data</button>
+        <span id="pin-info" class="hint pin-info">No pin yet. Click the map, or paste a link.</span>
+        <details class="how">
+          <summary>How it works and limitations</summary>
+          <p>IMVT gives a <strong>planning-level estimate</strong>. It combines the Highway Capacity Manual delay
+            formulas, Webster signal timing and IRC width-based saturation flows, with traffic counted left-hand (India).
+            The animation is a microsimulation of the same scenario, drawn to scale on the map.</p>
+          <ul>
+            <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey. Volumes marked <em>estimated</em> are typical values for the road class.</li>
+            <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
+            <li>It does not model pedestrians, parking, bus stops, spillback between junctions or detailed driver behaviour.</li>
+            <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
+          </ul>
+        </details>
       </div>
     </section>
-    </div>
 
-    <section id="results" class="panel wide" aria-label="Results" aria-live="polite" hidden></section>
+    <details id="numbers" class="collapse">
+      <summary><span class="ttl">Numbers (analytic engine)</span><span class="sub">delay, v/c and level of service for both designs</span></summary>
+      <div class="collapse-body">
+        <p class="hint">Press <b>Compare Design A vs B</b> under the map to run the analytic engine (HCM delay, Webster timing, IRC saturation flow) on both designs.</p>
+        <section id="results" class="results" aria-label="Results" aria-live="polite" hidden></section>
+      </div>
+    </details>
+
+    <details id="advanced" class="collapse">
+      <summary><span class="ttl">Advanced table editor</span><span class="sub">lanes, volumes, signal phases and vehicle mix as tables</span></summary>
+      <div class="collapse-body">
+        <p class="hint" id="editing-label">Editing Design A. Changes here update the map and simulation.</p>
+        <div id="editor" role="tabpanel" aria-labelledby="tab-baseline">
+          <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="app-footer">

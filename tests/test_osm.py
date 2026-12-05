@@ -97,7 +97,7 @@ def test_oneway_outbound_arm_is_exit_only():
     assert arms["E"].exit_lanes == 2
     assert not arms["N"].exit_only
     assert not any(m.from_approach == "E" for m in sc.movements)
-    assert [p.name for p in sc.control.phases] == ["N approach", "S approach", "W approach"]
+    assert sc.control.type == "uncontrolled" and sc.control.phases == []  # no traffic_signals node
     # exit-only arm is still a valid destination
     assert any(m.from_approach == "W" and m.turn == "through" for m in sc.movements)
 
@@ -237,8 +237,16 @@ def test_default_scenario_structure(fixture):
         if destination(probe, a.id, t) is not None
     }
     assert {(m.from_approach, m.turn) for m in sc.movements} == expected
-    assert all(m.volume_vph == 0 and m.allowed and not m.grade_separated for m in sc.movements)
+    assert all(m.allowed and not m.grade_separated for m in sc.movements)
+    assert all(m.volume_vph > 0 and m.volume_source == "estimated" for m in sc.movements)
     assert not any(m.turn == "u_turn" for m in sc.movements)
+    # no traffic_signals node in these fixtures: uncontrolled, no phases
+    assert sc.control.type == "uncontrolled"
+    assert sc.control.phases == []
+
+
+def test_signalised_fixture_gets_split_phases():
+    sc = osm.extract_junction(load("signals_4way"), LAT0, LON0)
     live = [a for a in sc.approaches if not a.exit_only]
     assert sc.control.type == "signal"
     assert len(sc.control.phases) == len(live)
@@ -275,6 +283,128 @@ def test_blank_junction_default_and_invalid():
     assert len(osm.blank_junction().approaches) == 4
     with pytest.raises(ValueError):
         osm.blank_junction(2)
+
+
+def test_blank_junction_estimated_secondary_volumes():
+    sc = osm.blank_junction(4)
+    # 2 entry lanes x 450 veh/h per lane (secondary), split 60/20/20
+    assert all(m.volume_source == "estimated" for m in sc.movements)
+    for m in sc.movements:
+        expected = {"through": 540.0, "left": 180.0, "right": 180.0}[m.turn]
+        assert m.volume_vph == pytest.approx(expected)
+    assert sc.control.type == "signal"
+    assert len(sc.control.phases) == 4
+
+
+# ------------------------------------------------------------------ estimated volumes
+
+
+def _approach_total(sc, aid: str) -> float:
+    return sum(m.volume_vph for m in sc.movements if m.from_approach == aid)
+
+
+@pytest.mark.parametrize(("highway", "vph"), list(osm.LANE_VPH_BY_CLASS.items()))
+def test_estimated_volumes_per_class(highway, vph):
+    doc = load("cross_4way")
+    for el in doc["elements"]:
+        # only the two road ways; the footway must stay non-drivable
+        if el["type"] == "way" and el["tags"]["highway"] in ("primary", "secondary"):
+            el["tags"] = {"highway": highway, "name": el["tags"].get("name", ""), "lanes": "4", "oneway": "no"}
+    sc = osm.extract_junction(doc, LAT0, LON0)
+    assert len(sc.approaches) == 4
+    # cross_4way has 4 lanes two-way: 2 entry lanes per arm
+    for a in sc.approaches:
+        assert _approach_total(sc, a.id) == pytest.approx(2 * vph)
+    through = [m for m in sc.movements if m.turn == "through"]
+    left = [m for m in sc.movements if m.turn == "left"]
+    assert all(m.volume_vph == pytest.approx(1.2 * vph) for m in through)
+    assert all(m.volume_vph == pytest.approx(0.4 * vph) for m in left)
+
+
+def test_link_class_uses_parent_volume():
+    assert osm._lane_vph("primary_link") == osm._lane_vph("primary") == 600
+    assert osm._lane_vph("residential") == 150
+    assert osm._lane_vph("unknown_thing") == osm.DEFAULT_LANE_VPH
+
+
+def test_missing_turns_renormalise_split():
+    sc = osm.extract_junction(load("t_junction"), LAT0, LON0)
+    # N stem has no through movement: left and right share the whole approach 50/50
+    n_left = next(m for m in sc.movements if (m.from_approach, m.turn) == ("N", "left"))
+    n_right = next(m for m in sc.movements if (m.from_approach, m.turn) == ("N", "right"))
+    assert n_left.volume_vph == pytest.approx(75)  # 1 lane x 150 veh/h
+    assert n_right.volume_vph == pytest.approx(75)
+
+
+# ------------------------------------------------------------------ medians
+
+
+def test_divided_fixtures_have_median():
+    arterial = by_id(osm.extract_junction(load("divided_arterial"), LAT0, LON0))
+    # carriageways 20 m apart; half-widths (2+3) lanes x 3.5 / 2 = 8.75 m
+    assert arterial["N"].median_m == pytest.approx(11.2, abs=0.1)
+    assert arterial["S"].median_m == pytest.approx(11.2, abs=0.1)
+    assert arterial["E"].median_m == 0  # Brigade Road is a single way
+    wide = by_id(osm.extract_junction(load("wide_divided"), LAT0, LON0))
+    assert wide["N"].median_m > 0 and wide["S"].median_m > 0
+    assert wide["E"].median_m == 0 and wide["W"].median_m == 0
+
+
+def test_undivided_fixture_has_no_median():
+    sc = osm.extract_junction(load("cross_4way"), LAT0, LON0)
+    assert all(a.median_m == 0 for a in sc.approaches)
+
+
+def test_divider_tag_numeric_sets_median():
+    doc = load("cross_4way")
+    for el in doc["elements"]:
+        if el["type"] == "way" and el["id"] == 1001:
+            el["tags"]["divider"] = "3"
+    arms = by_id(osm.extract_junction(doc, LAT0, LON0))
+    assert arms["N"].median_m == 3 and arms["S"].median_m == 3
+    assert arms["E"].median_m == 0 and arms["W"].median_m == 0
+
+
+def test_divider_tag_is_clamped_to_30():
+    doc = load("cross_4way")
+    for el in doc["elements"]:
+        if el["type"] == "way" and el["id"] == 1001:
+            el["tags"]["divider"] = "45 m"
+    assert by_id(osm.extract_junction(doc, LAT0, LON0))["N"].median_m == 30
+
+
+def test_dual_carriageway_flag_without_geometry_uses_default():
+    doc = load("cross_4way")
+    for el in doc["elements"]:
+        if el["type"] == "way" and el["id"] == 1001:
+            el["tags"]["dual_carriageway"] = "yes"
+    assert by_id(osm.extract_junction(doc, LAT0, LON0))["N"].median_m == osm.DEFAULT_DIVIDER_M
+
+
+def test_dual_carriageway_flag_does_not_override_geometry():
+    doc = load("divided_arterial")
+    for el in doc["elements"]:
+        if el["type"] == "way":
+            el["tags"]["dual_carriageway"] = "yes"
+    assert by_id(osm.extract_junction(doc, LAT0, LON0))["N"].median_m == pytest.approx(11.2, abs=0.1)
+
+
+def test_divider_no_tag_suppresses_geometry():
+    doc = load("divided_arterial")
+    for el in doc["elements"]:
+        if el["type"] == "way":
+            el["tags"]["divider"] = "no"
+    arms = by_id(osm.extract_junction(doc, LAT0, LON0))
+    assert arms["N"].median_m == 0 and arms["S"].median_m == 0
+
+
+def test_pair_further_than_40m_is_not_a_dual_carriageway():
+    near = osm._Arm(bearing=0, inbound=2, outbound=0, name="", rank=0, way=1, target=(12.9716, 77.5946))
+    far = osm._Arm(bearing=0, inbound=3, outbound=0, name="", rank=0, way=2, target=(12.9716, 77.5946 + 50 / 108500))
+    centre = (12.9716, 77.5946)
+    assert osm._geometric_median([near, far], 0.0, centre) == 0
+    far.target = (12.9716, 77.5946 + 20 / 108500)  # ~20 m apart, 2 + 3 lanes
+    assert osm._geometric_median([near, far], 0.0, centre) == pytest.approx(20 - 5 * 3.5 / 2, abs=0.2)
 
 
 # ------------------------------------------------------------------ review fixes
@@ -322,3 +452,79 @@ def test_roundabout_fixture():
     assert len(sc.movements) == 12
     assert sc.lat == pytest.approx(LAT0, abs=1e-5)
     assert sc.junction_name == "Spoke 0 × Spoke 180" or sc.junction_name.startswith("Spoke")
+
+
+# ------------------------------------------------------------------ candidate junctions
+
+
+def _copies(doc: dict, n: int, spacing_m: float) -> dict:
+    """``n`` copies of a fixture laid out north along a line, ids offset so they do not clash."""
+    out = {"elements": []}
+    for k in range(n):
+        dlat = k * spacing_m / M_PER_DEG_LAT
+        off = 10000 * (k + 1)
+        for el in doc["elements"]:
+            el = json.loads(json.dumps(el))
+            el["id"] = el["id"] + off
+            if el["type"] == "node":
+                el["lat"] = el["lat"] + dlat
+            else:
+                el["nodes"] = [n_id + off for n_id in el["nodes"]]
+            out["elements"].append(el)
+    return out
+
+
+def test_list_junctions_two_junctions_sorted_by_distance():
+    doc = load("two_junctions")
+    found = osm.list_junctions(doc, LAT0, LON0, radius_m=400)
+    assert [c.name for c in found] == ["Hosur Road × First Cross", "Hosur Road × Second Cross"]
+    assert found[0].distance_m < found[1].distance_m
+    assert all(c.arms == 4 for c in found)
+    assert found[0].lat == pytest.approx(LAT0, abs=2e-6)
+
+
+def test_list_junctions_radius_filters():
+    doc = load("two_junctions")
+    found = osm.list_junctions(doc, LAT0, LON0, radius_m=150)
+    assert [c.name for c in found] == ["Hosur Road × First Cross"]
+
+
+def test_list_junctions_empty_when_none():
+    assert osm.list_junctions(load("no_junction"), LAT0, LON0) == []
+    assert osm.list_junctions({"elements": []}, LAT0, LON0) == []
+
+
+def test_list_junctions_limit_is_five_by_default():
+    doc = _copies(load("cross_4way"), 7, 200.0)
+    found = osm.list_junctions(doc, LAT0, LON0, radius_m=2000)
+    assert len(found) == 5
+    assert osm.JUNCTION_OPTIONS_LIMIT == 5
+    dists = [c.distance_m for c in found]
+    assert dists == sorted(dists)
+    assert dists[0] == pytest.approx(0, abs=1) and dists[-1] == pytest.approx(800, abs=2)
+
+
+def test_list_junctions_centre_matches_extract():
+    doc = load("two_junctions")
+    lat2 = LAT0 + 300 / M_PER_DEG_LAT
+    found = osm.list_junctions(doc, LAT0, LON0, radius_m=400)
+    second = osm.extract_junction(doc, lat2, LON0)
+    assert found[1].lat == pytest.approx(second.lat, abs=1e-9)
+    assert found[1].lon == pytest.approx(second.lon, abs=1e-9)
+
+
+# ------------------------------------------------------------------ new fields are plain data
+
+
+def test_new_fields_round_trip_through_analytic_engine(tmp_path, capsys):
+    from imvt.cli import main
+    from imvt.models import Results
+
+    sc = osm.extract_junction(load("divided_arterial"), LAT0, LON0)
+    sc.movements[0].volume_source = "counted"
+    sc.movements[0].volume_vph = 480
+    path = tmp_path / "scenario.json"
+    path.write_text(sc.model_dump_json(), encoding="utf-8")
+    assert main(["evaluate", str(path), "--json"]) == 0
+    results = Results.model_validate_json(capsys.readouterr().out)
+    assert results.throughput_vph > 0

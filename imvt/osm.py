@@ -1,9 +1,10 @@
 """OpenStreetMap (Overpass) fetch and junction extraction.
 
 ``extract_junction`` turns a raw Overpass JSON document into a
-:class:`imvt.models.Scenario`.  The algorithm is deliberately simple and is
-documented in SPEC.md; known limitations are listed in the docstring of
-:func:`extract_junction`.
+:class:`imvt.models.Scenario`.  ``list_junctions`` returns the nearby
+candidate junctions so a caller can offer alternatives.  The algorithm is
+deliberately simple and is documented in docs/methodology.md; known
+limitations are listed in the docstring of :func:`extract_junction`.
 """
 
 from __future__ import annotations
@@ -17,16 +18,37 @@ import httpx
 
 from imvt import __version__
 from imvt.engine.geometry import destination
-from imvt.models import Approach, Control, Movement, MovementRef, Scenario, SignalPhase
+from imvt.models import Approach, Control, ControlType, Movement, MovementRef, Scenario, SignalPhase
 
 OVERPASS_URL = os.environ.get("IMVT_OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 
 EARTH_RADIUS_M = 6371000.0
+_M_PER_DEG_LAT = math.pi * EARTH_RADIUS_M / 180.0
 CLUSTER_RADIUS_M = 30.0
 ARM_REACH_M = 50.0  # arm bearing is measured to the point this far along the way
 CLUSTER_MAX_FROM_SEED_M = 60.0
 MAX_SELECT_DISTANCE_M = 80.0
 MERGE_BEARING_DEG = 25.0
+LANE_WIDTH_M = 3.5  # OSM rarely tags lane width; matches Approach.lane_width_m default
+DUAL_CARRIAGEWAY_MAX_M = 40.0  # two one-way ways further apart than this are not one divided road
+MAX_MEDIAN_M = 30.0
+DEFAULT_DIVIDER_M = 3.0  # median width when a divider tag says "yes" but the geometry gives none
+JUNCTION_OPTIONS_LIMIT = 5
+
+# Estimated default volumes (veh/h per entry lane) by highway class. Placeholders, not counts.
+LANE_VPH_BY_CLASS: dict[str, float] = {
+    "motorway": 700,
+    "trunk": 700,
+    "primary": 600,
+    "secondary": 450,
+    "tertiary": 300,
+    "residential": 150,
+    "unclassified": 150,
+    "living_street": 150,
+}
+DEFAULT_LANE_VPH = 450.0  # secondary; used for blank templates and unknown classes
+# Share of an approach's flow by turn, renormalised over the turns that exist.
+ESTIMATED_TURN_SPLIT: dict[str, float] = {"through": 0.6, "left": 0.2, "right": 0.2}
 
 # Drivable classes (service/track are intentionally excluded: driveways add noise).
 _BASE_CLASSES = (
@@ -176,6 +198,27 @@ def _directional_lanes(tags: dict, ow: int) -> tuple[int, int]:
     return fwd, bwd
 
 
+def _lane_vph(highway: str) -> float:
+    """Estimated veh/h per entry lane for a highway class; ``*_link`` uses its parent class."""
+    base = highway[: -len("_link")] if highway.endswith("_link") else highway
+    return LANE_VPH_BY_CLASS.get(base, DEFAULT_LANE_VPH)
+
+
+def _divider_tag(value: str) -> tuple[str, float]:
+    """Interpret a ``divider`` / ``dual_carriageway`` tag as (kind, width_m).
+
+    kind is ``"no"`` (explicitly none), ``"width"`` (a numeric width in metres),
+    or ``"flag"`` (present but unquantified, e.g. ``yes``).
+    """
+    v = value.strip().lower()
+    if v in ("no", "none", "0", "false"):
+        return "no", 0.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:m|metres?|meters?)?", v)
+    if m:
+        return "width", float(m.group(1))
+    return "flag", DEFAULT_DIVIDER_M
+
+
 # --------------------------------------------------------------------------- extraction
 
 
@@ -186,9 +229,83 @@ class _Arm:
     outbound: int
     name: str
     rank: int
+    highway: str = ""
+    way: int = -1
+    target: tuple[float, float] | None = None
+    divider_tag: str = ""
+    median_m: float = 0.0
 
 
-def _merge_arms(arms: list[_Arm]) -> list[_Arm]:
+@dataclass
+class _Network:
+    coords: dict[int, tuple[float, float]]
+    ways: list[tuple[list[int], dict]]
+    candidates: list[int]
+    signal_nodes: list[int]
+
+
+@dataclass
+class JunctionCandidate:
+    """One junction returned by :func:`list_junctions`."""
+
+    lat: float
+    lon: float
+    arms: int
+    name: str
+    distance_m: float
+
+
+def _geometric_median(group: list[_Arm], bearing: float, centre: tuple[float, float]) -> float:
+    """Median width from a pair of one-way ways roughly parallel and within 40 m of each other.
+
+    Each carriageway is located by its point ~50 m along the way (``target``) and
+    projected onto the arm axis. The gap is the lateral separation minus half the
+    width of each carriageway (lanes x 3.5 m / 2), clamped to 0-30 m. Returns 0
+    when no such pair exists.
+    """
+    located = [a for a in group if a.target is not None and a.way >= 0]
+    lat0, lon0 = centre
+    b = math.radians(bearing)
+
+    def lateral(a: _Arm) -> float:
+        lat, lon = a.target  # type: ignore[misc]
+        x = (lon - lon0) * _M_PER_DEG_LAT * math.cos(math.radians(lat0))
+        y = (lat - lat0) * _M_PER_DEG_LAT
+        return x * math.cos(b) - y * math.sin(b)
+
+    pairs = []
+    for i, p in enumerate(located):
+        for q in located[i + 1 :]:
+            if p.way == q.way:
+                continue
+            sep = abs(lateral(p) - lateral(q))
+            if 0 < sep <= DUAL_CARRIAGEWAY_MAX_M:
+                pairs.append((sep, p, q))
+    if not pairs:
+        return 0.0
+    sep, p, q = max(pairs, key=lambda t: t[0])
+    lanes = p.inbound + p.outbound + q.inbound + q.outbound
+    gap = sep - lanes * LANE_WIDTH_M / 2.0
+    return round(min(MAX_MEDIAN_M, max(0.0, gap)), 1)
+
+
+def _median_for_group(group: list[_Arm], bearing: float, centre: tuple[float, float]) -> float:
+    """Explicit tags win over geometry; a bare ``yes`` tag falls back to a 3 m default."""
+    kinds = [_divider_tag(a.divider_tag) for a in group if a.divider_tag]
+    if any(kind == "no" for kind, _ in kinds):
+        return 0.0
+    for kind, width in kinds:
+        if kind == "width":
+            return min(MAX_MEDIAN_M, max(0.0, width))
+    geometric = _geometric_median(group, bearing, centre)
+    if geometric > 0:
+        return geometric
+    if any(kind == "flag" for kind, _ in kinds):
+        return DEFAULT_DIVIDER_M
+    return 0.0
+
+
+def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> list[_Arm]:
     arms = sorted(arms, key=lambda a: a.bearing)
     groups: list[list[_Arm]] = []
     for arm in arms:
@@ -205,45 +322,30 @@ def _merge_arms(arms: list[_Arm]) -> list[_Arm]:
     for g in groups:
         best = min(g, key=lambda a: (a.rank, not a.name, a.name))
         named = best.name or next((a.name for a in g if a.name), "")
+        bearing = _circular_mean([a.bearing for a in g])
         merged.append(
             _Arm(
-                bearing=_circular_mean([a.bearing for a in g]),
+                bearing=bearing,
                 inbound=sum(a.inbound for a in g),
                 outbound=sum(a.outbound for a in g),
                 name=named,
                 rank=best.rank,
+                highway=best.highway,
+                median_m=_median_for_group(g, bearing, centre),
             )
         )
     return sorted(merged, key=lambda a: a.bearing)
 
 
-def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
-    """Build a Scenario from Overpass JSON for the junction nearest ``(lat, lon)``.
-
-    Raises ``LookupError`` if no node with three or more drivable arms exists
-    or the nearest one is more than 80 m from the point.
-
-    Candidates within 30 m of any cluster member (chained, at most 60 m from
-    the nearest candidate, the "seed") form one junction. Arm bearing is the
-    direction from the cluster node where the way leaves the junction to the
-    point ~50 m along that way (or the way's end), which limits lateral error
-    on divided roads and kinked approaches. If a roundabout way touches the
-    cluster, ``control.type`` is ``"roundabout"`` (ring nodes are part of the
-    junction; the inscribed diameter is estimated from them) and only the
-    spokes become arms. The returned ``lat``/``lon`` are the cluster centroid
-    (centroid of the ring for roundabouts), not the query point.
-
-    Known limitations: roundabout ring ways are not turned into arms (only
-    their spokes are); ``service`` roads are ignored; turn lanes, restrictions
-    and slip lanes are not read; lane counts for odd two-way totals are
-    rounded up per direction; bearings use the first node >= 15 m along the
-    way, so strongly curved approaches are approximated.
-    """
+def _parse_network(osm: dict) -> _Network:
     elements = osm.get("elements", []) if isinstance(osm, dict) else []
     coords: dict[int, tuple[float, float]] = {}
+    signal_nodes: list[int] = []
     for el in elements:
         if el.get("type") == "node" and "lat" in el and "lon" in el:
             coords[el["id"]] = (float(el["lat"]), float(el["lon"]))
+            if (el.get("tags") or {}).get("highway") == "traffic_signals":
+                signal_nodes.append(el["id"])
 
     ways: list[tuple[list[int], dict]] = []
     for el in elements:
@@ -263,27 +365,30 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
                 if 0 <= j < len(ids) and ids[j] != nid:
                     neighbours.setdefault(nid, set()).add(ids[j])
     candidates = [n for n, nb in neighbours.items() if len(nb) >= 3]
-    if not candidates:
-        raise LookupError("no junction found near this location")
+    return _Network(coords=coords, ways=ways, candidates=candidates, signal_nodes=signal_nodes)
 
-    def dist_to_point(n: int) -> float:
-        return haversine_m(lat, lon, *coords[n])
 
-    nearest = min(candidates, key=lambda n: (dist_to_point(n), n))
-    if dist_to_point(nearest) > MAX_SELECT_DISTANCE_M:
-        raise LookupError("no junction within 80 m of the point")
-    cluster = {nearest}
-    queue = [nearest]
+def _grow_cluster(net: _Network, seed: int) -> set[int]:
+    """Candidates within 30 m of any member, chained, at most 60 m from the seed."""
+    coords = net.coords
+    cluster = {seed}
+    queue = [seed]
     while queue:
         cur = queue.pop()
-        for n in candidates:
+        for n in net.candidates:
             if (
                 n not in cluster
                 and haversine_m(*coords[cur], *coords[n]) <= CLUSTER_RADIUS_M
-                and haversine_m(*coords[nearest], *coords[n]) <= CLUSTER_MAX_FROM_SEED_M
+                and haversine_m(*coords[seed], *coords[n]) <= CLUSTER_MAX_FROM_SEED_M
             ):
                 cluster.add(n)
                 queue.append(n)
+    return cluster
+
+
+def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
+    """Turn one cluster of candidate nodes into a Scenario. Raises LookupError below 3 arms."""
+    coords, ways = net.coords, net.ways
 
     ring_nodes: set[int] = set()
     ring_lanes: int | None = None
@@ -296,13 +401,15 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
     c_lon = sum(coords[n][1] for n in centre_nodes) / len(centre_nodes)
 
     raw: list[_Arm] = []
-    for ids, tags in ways:
+    for way_idx, (ids, tags) in enumerate(ways):
         if tags.get("junction") in ("roundabout", "circular"):
             continue
         ow = _oneway(tags)
         fwd, bwd = _directional_lanes(tags, ow)
-        rank = _RANK[tags["highway"]]
+        highway = tags["highway"]
+        rank = _RANK[highway]
         name = str(tags.get("name") or tags.get("ref") or "")
+        divider_tag = str(tags.get("divider") or tags.get("dual_carriageway") or "")
         for i, nid in enumerate(ids):
             if nid not in cluster:
                 continue
@@ -314,9 +421,21 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
                 if haversine_m(o_lat, o_lon, *target) < 1.0:
                     continue
                 out_l, in_l = (fwd, bwd) if step == 1 else (bwd, fwd)
-                raw.append(_Arm(bearing_deg(o_lat, o_lon, *target), in_l, out_l, name, rank))
+                raw.append(
+                    _Arm(
+                        bearing=bearing_deg(o_lat, o_lon, *target),
+                        inbound=in_l,
+                        outbound=out_l,
+                        name=name,
+                        rank=rank,
+                        highway=highway,
+                        way=way_idx,
+                        target=target,
+                        divider_tag=divider_tag,
+                    )
+                )
 
-    arms = _merge_arms(raw)
+    arms = _merge_arms(raw, (c_lat, c_lon))
     if len(arms) < 3:
         raise LookupError("no junction found near this location")
 
@@ -330,9 +449,21 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
                 lanes=min(8, arm.inbound),
                 exit_lanes=min(8, arm.outbound),
                 exit_only=arm.inbound == 0,
+                median_m=round(arm.median_m, 1),
             )
         )
-    sc = default_scenario(approaches, lat=c_lat, lon=c_lon, junction_name=_junction_name(arms))
+    lane_vph = {ap.id: _lane_vph(arm.highway) for ap, arm in zip(approaches, arms, strict=True)}
+    has_signals = any(
+        haversine_m(*coords[s], *coords[c]) <= CLUSTER_RADIUS_M for s in net.signal_nodes for c in cluster
+    )
+    sc = default_scenario(
+        approaches,
+        lat=c_lat,
+        lon=c_lon,
+        junction_name=_junction_name(arms),
+        lane_vph=lane_vph,
+        control_type="signal" if has_signals else "uncontrolled",
+    )
     if ring_nodes:
         radius = sum(haversine_m(c_lat, c_lon, *coords[n]) for n in ring_nodes) / len(ring_nodes)
         control = Control(type="roundabout", inscribed_diameter_m=min(200.0, max(10.0, round(2 * radius, 1))))
@@ -340,6 +471,88 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
             control.circulating_lanes = min(4, max(1, ring_lanes))
         sc = sc.model_copy(update={"control": control})
     return sc
+
+
+def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
+    """Build a Scenario from Overpass JSON for the junction nearest ``(lat, lon)``.
+
+    Raises ``LookupError`` if no node with three or more drivable arms exists
+    or the nearest one is more than 80 m from the point.
+
+    Candidates within 30 m of any cluster member (chained, at most 60 m from
+    the nearest candidate, the "seed") form one junction. Arm bearing is the
+    direction from the cluster node where the way leaves the junction to the
+    point ~50 m along that way (or the way's end), which limits lateral error
+    on divided roads and kinked approaches. If a roundabout way touches the
+    cluster, ``control.type`` is ``"roundabout"`` (ring nodes are part of the
+    junction; the inscribed diameter is estimated from them) and only the
+    spokes become arms. Otherwise the control is ``"signal"`` when a
+    ``highway=traffic_signals`` node lies within 30 m of the cluster, else
+    ``"uncontrolled"``. The returned ``lat``/``lon`` are the cluster centroid
+    (centroid of the ring for roundabouts), not the query point.
+
+    Movements get estimated volumes (``volume_source="estimated"``): veh/h per
+    entry lane by highway class, split 60/20/20 through/left/right and
+    renormalised over the movements that exist. Dual carriageways (two one-way
+    ways within 40 m, or a ``divider``/``dual_carriageway`` tag) get an
+    estimated ``median_m``.
+
+    Known limitations: roundabout ring ways are not turned into arms (only
+    their spokes are); ``service`` roads are ignored; turn lanes, restrictions
+    and slip lanes are not read; lane counts for odd two-way totals are
+    rounded up per direction; bearings use the first node >= 15 m along the
+    way, so strongly curved approaches are approximated; median widths assume
+    3.5 m lanes.
+    """
+    net = _parse_network(osm)
+    if not net.candidates:
+        raise LookupError("no junction found near this location")
+
+    def dist_to_point(n: int) -> float:
+        return haversine_m(lat, lon, *net.coords[n])
+
+    nearest = min(net.candidates, key=lambda n: (dist_to_point(n), n))
+    if dist_to_point(nearest) > MAX_SELECT_DISTANCE_M:
+        raise LookupError("no junction within 80 m of the point")
+    return _build_junction(net, _grow_cluster(net, nearest))
+
+
+def list_junctions(
+    osm: dict, lat: float, lon: float, radius_m: float = 150.0, limit: int = JUNCTION_OPTIONS_LIMIT
+) -> list[JunctionCandidate]:
+    """Every junction (3+ arms) whose seed node lies within ``radius_m`` of the point.
+
+    Uses the same clustering as :func:`extract_junction`. Sorted by distance from
+    the point to the junction centre, at most ``limit`` entries. An empty list
+    means no junction was found.
+    """
+    net = _parse_network(osm)
+    seeds = sorted(
+        (n for n in net.candidates if haversine_m(lat, lon, *net.coords[n]) <= radius_m),
+        key=lambda n: (haversine_m(lat, lon, *net.coords[n]), n),
+    )
+    taken: set[int] = set()
+    found: list[JunctionCandidate] = []
+    for seed in seeds:
+        if seed in taken:
+            continue
+        cluster = _grow_cluster(net, seed)
+        taken |= cluster
+        try:
+            sc = _build_junction(net, cluster)
+        except LookupError:
+            continue
+        found.append(
+            JunctionCandidate(
+                lat=sc.lat or 0.0,
+                lon=sc.lon or 0.0,
+                arms=len(sc.approaches),
+                name=sc.junction_name,
+                distance_m=round(haversine_m(lat, lon, sc.lat or 0.0, sc.lon or 0.0), 1),
+            )
+        )
+    found.sort(key=lambda c: c.distance_m)
+    return found[:limit]
 
 
 def _walk(
@@ -385,20 +598,42 @@ def default_scenario(
     lat: float | None = None,
     lon: float | None = None,
     junction_name: str = "",
+    lane_vph: dict[str, float] | None = None,
+    control_type: ControlType = "signal",
 ) -> Scenario:
-    """Zero-volume movements for every approach/turn with a destination, split-phase signal."""
+    """Every approach/turn with a destination gets an estimated volume.
+
+    ``lane_vph`` maps approach id to veh/h per entry lane (default 450, secondary).
+    Each approach's total is that rate times its entry lanes, split 60/20/20
+    through/left/right over the turns that exist. ``control_type="signal"`` gives
+    a split-phase signal (one phase per approach, 30 s green); ``"uncontrolled"``
+    gives no phases.
+    """
     probe = Scenario(approaches=approaches)
     movements: list[Movement] = []
     phases: list[SignalPhase] = []
     for a in approaches:
         if a.exit_only:
             continue
+        turns = [t for t in ("left", "through", "right") if destination(probe, a.id, t) is not None]
+        total = (lane_vph or {}).get(a.id, DEFAULT_LANE_VPH) * a.lanes
+        weight = sum(ESTIMATED_TURN_SPLIT[t] for t in turns)
         refs = []
-        for turn in ("left", "through", "right"):
-            if destination(probe, a.id, turn) is not None:
-                movements.append(Movement(from_approach=a.id, turn=turn, volume_vph=0, allowed=True))
-                refs.append(MovementRef(from_approach=a.id, turn=turn))
+        for turn in turns:
+            vol = total * ESTIMATED_TURN_SPLIT[turn] / weight if weight else 0.0
+            movements.append(
+                Movement(
+                    from_approach=a.id,
+                    turn=turn,
+                    volume_vph=vol,
+                    allowed=True,
+                    volume_source="estimated",
+                )
+            )
+            refs.append(MovementRef(from_approach=a.id, turn=turn))
         phases.append(SignalPhase(name=f"{a.id} approach", green_s=30, movements=refs))
+    if control_type != "signal":
+        phases = []
     return Scenario(
         name=name,
         junction_name=junction_name,
@@ -406,12 +641,15 @@ def default_scenario(
         lon=lon,
         approaches=approaches,
         movements=movements,
-        control=Control(type="signal", phases=phases),
+        control=Control(type=control_type, phases=phases),
     )
 
 
 def blank_junction(arms: int = 4) -> Scenario:
-    """Template: 3 arms = T (N, E, W), 4 = N/E/S/W, 5 = N, E, SE, SW, W (72 degree spacing)."""
+    """Template: 3 arms = T (N, E, W), 4 = N/E/S/W, 5 = N, E, SE, SW, W (72 degree spacing).
+
+    Two entry lanes per arm, secondary-class estimated volumes, signal control.
+    """
     if arms == 3:
         bearings = [0.0, 90.0, 270.0]
     elif arms == 4:

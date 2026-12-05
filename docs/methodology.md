@@ -13,6 +13,22 @@ before relying on absolute numbers.
   A movement with no destination arm is skipped with a warning. Disallowed movements are
   removed; allowed zero-volume movements are reported with v/c 0, delay 0, LOS A.
 
+## Estimated volumes (placeholder, not counts)
+When a junction is imported from OpenStreetMap, or a blank template is created, no traffic counts
+exist. IMVT fills every movement with an **estimated** volume so the model runs and animates at once.
+Each movement is marked `volume_source: "estimated"`, and the UI shows an "Estimated volumes" badge
+until counts are entered (`volume_source: "counted"`).
+
+- Veh/h per entry lane by highway class: trunk and motorway 700, primary 600, secondary 450,
+  tertiary 300, residential, unclassified and living street 150. `*_link` ways use their parent
+  class. Unknown classes and blank templates use 450 (secondary).
+- An approach's total is that rate times its entry lanes. It is split 60% through, 20% left and
+  20% right, renormalised over the movements that exist (a T-stem with left and right gets 50/50).
+- These numbers are a **placeholder** chosen for illustration. They are not measured, not
+  calibrated to Bangalore or any other city, and ignore peaks, time of day, and the vehicle mix.
+  Replace them with counts before using any absolute delay, queue or throughput figure, and
+  compare designs only on the same volumes.
+
 ## Saturation flow and lane sharing
 - Per-lane saturation flow `S = 525 x lane_width_m` PCU/h (IRC:SP:41 width-based; about 1840 at 3.5 m).
 - Turn factors: through 1.0, left 0.90, right 0.85, u-turn 0.70.

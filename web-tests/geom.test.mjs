@@ -184,3 +184,51 @@ test("bounds enclose arms", () => {
     assert.ok(x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY);
   }
 });
+
+test("median_m: inbound lanes offset by half the median, island polygon with rounded nose", () => {
+  const s = four();
+  s.approaches[0].median_m = 6; // N
+  const g = buildGeometry(s);
+  const N = arm(g, "N"), E = arm(g, "E");
+  assert.ok(N.entry.every((l) => l.centre[1][0] >= 3), "N entry lanes start at x>=3");
+  assert.ok(Math.abs(N.entry[1].centre[1][0] - (3 + 1.75)) < 1e-9);
+  assert.ok(N.exit.every((l) => l.centre[0][0] <= -3));
+  assert.ok(N.kerbOffset >= 3 + 2 * 3.5 - 1e-9);
+  assert.ok(Array.isArray(N.median) && N.median.length > 8, "island polygon");
+  assert.equal(E.median, null);
+  const xs = N.median.map((p) => p[0]), ys = N.median.map((p) => p[1]);
+  assert.ok(Math.max(...xs) <= 3 + 1e-9 && Math.min(...xs) >= -3 - 1e-9);
+  assert.ok(Math.min(...ys) > N.stopDist - 1e-9, "nose does not cross the stop line");
+  assert.ok(Math.abs(Math.min(...ys) - N.stopDist) < 1e-6, "nose tip at the mouth");
+  // rounded: width narrows near the tip
+  const nearTip = N.median.filter((p) => p[1] < N.stopDist + 0.3);
+  assert.ok(nearTip.every((p) => Math.abs(p[0]) < 3));
+  assert.ok(g.movements.length === 12);
+  for (const m of g.movements) for (let i = 1; i < m.path.length; i++) assert.ok(Math.hypot(m.path[i][0] - m.path[i - 1][0], m.path[i][1] - m.path[i - 1][1]) <= 1.0001);
+});
+
+test("median_m: 0 keeps the painted gap, small values never shrink it", () => {
+  const s = four();
+  s.approaches[0].median_m = 1;
+  const g = buildGeometry(s);
+  assert.ok(Math.abs(arm(g, "N").entry[1].centre[1][0] - (0.75 + 1.75)) < 1e-9);
+  assert.equal(arm(buildGeometry(four()), "N").median, null);
+});
+
+test("length_m is respected for lanes, paths and bounds", () => {
+  const s = four();
+  s.approaches[0].length_m = 200;
+  s.approaches[2].length_m = 60;
+  const g = buildGeometry(s);
+  const N = arm(g, "N"), S = arm(g, "S");
+  const along = (a, pt) => pt[0] * a.u[0] + pt[1] * a.u[1];
+  assert.ok(Math.abs(along(N, N.entry[0].centre[0]) - (N.stopDist + 200)) < 1e-6);
+  assert.ok(Math.abs(along(S, S.exit[0].centre[1]) - (S.stopDist + 60)) < 1e-6);
+  assert.equal(N.length, 200);
+  assert.equal(S.length, 60);
+  const start = mv(g, "N:through").path[0];
+  assert.ok(start[1] > N.stopDist + 199);
+  assert.ok(g.bounds.maxY >= N.stopDist + 199);
+  // default stays 120
+  assert.equal(arm(buildGeometry(four()), "E").length, 120);
+});

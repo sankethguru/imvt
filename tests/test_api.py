@@ -115,9 +115,37 @@ def test_static_files_mounted(monkeypatch, tmp_path):
 
 def test_health_ok(client, monkeypatch):
     _fake_sumo(monkeypatch, False)
+    monkeypatch.delenv("IMVT_IMAGERY_URL", raising=False)
     resp = client.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "version": __version__, "sumo": False}
+    assert resp.json() == {
+        "status": "ok",
+        "version": __version__,
+        "sumo": False,
+        "imagery_url": api.DEFAULT_IMAGERY_URL,
+    }
+
+
+def test_health_imagery_url_default_is_esri(client, monkeypatch):
+    monkeypatch.delenv("IMVT_IMAGERY_URL", raising=False)
+    url = client.get("/api/health").json()["imagery_url"]
+    assert url == "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+
+
+def test_health_imagery_url_from_env(client, monkeypatch):
+    monkeypatch.setenv("IMVT_IMAGERY_URL", "https://tiles.example.org/{z}/{x}/{y}.png")
+    assert client.get("/api/health").json()["imagery_url"] == "https://tiles.example.org/{z}/{x}/{y}.png"
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " off "])
+def test_health_imagery_url_off_is_null(client, monkeypatch, value):
+    monkeypatch.setenv("IMVT_IMAGERY_URL", value)
+    assert client.get("/api/health").json()["imagery_url"] is None
+
+
+def test_health_imagery_url_empty_env_uses_default(client, monkeypatch):
+    monkeypatch.setenv("IMVT_IMAGERY_URL", "  ")
+    assert client.get("/api/health").json()["imagery_url"] == api.DEFAULT_IMAGERY_URL
 
 
 def test_health_reports_sumo_available(client, monkeypatch):
@@ -548,3 +576,85 @@ def test_compare_rejects_oversized_proposed(client, monkeypatch):
     assert resp.status_code == 422
     assert resp.json()["detail"].startswith("proposed:")
     assert called == []
+
+
+# --- junctions (candidates) ------------------------------------------------------------
+
+
+def _fixture(name: str) -> dict:
+    import json
+    from pathlib import Path
+
+    return json.loads((Path(__file__).parent / "fixtures" / f"{name}.json").read_text())
+
+
+def test_junctions_returns_candidates_nearest_first(client, monkeypatch):
+    calls = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        calls.append(radius_m)
+        return _fixture("two_junctions")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/junctions", params={"lat": 12.9716, "lon": 77.5946, "radius_m": 400})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert calls == [400]
+    assert [b["name"] for b in body] == ["Hosur Road × First Cross", "Hosur Road × Second Cross"]
+    assert body[0]["distance_m"] < body[1]["distance_m"]
+    assert set(body[0]) == {"lat", "lon", "arms", "name", "distance_m"}
+    assert body[0]["arms"] == 4
+
+
+def test_junctions_default_radius_150_and_empty_list(client, monkeypatch):
+    calls = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        calls.append(radius_m)
+        return _fixture("no_junction")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/junctions", params={"lat": 1.0, "lon": 2.0})
+    assert resp.status_code == 200
+    assert resp.json() == []
+    assert calls == [150]
+
+
+def test_junctions_limited_to_five(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return _copies_doc(_fixture("cross_4way"), 7, 100.0)
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/junctions", params={"lat": 12.9716, "lon": 77.5946, "radius_m": 500})
+    assert resp.status_code == 200
+    assert len(resp.json()) == 5  # six copies lie within 500 m; only five are returned
+
+
+def test_junctions_overpass_failure_is_502(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    assert client.get("/api/junctions", params={"lat": 1.0, "lon": 2.0}).status_code == 502
+
+
+def test_junctions_validates_radius(client):
+    assert client.get("/api/junctions", params={"lat": 1, "lon": 2, "radius_m": 1}).status_code == 422
+    assert client.get("/api/junctions", params={"lat": 1, "lon": 2, "radius_m": 900}).status_code == 422
+
+
+def _copies_doc(doc, n, spacing_m):
+    """``n`` copies of a fixture stacked northward every ``spacing_m`` metres, ids offset."""
+    out = {"elements": []}
+    for k in range(n):
+        dlat = k * spacing_m / 111320.0
+        off = 10000 * (k + 1)
+        for el in doc["elements"]:
+            el = dict(el)
+            el["id"] = el["id"] + off
+            if el["type"] == "node":
+                el["lat"] = el["lat"] + dlat
+            else:
+                el["nodes"] = [n_id + off for n_id in el["nodes"]]
+            out["elements"].append(el)
+    return out

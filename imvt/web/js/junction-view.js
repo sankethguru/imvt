@@ -178,6 +178,16 @@ export function renderJunction(container, scenario, opts = {}) {
       gIsl.append(el("circle", { cx: 0, cy: 0, r: rb.rInner, class: "jv-island-shape", "stroke-width": 0.9 }));
       gIsl.append(el("circle", { cx: 0, cy: 0, r: Math.max(1, rb.rInner - 1.6), class: "jv-island-core" }));
     }
+    for (const a of arms) {
+      if (!a.median) continue;
+      // clip the island to the drawn length of the arm
+      const far = a.stopDist + VIEW_LEN + 8;
+      const pts = a.median.map((pt) => {
+        const s = pt[0] * a.u[0] + pt[1] * a.u[1];
+        return s > far ? [pt[0] - a.u[0] * (s - far), pt[1] - a.u[1] * (s - far)] : pt;
+      });
+      gIsl.append(el("path", { d: dPath(pts, true), class: "jv-island-shape", "stroke-width": 0.5 }));
+    }
     root.append(gIsl);
 
     // LOS tint of entry lane groups
@@ -215,9 +225,14 @@ export function renderJunction(container, scenario, opts = {}) {
     const gM = el("g", { class: "jv-marks", fill: "none" });
     for (const a of arms) {
       const D = a.stopDist, end = D + VIEW_LEN + 8;
-      const m = MEDIAN_HALF, w = a.laneWidth;
+      const m = a.mh != null ? a.mh : MEDIAN_HALF, w = a.laneWidth;
       // centre double line
-      for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-yellow", "stroke-width": 0.22 }));
+      if (a.median) {
+        // kerbed median: white edge lines sit beside the island instead of a double centre line
+        for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-white", "stroke-width": 0.2, opacity: 0.8 }));
+      } else {
+        for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-yellow", "stroke-width": 0.22 }));
+      }
       // lane separators
       for (let k = 1; k < a.nEntry; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, m + k * w), onArm(a, end, m + k * w)), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
       for (let k = 1; k < a.nExit; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, -(m + k * w)), onArm(a, end, -(m + k * w))), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
@@ -283,7 +298,7 @@ export function renderJunction(container, scenario, opts = {}) {
       }
       const hx = -a.u[0], hy = -a.u[1];
       a.entry.forEach((lane, i) => {
-        const c = onArm(a, a.stopDist + 9.5, MEDIAN_HALF + (a.nEntry - i - 0.5) * a.laneWidth);
+        const c = onArm(a, a.stopDist + 9.5, (a.mh != null ? a.mh : MEDIAN_HALF) + (a.nEntry - i - 0.5) * a.laneWidth);
         for (const k of kinds[i]) {
           gA.append(el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(hx, hy))}) scale(1.25)`, color: "var(--jv-mark)" }, arrowGlyph(k)));
         }

@@ -46,6 +46,8 @@ export const health = () => request("/api/health");
 export const locate = (text) => post("/api/locate", { text });
 export const junction = (lat, lon, radius_m = 120) =>
   request(`/api/junction?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=${encodeURIComponent(radius_m)}`);
+export const junctions = (lat, lon, radius_m = 150) =>
+  request(`/api/junctions?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=${encodeURIComponent(radius_m)}`);
 export const template = (arms = 4) => request(`/api/template?arms=${encodeURIComponent(arms)}`);
 export const evaluate = (scenario, engine = "analytic") => post("/api/evaluate", { scenario, engine });
 export const compare = (baseline, proposed, engine = "analytic") => post("/api/compare", { baseline, proposed, engine });

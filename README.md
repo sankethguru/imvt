@@ -23,6 +23,16 @@ It is built for Indian mixed traffic and left-hand driving.
 
 ## Screenshots
 
+**Map workspace (v0.3)**: draw or import a junction and vehicles start moving immediately. Split view runs Design A
+and Design B on the same random traffic. Here the signal is replaced with a roundabout.
+
+![Workspace split view](docs/img/workspace-split.png)
+
+**Edit roads on the map**: tap a road to change lanes, divider, one-way, free left or length, or to delete it. Drag its
+end to rotate or extend it, add new roads, and undo or redo. Layers: OpenStreetMap, satellite, or your own image to trace.
+
+![Map editor](docs/img/map-editor.png)
+
 **Flow diagram**: an engineering flow sheet generated from the scenario and results.
 
 ![Flow diagram](docs/img/flow-diagram.png)
@@ -118,6 +128,7 @@ Human-readable output is a compact table. `--json` prints the model JSON defined
 | `IMVT_PORT` | `8080` | Port the server listens on |
 | `IMVT_OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint used for OpenStreetMap queries |
 | `IMVT_CORS_ORIGINS` | none | Comma-separated origins allowed to call the API from a browser |
+| `IMVT_IMAGERY_URL` | Esri World Imagery tile URL (`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`) | Leaflet tile URL template using `{z}`, `{x}` and `{y}` placeholders for the satellite background. Set to `off` to hide the satellite layer; reported by `/api/health` as `imagery_url` |
 
 ## How the model works
 

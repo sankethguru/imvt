@@ -1,0 +1,91 @@
+{
+  "version": 0.6,
+  "generator": "hand-written",
+  "elements": [
+    {
+      "type": "node",
+      "id": 1,
+      "lat": 12.9716,
+      "lon": 77.5946,
+      "tags": {
+        "highway": "traffic_signals"
+      }
+    },
+    {
+      "type": "node",
+      "id": 2,
+      "lat": 12.9724983,
+      "lon": 77.5946
+    },
+    {
+      "type": "node",
+      "id": 3,
+      "lat": 12.9707017,
+      "lon": 77.5946
+    },
+    {
+      "type": "node",
+      "id": 4,
+      "lat": 12.9716,
+      "lon": 77.5955218
+    },
+    {
+      "type": "node",
+      "id": 5,
+      "lat": 12.9716,
+      "lon": 77.5936782
+    },
+    {
+      "type": "node",
+      "id": 6,
+      "lat": 12.9713305,
+      "lon": 77.5943234
+    },
+    {
+      "type": "node",
+      "id": 7,
+      "lat": 12.9718695,
+      "lon": 77.5948766
+    },
+    {
+      "type": "way",
+      "id": 1001,
+      "nodes": [
+        3,
+        1,
+        2
+      ],
+      "tags": {
+        "highway": "primary",
+        "name": "MG Road",
+        "lanes": "4"
+      }
+    },
+    {
+      "type": "way",
+      "id": 1002,
+      "nodes": [
+        5,
+        1,
+        4
+      ],
+      "tags": {
+        "highway": "secondary",
+        "name": "Brigade Road",
+        "lanes": "4"
+      }
+    },
+    {
+      "type": "way",
+      "id": 1003,
+      "nodes": [
+        6,
+        1,
+        7
+      ],
+      "tags": {
+        "highway": "footway"
+      }
+    }
+  ]
+}

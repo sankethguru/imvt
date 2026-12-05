@@ -10,6 +10,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,7 +29,9 @@ from imvt.models import Comparison, LatLon, Results, Scenario
 WEB_DIR = Path(__file__).resolve().parent / "web"
 JUNCTION_CACHE_TTL_S = 600.0
 JUNCTION_CACHE_MAX_ENTRIES = 256
+DEFAULT_IMAGERY_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TEMPLATE_ARMS = (3, 4, 5)
+JUNCTION_OPTIONS_LIMIT = osm.JUNCTION_OPTIONS_LIMIT
 MAX_APPROACHES = 8
 MAX_MOVEMENTS = 64
 ENGINE_NAMES = Literal["analytic", "sumo"]
@@ -62,6 +65,24 @@ class CompareBody(BaseModel):
     engine: ENGINE_NAMES = "analytic"
 
 
+class JunctionOption(BaseModel):
+    lat: float
+    lon: float
+    arms: int
+    name: str
+    distance_m: float
+
+
+def imagery_url_from_env() -> str | None:
+    """Satellite tile URL from IMVT_IMAGERY_URL. Unset or empty gives the Esri default; ``off`` gives None."""
+    raw = os.environ.get("IMVT_IMAGERY_URL", "").strip()
+    if not raw:
+        return DEFAULT_IMAGERY_URL
+    if raw.lower() == "off":
+        return None
+    return raw
+
+
 class JunctionCache:
     """Small TTL + LRU cache for Overpass-derived junctions."""
 
@@ -74,9 +95,9 @@ class JunctionCache:
         self.ttl_s = ttl_s
         self.max_entries = max_entries
         self.clock = clock
-        self._data: OrderedDict[tuple[Any, ...], tuple[float, Scenario]] = OrderedDict()
+        self._data: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
 
-    def get(self, key: tuple[Any, ...]) -> Scenario | None:
+    def get(self, key: tuple[Any, ...]) -> Any:
         item = self._data.get(key)
         if item is None:
             return None
@@ -87,7 +108,7 @@ class JunctionCache:
         self._data.move_to_end(key)
         return scenario
 
-    def put(self, key: tuple[Any, ...], scenario: Scenario) -> None:
+    def put(self, key: tuple[Any, ...], scenario: Any) -> None:
         self._data[key] = (self.clock(), scenario)
         self._data.move_to_end(key)
         while len(self._data) > self.max_entries:
@@ -143,7 +164,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": __version__, "sumo": bool(sumo.is_available())}
+        return {
+            "status": "ok",
+            "version": __version__,
+            "sumo": bool(sumo.is_available()),
+            "imagery_url": imagery_url_from_env(),
+        }
 
     @app.post("/api/locate", response_model=LatLon)
     async def locate(body: LocateBody) -> LatLon:
@@ -182,6 +208,30 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc) or "no junction found near this point") from exc
         cache.put(key, scenario)
         return scenario
+
+    @app.get("/api/junctions", response_model=list[JunctionOption])
+    async def junctions(
+        request: Request,
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        radius_m: int = Query(default=150, ge=10, le=500),
+    ) -> list[JunctionOption]:
+        """Up to 5 candidate junctions near the point, nearest first. Empty list if none."""
+        cache: JunctionCache = request.app.state.junction_cache
+        key = ("junctions", round(lat, 4), round(lon, 4), radius_m)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            raw = await osm.fetch_osm(lat, lon, radius_m)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"OpenStreetMap lookup failed: {exc}") from exc
+        options = [
+            JunctionOption(**asdict(c))
+            for c in osm.list_junctions(raw, lat, lon, radius_m, limit=JUNCTION_OPTIONS_LIMIT)
+        ]
+        cache.put(key, options)
+        return options
 
     @app.get("/api/template", response_model=Scenario)
     def template(arms: int = Query(default=4)) -> Scenario:
