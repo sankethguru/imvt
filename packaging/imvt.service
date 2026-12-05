@@ -3,7 +3,7 @@
 # (install.sh deletes the DynamicUser line for user units).
 [Unit]
 Description=IMVT - Infrastructure Modeller for Vehicular Traffic
-Documentation=https://github.com/OWNER/imvt
+Documentation=https://github.com/sankethguru/imvt
 After=network-online.target
 Wants=network-online.target
 

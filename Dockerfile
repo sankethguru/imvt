@@ -42,9 +42,9 @@ LABEL org.opencontainers.image.title="IMVT" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.authors="Sanketh Reddy and IMVT contributors" \
       org.opencontainers.image.copyright="Copyright (c) 2026 Sanketh Reddy and IMVT contributors" \
-      org.opencontainers.image.source="https://github.com/OWNER/imvt" \
-      org.opencontainers.image.url="https://github.com/OWNER/imvt" \
-      org.opencontainers.image.documentation="https://github.com/OWNER/imvt#readme" \
+      org.opencontainers.image.source="https://github.com/sankethguru/imvt" \
+      org.opencontainers.image.url="https://github.com/sankethguru/imvt" \
+      org.opencontainers.image.documentation="https://github.com/sankethguru/imvt#readme" \
       io.imvt.sumo="${WITH_SUMO}"
 
 RUN groupadd --system imvt \
