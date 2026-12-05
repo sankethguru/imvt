@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imvt"
+dynamic = ["version"]
+description = "Infrastructure Modeller for Vehicular Traffic: model junction congestion under road design changes"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.27",
+  "pydantic>=2.5",
+  "httpx>=0.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.4", "python-multipart"]
+
+[project.scripts]
+imvt = "imvt.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "imvt.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["imvt*"]
+
+[tool.setuptools.package-data]
+imvt = ["web/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

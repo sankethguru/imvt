@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>IMVT - Infrastructure Modeller for Vehicular Traffic</title>
+  <meta name="description" content="Compare baseline and proposed junction designs: delay, v/c, queues and level of service.">
+  <link rel="icon" type="image/svg+xml" href="/static/img/icon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/icon-32.png">
+  <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <a class="skip" href="#editor-panel">Skip to editor</a>
+  <header class="app-header">
+    <img src="/static/img/icon.svg" alt="" width="40" height="40" class="logo">
+    <div class="titles">
+      <h1>IMVT</h1>
+      <p>Infrastructure Modeller for Vehicular Traffic</p>
+    </div>
+    <div class="header-actions">
+      <label for="engine" class="inline-label">Engine</label>
+      <select id="engine">
+        <option value="analytic" selected>Analytic (HCM / Webster / IRC)</option>
+        <option value="sumo" disabled>SUMO microsimulation (not installed)</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+
+  <main class="layout">
+    <section id="map-panel" class="panel" aria-label="Map and junction finder">
+      <form id="locate-form" class="row" autocomplete="off">
+        <label for="locate-input" class="sr-only">Google or Apple Maps link, or latitude and longitude</label>
+        <input id="locate-input" type="text" placeholder="Paste Google/Apple Maps link or lat,lon">
+        <button type="submit" id="locate-btn">Locate</button>
+      </form>
+      <div id="map" role="application" aria-label="Map. Click to drop a pin at the junction."></div>
+      <p id="pin-info" class="hint">No pin yet. Click the map, or paste a link above.</p>
+      <div class="row wrap">
+        <button type="button" id="find-btn" class="primary" disabled>Find junction</button>
+        <button type="button" id="blank3-btn">Blank 3-arm</button>
+        <button type="button" id="blank4-btn">Blank 4-arm</button>
+      </div>
+      <div class="row wrap">
+        <button type="button" id="export-btn">Export JSON</button>
+        <button type="button" id="import-btn">Import JSON</button>
+        <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
+        <button type="button" id="reset-btn" class="ghost">Clear saved data</button>
+      </div>
+      <details class="how">
+        <summary>How it works and limitations</summary>
+        <p>IMVT gives a <strong>planning-level estimate</strong>. It combines the Highway Capacity Manual delay
+          formulas, Webster signal timing and IRC width-based saturation flows, with traffic counted left-hand (India).</p>
+        <ul>
+          <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey.</li>
+          <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
+          <li>It does not model pedestrians, parking, bus stops, spillback between junctions or detailed driver behaviour.</li>
+          <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section id="editor-panel" class="panel" aria-label="Scenario editor">
+      <div class="tabs" role="tablist" aria-label="Scenario">
+        <button type="button" role="tab" id="tab-baseline" aria-controls="editor" aria-selected="true" data-tab="baseline">Baseline</button>
+        <button type="button" role="tab" id="tab-proposed" aria-controls="editor" aria-selected="false" tabindex="-1" data-tab="proposed">Proposed</button>
+        <button type="button" id="copy-btn" class="ghost" title="Replace Proposed with a copy of Baseline">Copy baseline &rarr; proposed</button>
+      </div>
+      <div id="editor" role="tabpanel" aria-labelledby="tab-baseline">
+        <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
+      </div>
+      <div class="row">
+        <button type="button" id="compare-btn" class="primary big" disabled>Compare baseline vs proposed</button>
+      </div>
+    </section>
+
+    <section id="results" class="panel wide" aria-label="Results" aria-live="polite" hidden></section>
+  </main>
+
+  <footer class="app-footer">
+    <span>Map data &copy; OpenStreetMap contributors. Planning-level estimates only.</span>
+    <span id="version"></span>
+  </footer>
+
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

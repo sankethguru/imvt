@@ -1,0 +1,193 @@
+"""IMVT data contract.
+
+This module is the single source of truth for data passed between the
+importers (link parser, OSM), the engines (analytic, SUMO), the HTTP API
+and the web UI. Do not change field names without updating SPEC.md.
+
+Conventions
+-----------
+* Bearings are degrees clockwise from true north, in [0, 360).
+  ``Approach.bearing_deg`` is the direction of the arm *as seen from the
+  junction centre*, i.e. the direction traffic on that approach comes FROM.
+* Traffic is left-hand (India). Roundabouts circulate clockwise.
+  Turn destinations: ``left`` -> arm nearest bearing+90, ``through`` ->
+  nearest bearing+180, ``right`` -> nearest bearing+270, ``u_turn`` -> same arm.
+* Volumes are in vehicles per hour (veh/h). Engines convert to PCU/h using
+  ``Scenario.vehicle_mix`` and ``Scenario.pcu_factors``.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+Turn = Literal["left", "through", "right", "u_turn"]
+ControlType = Literal["signal", "roundabout", "uncontrolled"]
+LOS = Literal["A", "B", "C", "D", "E", "F"]
+
+VEHICLE_CLASSES = ("two_wheeler", "auto", "car", "bus", "truck", "bicycle")
+
+# Default PCU factors (approximate, after IRC:106-1990 urban values).
+DEFAULT_PCU_FACTORS: dict[str, float] = {
+    "two_wheeler": 0.5,
+    "auto": 1.2,
+    "car": 1.0,
+    "bus": 2.2,
+    "truck": 2.2,
+    "bicycle": 0.4,
+}
+
+# Default vehicle mix: typical Bangalore arterial (fractions sum to 1).
+DEFAULT_VEHICLE_MIX: dict[str, float] = {
+    "two_wheeler": 0.55,
+    "car": 0.25,
+    "auto": 0.10,
+    "bus": 0.04,
+    "truck": 0.03,
+    "bicycle": 0.03,
+}
+
+
+class Approach(BaseModel):
+    id: str = Field(min_length=1, max_length=16, description="Short unique id, e.g. 'N', 'SE', 'E2'")
+    name: str = ""
+    bearing_deg: float = Field(ge=0, lt=360)
+    lanes: int = Field(default=2, ge=0, le=8, description="Inbound (entry) lanes; 0 if exit-only")
+    exit_lanes: int = Field(default=2, ge=0, le=8)
+    lane_width_m: float = Field(default=3.5, ge=2.5, le=5.0)
+    free_left: bool = Field(default=False, description="Left turn bypasses the signal via a slip lane")
+    exit_only: bool = False
+
+
+class Movement(BaseModel):
+    from_approach: str
+    turn: Turn
+    volume_vph: float = Field(default=0, ge=0)
+    allowed: bool = True
+    grade_separated: bool = Field(default=False, description="Carried by flyover/underpass, bypasses junction")
+
+
+class MovementRef(BaseModel):
+    from_approach: str
+    turn: Turn
+
+
+class SignalPhase(BaseModel):
+    name: str = ""
+    green_s: float = Field(default=30, ge=5, le=180)
+    movements: list[MovementRef] = Field(default_factory=list)
+
+
+class Control(BaseModel):
+    type: ControlType = "signal"
+    # signal
+    phases: list[SignalPhase] = Field(default_factory=list)
+    amber_s: float = Field(default=3, ge=0, le=6)
+    all_red_s: float = Field(default=2, ge=0, le=10)
+    auto_timing: bool = Field(default=False, description="Recompute cycle/greens with Webster's method")
+    # roundabout
+    inscribed_diameter_m: float = Field(default=40, ge=10, le=200)
+    circulating_lanes: int = Field(default=2, ge=1, le=4)
+
+
+class Scenario(BaseModel):
+    name: str = "Baseline"
+    junction_name: str = ""
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
+    approaches: list[Approach]
+    movements: list[Movement] = Field(default_factory=list)
+    control: Control = Field(default_factory=Control)
+    vehicle_mix: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_VEHICLE_MIX))
+    pcu_factors: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_PCU_FACTORS))
+    analysis_period_h: float = Field(default=0.25, gt=0, le=2)
+
+    @model_validator(mode="after")
+    def _check_refs(self) -> Scenario:
+        ids = [a.id for a in self.approaches]
+        if len(ids) < 2:
+            raise ValueError("a junction needs at least 2 approaches")
+        if len(set(ids)) != len(ids):
+            raise ValueError("approach ids must be unique")
+        idset = set(ids)
+        seen: set[tuple[str, str]] = set()
+        for m in self.movements:
+            if m.from_approach not in idset:
+                raise ValueError(f"movement references unknown approach {m.from_approach!r}")
+            key = (m.from_approach, m.turn)
+            if key in seen:
+                raise ValueError(f"duplicate movement {key}")
+            seen.add(key)
+        for p in self.control.phases:
+            for r in p.movements:
+                if r.from_approach not in idset:
+                    raise ValueError(f"phase references unknown approach {r.from_approach!r}")
+        unknown = (set(self.vehicle_mix) | set(self.pcu_factors)) - set(VEHICLE_CLASSES)
+        if unknown:
+            raise ValueError(f"unknown vehicle classes: {sorted(unknown)}")
+        if self.vehicle_mix and abs(sum(self.vehicle_mix.values()) - 1.0) > 0.02:
+            raise ValueError("vehicle_mix fractions must sum to 1")
+        return self
+
+    def mean_pcu_per_vehicle(self) -> float:
+        """Average PCU of one vehicle given the mix (falls back to defaults)."""
+        mix = self.vehicle_mix or DEFAULT_VEHICLE_MIX
+        return sum(frac * self.pcu_factors.get(cls, DEFAULT_PCU_FACTORS[cls]) for cls, frac in mix.items())
+
+
+class MovementResult(BaseModel):
+    from_approach: str
+    turn: Turn
+    to_approach: str | None = None
+    volume_vph: float
+    volume_pcu: float
+    capacity_pcu: float
+    v_c: float
+    delay_s: float
+    queue_m: float
+    los: LOS
+    grade_separated: bool = False
+
+
+class ApproachResult(BaseModel):
+    approach: str
+    volume_vph: float
+    delay_s: float
+    v_c: float
+    queue_m: float
+    los: LOS
+
+
+class SignalTiming(BaseModel):
+    cycle_s: float
+    greens_s: list[float]
+
+
+class Results(BaseModel):
+    scenario_name: str
+    engine: Literal["analytic", "sumo"]
+    movements: list[MovementResult]
+    approaches: list[ApproachResult]
+    avg_delay_s: float
+    total_delay_veh_h: float
+    throughput_vph: float
+    worst_v_c: float
+    los: LOS
+    signal_timing: SignalTiming | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class Comparison(BaseModel):
+    baseline: Results
+    proposed: Results
+    delta_avg_delay_s: float
+    delta_avg_delay_pct: float | None
+    delta_total_delay_veh_h: float
+    delta_worst_v_c: float
+    summary: str
+
+
+class LatLon(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)

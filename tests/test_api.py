@@ -1,0 +1,550 @@
+"""HTTP API tests. Network and engine calls are monkeypatched."""
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from imvt import __version__, api, osm
+from imvt import engine as engine_pkg
+from imvt.engine import sumo
+from imvt.models import (
+    Approach,
+    ApproachResult,
+    Comparison,
+    Control,
+    Movement,
+    MovementRef,
+    Results,
+    Scenario,
+    SignalPhase,
+)
+
+MAPS_URL = "https://www.google.com/maps/@12.97,77.59,17z"
+
+
+def _simple_scenario(name: str = "Baseline", through: float = 400.0) -> Scenario:
+    approaches = [
+        Approach(id="N", bearing_deg=0),
+        Approach(id="E", bearing_deg=90),
+        Approach(id="S", bearing_deg=180),
+        Approach(id="W", bearing_deg=270),
+    ]
+    movements = [Movement(from_approach=a.id, turn="through", volume_vph=through) for a in approaches]
+    control = Control(
+        type="signal",
+        phases=[
+            SignalPhase(
+                name="NS",
+                green_s=30,
+                movements=[
+                    MovementRef(from_approach="N", turn="through"),
+                    MovementRef(from_approach="S", turn="through"),
+                ],
+            ),
+            SignalPhase(
+                name="EW",
+                green_s=30,
+                movements=[
+                    MovementRef(from_approach="E", turn="through"),
+                    MovementRef(from_approach="W", turn="through"),
+                ],
+            ),
+        ],
+    )
+    return Scenario(name=name, approaches=approaches, movements=movements, control=control)
+
+
+def _results(name: str = "Baseline", avg_delay: float = 12.0) -> Results:
+    return Results(
+        scenario_name=name,
+        engine="analytic",
+        movements=[],
+        approaches=[ApproachResult(approach="N", volume_vph=400, delay_s=avg_delay, v_c=0.5, queue_m=10, los="B")],
+        avg_delay_s=avg_delay,
+        total_delay_veh_h=1.3,
+        throughput_vph=1200,
+        worst_v_c=0.5,
+        los="B",
+    )
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.delenv("IMVT_CORS_ORIGINS", raising=False)
+    with TestClient(api.create_app()) as c:
+        yield c
+
+
+def _fake_sumo(monkeypatch, available: bool) -> None:
+    monkeypatch.setattr(sumo, "is_available", lambda: available)
+
+
+# --- app construction and static files -------------------------------------------------
+
+
+def test_module_level_app_is_fastapi():
+    assert isinstance(api.app, FastAPI)
+
+
+def test_root_serves_html(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert "<html" in resp.text.lower()
+
+
+def test_root_placeholder_when_index_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "WEB_DIR", tmp_path)
+    with TestClient(api.create_app()) as c:
+        resp = c.get("/")
+    assert resp.status_code == 200
+    assert "IMVT" in resp.text
+
+
+def test_static_files_mounted(monkeypatch, tmp_path):
+    (tmp_path / "hello.txt").write_text("hi there", encoding="utf-8")
+    monkeypatch.setattr(api, "WEB_DIR", tmp_path)
+    with TestClient(api.create_app()) as c:
+        assert c.get("/static/hello.txt").text == "hi there"
+        assert c.get("/static/missing.txt").status_code == 404
+
+
+# --- health ---------------------------------------------------------------------------
+
+
+def test_health_ok(client, monkeypatch):
+    _fake_sumo(monkeypatch, False)
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "version": __version__, "sumo": False}
+
+
+def test_health_reports_sumo_available(client, monkeypatch):
+    _fake_sumo(monkeypatch, True)
+    assert client.get("/api/health").json()["sumo"] is True
+
+
+# --- locate ---------------------------------------------------------------------------
+
+
+def test_locate_plain_coordinates(client):
+    resp = client.post("/api/locate", json={"text": "12.9716, 77.5946"})
+    assert resp.status_code == 200
+    assert resp.json() == {"lat": 12.9716, "lon": 77.5946}
+
+
+def test_locate_short_link_is_resolved(client, monkeypatch):
+    calls = []
+
+    async def fake_resolve(url, client=None):
+        calls.append(url)
+        return MAPS_URL
+
+    monkeypatch.setattr(api.linkparse, "resolve_short_link", fake_resolve)
+    resp = client.post("/api/locate", json={"text": "check this https://maps.app.goo.gl/AbC123 thanks"})
+    assert resp.status_code == 200
+    assert resp.json()["lat"] == pytest.approx(12.97)
+    assert calls == ["https://maps.app.goo.gl/AbC123"]
+
+
+def test_locate_short_link_network_failure_is_502(client, monkeypatch):
+    async def boom(url, client=None):
+        raise httpx.ConnectError("no route")
+
+    monkeypatch.setattr(api.linkparse, "resolve_short_link", boom)
+    resp = client.post("/api/locate", json={"text": "https://maps.app.goo.gl/AbC123"})
+    assert resp.status_code == 502
+
+
+def test_locate_parse_failure_is_422_with_message(client):
+    resp = client.post("/api/locate", json={"text": "just some words"})
+    assert resp.status_code == 422
+    assert resp.json()["detail"]
+
+
+def test_locate_empty_text_is_422(client):
+    assert client.post("/api/locate", json={"text": ""}).status_code == 422
+
+
+# --- junction -------------------------------------------------------------------------
+
+
+def test_junction_ok(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return {"elements": []}
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    monkeypatch.setattr(osm, "extract_junction", lambda data, lat, lon: _simple_scenario("OSM"))
+    resp = client.get("/api/junction", params={"lat": 12.97, "lon": 77.59})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["name"] == "OSM"
+    assert len(body["approaches"]) == 4
+
+
+def test_junction_404_when_no_junction(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return {"elements": []}
+
+    def no_junction(data, lat, lon):
+        raise LookupError("no junction")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    monkeypatch.setattr(osm, "extract_junction", no_junction)
+    assert client.get("/api/junction", params={"lat": 1.0, "lon": 2.0}).status_code == 404
+
+
+def test_junction_502_on_overpass_failure(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    assert client.get("/api/junction", params={"lat": 1.0, "lon": 2.0}).status_code == 502
+
+
+def test_junction_validates_query(client):
+    assert client.get("/api/junction", params={"lat": 95, "lon": 2}).status_code == 422
+    assert client.get("/api/junction", params={"lat": 1, "lon": 2, "radius_m": 1}).status_code == 422
+    assert client.get("/api/junction", params={"lat": 1}).status_code == 422
+
+
+def test_junction_cache_avoids_repeat_fetch(client, monkeypatch):
+    calls = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        calls.append((lat, lon, radius_m))
+        return {"elements": []}
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    monkeypatch.setattr(osm, "extract_junction", lambda data, lat, lon: _simple_scenario())
+
+    assert client.get("/api/junction", params={"lat": 12.971601, "lon": 77.594601}).status_code == 200
+    # Same point after rounding to 4 dp, same radius: served from cache.
+    assert client.get("/api/junction", params={"lat": 12.971599, "lon": 77.594599}).status_code == 200
+    assert len(calls) == 1
+    # Different radius is a different key.
+    assert client.get("/api/junction", params={"lat": 12.971601, "lon": 77.594601, "radius_m": 200}).status_code == 200
+    assert len(calls) == 2
+
+
+def test_junction_cache_expires_after_ttl(client, monkeypatch):
+    calls = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        calls.append(1)
+        return {"elements": []}
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    monkeypatch.setattr(osm, "extract_junction", lambda data, lat, lon: _simple_scenario())
+    now = [1000.0]
+    client.app.state.junction_cache.clock = lambda: now[0]
+
+    params = {"lat": 3.0, "lon": 4.0}
+    assert client.get("/api/junction", params=params).status_code == 200
+    now[0] += api.JUNCTION_CACHE_TTL_S - 1
+    assert client.get("/api/junction", params=params).status_code == 200
+    assert len(calls) == 1
+    now[0] += 2
+    assert client.get("/api/junction", params=params).status_code == 200
+    assert len(calls) == 2
+
+
+# --- template -------------------------------------------------------------------------
+
+
+def test_template_passes_arms_through(client, monkeypatch):
+    seen = []
+
+    def fake_blank(arms=4):
+        seen.append(arms)
+        ids = ["N", "E", "S", "W", "SW"][:arms]
+        return Scenario(
+            name="Template",
+            approaches=[Approach(id=i, bearing_deg=(k * 360 / arms)) for k, i in enumerate(ids)],
+        )
+
+    monkeypatch.setattr(osm, "blank_junction", fake_blank)
+    assert client.get("/api/template").status_code == 200
+    resp = client.get("/api/template", params={"arms": 3})
+    assert resp.status_code == 200
+    assert len(resp.json()["approaches"]) == 3
+    assert client.get("/api/template", params={"arms": 5}).status_code == 200
+    assert seen == [4, 3, 5]
+
+
+@pytest.mark.parametrize("arms", [2, 6, 0])
+def test_template_rejects_bad_arms(client, arms):
+    assert client.get("/api/template", params={"arms": arms}).status_code == 422
+
+
+# --- evaluate -------------------------------------------------------------------------
+
+
+def test_evaluate_ok_and_passes_engine(client, monkeypatch):
+    seen = []
+
+    def fake_eval(scenario, engine="analytic"):
+        seen.append((scenario.name, engine))
+        return _results(scenario.name)
+
+    monkeypatch.setattr(engine_pkg, "evaluate", fake_eval)
+    resp = client.post("/api/evaluate", json={"scenario": _simple_scenario("Base").model_dump(mode="json")})
+    assert resp.status_code == 200
+    assert resp.json()["scenario_name"] == "Base"
+    assert seen == [("Base", "analytic")]
+
+
+def test_evaluate_value_error_is_422(client, monkeypatch):
+    def fake_eval(scenario, engine="analytic"):
+        raise ValueError("movement N through not served by any phase")
+
+    monkeypatch.setattr(engine_pkg, "evaluate", fake_eval)
+    resp = client.post("/api/evaluate", json={"scenario": _simple_scenario().model_dump(mode="json")})
+    assert resp.status_code == 422
+    assert "not served by any phase" in resp.json()["detail"]
+
+
+def test_evaluate_sumo_unavailable_is_400(client, monkeypatch):
+    _fake_sumo(monkeypatch, False)
+    called = []
+    monkeypatch.setattr(engine_pkg, "evaluate", lambda *a, **k: called.append(1))
+    resp = client.post(
+        "/api/evaluate",
+        json={"scenario": _simple_scenario().model_dump(mode="json"), "engine": "sumo"},
+    )
+    assert resp.status_code == 400
+    assert called == []
+
+
+def test_evaluate_sumo_available_uses_sumo(client, monkeypatch):
+    _fake_sumo(monkeypatch, True)
+    seen = []
+
+    def fake_eval(scenario, engine="analytic"):
+        seen.append(engine)
+        return _results()
+
+    monkeypatch.setattr(engine_pkg, "evaluate", fake_eval)
+    resp = client.post(
+        "/api/evaluate",
+        json={"scenario": _simple_scenario().model_dump(mode="json"), "engine": "sumo"},
+    )
+    assert resp.status_code == 200
+    assert seen == ["sumo"]
+
+
+def test_evaluate_rejects_invalid_scenario(client):
+    bad = {"name": "x", "approaches": [{"id": "N", "bearing_deg": 0}]}
+    assert client.post("/api/evaluate", json={"scenario": bad}).status_code == 422
+
+
+def test_evaluate_rejects_unknown_engine(client):
+    body = {"scenario": _simple_scenario().model_dump(mode="json"), "engine": "vissim"}
+    assert client.post("/api/evaluate", json=body).status_code == 422
+
+
+# --- compare --------------------------------------------------------------------------
+
+
+def test_compare_ok(client, monkeypatch):
+    def fake_compare(baseline, proposed, engine="analytic"):
+        return Comparison(
+            baseline=_results(baseline.name, 20.0),
+            proposed=_results(proposed.name, 10.0),
+            delta_avg_delay_s=-10.0,
+            delta_avg_delay_pct=-50.0,
+            delta_total_delay_veh_h=-0.5,
+            delta_worst_v_c=0.0,
+            summary="Average delay falls by 10.0 s.",
+        )
+
+    monkeypatch.setattr(engine_pkg, "compare", fake_compare)
+    body = {
+        "baseline": _simple_scenario("Base").model_dump(mode="json"),
+        "proposed": _simple_scenario("Prop").model_dump(mode="json"),
+    }
+    resp = client.post("/api/compare", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["delta_avg_delay_pct"] == -50.0
+    assert data["proposed"]["scenario_name"] == "Prop"
+
+
+def test_compare_value_error_is_422(client, monkeypatch):
+    def fake_compare(baseline, proposed, engine="analytic"):
+        raise ValueError("bad control")
+
+    monkeypatch.setattr(engine_pkg, "compare", fake_compare)
+    body = {
+        "baseline": _simple_scenario().model_dump(mode="json"),
+        "proposed": _simple_scenario().model_dump(mode="json"),
+    }
+    resp = client.post("/api/compare", json=body)
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "bad control"
+
+
+def test_compare_sumo_unavailable_is_400(client, monkeypatch):
+    _fake_sumo(monkeypatch, False)
+    body = {
+        "baseline": _simple_scenario().model_dump(mode="json"),
+        "proposed": _simple_scenario().model_dump(mode="json"),
+        "engine": "sumo",
+    }
+    assert client.post("/api/compare", json=body).status_code == 400
+
+
+def test_compare_requires_both_scenarios(client):
+    assert client.post("/api/compare", json={"baseline": _simple_scenario().model_dump(mode="json")}).status_code == 422
+
+
+# --- CORS -----------------------------------------------------------------------------
+
+
+def test_cors_off_by_default(client):
+    resp = client.get("/api/health", headers={"Origin": "http://evil.test"})
+    assert "access-control-allow-origin" not in resp.headers
+
+
+def test_cors_enabled_from_env(monkeypatch):
+    monkeypatch.setenv("IMVT_CORS_ORIGINS", "http://a.test, http://b.test")
+    with TestClient(api.create_app()) as c:
+        resp = c.options(
+            "/api/health",
+            headers={"Origin": "http://b.test", "Access-Control-Request-Method": "GET"},
+        )
+        assert resp.headers.get("access-control-allow-origin") == "http://b.test"
+        other = c.get("/api/health", headers={"Origin": "http://c.test"})
+        assert "access-control-allow-origin" not in other.headers
+
+
+# --- integration: real analytic engine (requires imvt.engine) --------------------------
+
+
+def _volumed(name: str, volume: float, lanes: int | None = None) -> Scenario:
+    base = osm.blank_junction(4)
+    scen = osm.default_scenario(base.approaches, name=name)
+    movements = [m.model_copy(update={"volume_vph": volume}) for m in scen.movements]
+    approaches = scen.approaches
+    if lanes is not None:
+        approaches = [a.model_copy(update={"lanes": lanes}) for a in approaches]
+    return scen.model_copy(update={"movements": movements, "approaches": approaches})
+
+
+def test_integration_compare_more_lanes_reduces_delay(client):
+    baseline = _volumed("Baseline", 500, lanes=1)
+    proposed = _volumed("Proposed", 500, lanes=3)
+    body = {
+        "baseline": baseline.model_dump(mode="json"),
+        "proposed": proposed.model_dump(mode="json"),
+        "engine": "analytic",
+    }
+    resp = client.post("/api/compare", json=body)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["baseline"]["engine"] == "analytic"
+    assert data["baseline"]["avg_delay_s"] > 0
+    assert data["delta_avg_delay_s"] == pytest.approx(
+        data["proposed"]["avg_delay_s"] - data["baseline"]["avg_delay_s"]
+    )
+    assert data["delta_avg_delay_s"] < 0
+    assert data["delta_avg_delay_pct"] is not None and data["delta_avg_delay_pct"] < 0
+    assert isinstance(data["summary"], str) and data["summary"]
+
+
+def test_integration_evaluate_auto_timing_reports_signal(client):
+    scen = _volumed("Auto", 300)
+    scen = scen.model_copy(update={"control": scen.control.model_copy(update={"auto_timing": True})})
+    resp = client.post("/api/evaluate", json={"scenario": scen.model_dump(mode="json"), "engine": "analytic"})
+    assert resp.status_code == 200, resp.text
+    timing = resp.json()["signal_timing"]
+    assert timing is not None
+    assert 40 <= timing["cycle_s"] <= 180
+    assert len(timing["greens_s"]) == len(scen.control.phases)
+
+
+def test_integration_oversaturated_stays_json_safe(client):
+    scen = _volumed("Jam", 5000)
+    resp = client.post("/api/evaluate", json={"scenario": scen.model_dump(mode="json"), "engine": "analytic"})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["los"] == "F"
+    assert data["worst_v_c"] <= 9.99
+    assert data["avg_delay_s"] <= 3600
+
+
+# --- follow-up: junction 404 detail and size guard -------------------------------------
+
+
+def test_junction_404_passes_lookup_message(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return {"elements": []}
+
+    def no_junction(data, lat, lon):
+        raise LookupError("no junction within 80 m of the point")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    monkeypatch.setattr(osm, "extract_junction", no_junction)
+    resp = client.get("/api/junction", params={"lat": 1.0, "lon": 2.0})
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "no junction within 80 m of the point"
+
+
+def _wide_scenario(approaches: int) -> Scenario:
+    ids = [f"A{i}" for i in range(approaches)]
+    return Scenario(
+        name="Wide",
+        approaches=[Approach(id=i, bearing_deg=(k * 360 / approaches) % 360) for k, i in enumerate(ids)],
+        control=Control(type="uncontrolled"),
+    )
+
+
+def test_evaluate_rejects_too_many_approaches(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(engine_pkg, "evaluate", lambda *a, **k: called.append(1))
+    body = {"scenario": _wide_scenario(9).model_dump(mode="json")}
+    resp = client.post("/api/evaluate", json=body)
+    assert resp.status_code == 422
+    assert "at most 8 approaches" in resp.json()["detail"]
+    assert called == []
+
+
+def test_movement_guard_triggers_above_64(monkeypatch):
+    # The Scenario validator enforces unique (approach, turn) pairs, so 8 approaches can hold at most
+    # 32 movements and the 64-movement rule cannot be reached through the endpoint. Test the guard itself.
+    movements = [Movement.model_construct(from_approach="A0", turn="left", volume_vph=1, allowed=True)] * 65
+    scen = Scenario.model_construct(name="x", approaches=_wide_scenario(8).approaches, movements=movements)
+    with pytest.raises(api.HTTPException) as exc:
+        api._check_size(scen, "scenario")
+    assert exc.value.status_code == 422
+    assert "at most 64 movements" in exc.value.detail
+
+
+def test_evaluate_accepts_all_32_movements_on_8_approaches(client, monkeypatch):
+    monkeypatch.setattr(engine_pkg, "evaluate", lambda scenario, engine="analytic": _results(scenario.name))
+    scen = _wide_scenario(8)
+    turns = ["left", "through", "right", "u_turn"]
+    movements = [Movement(from_approach=a.id, turn=t) for a in scen.approaches for t in turns]
+    scen = scen.model_copy(update={"movements": movements})
+    assert len(scen.movements) == 32
+    resp = client.post("/api/evaluate", json={"scenario": scen.model_dump(mode="json")})
+    assert resp.status_code == 200, resp.text
+
+
+def test_evaluate_accepts_limit_sizes(client, monkeypatch):
+    monkeypatch.setattr(engine_pkg, "evaluate", lambda scenario, engine="analytic": _results(scenario.name))
+    assert client.post("/api/evaluate", json={"scenario": _wide_scenario(8).model_dump(mode="json")}).status_code == 200
+
+
+def test_compare_rejects_oversized_proposed(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(engine_pkg, "compare", lambda *a, **k: called.append(1))
+    body = {
+        "baseline": _simple_scenario().model_dump(mode="json"),
+        "proposed": _wide_scenario(9).model_dump(mode="json"),
+    }
+    resp = client.post("/api/compare", json=body)
+    assert resp.status_code == 422
+    assert resp.json()["detail"].startswith("proposed:")
+    assert called == []

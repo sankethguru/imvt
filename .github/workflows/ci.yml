@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install IMVT with dev extras
+        run: python -m pip install -e ".[dev]"
+
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run test gate
+        run: bash scripts/run-tests.sh
+
+  docker:
+    name: Docker image smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t imvt:ci .
+
+      - name: Start container
+        run: docker run -d --name imvt-ci -p 127.0.0.1:8080:8080 imvt:ci
+
+      - name: Check /api/health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "health check failed; container logs:"
+          docker logs imvt-ci
+          exit 1
+
+      - name: Remove container
+        if: always()
+        run: docker rm -f imvt-ci || true

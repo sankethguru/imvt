@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Simplified source for 16 px: fillets and one solid congestion band; no dashes, zebras or separate vehicles. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>IMVT</title>
+  <defs>
+    <linearGradient id="congestion16" x1="88" y1="0" x2="424" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2BB673"/>
+      <stop offset="0.5" stop-color="#F5A623"/>
+      <stop offset="1" stop-color="#E5484D"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" ry="112" fill="#0F3D4C"/>
+  <path d="M216 72 H296 V176 A40 40 0 0 0 336 216 H440 V296 H336 A40 40 0 0 0 296 336 V440 H216 V336 A40 40 0 0 0 176 296 H72 V216 H176 A40 40 0 0 0 216 176 Z" fill="#E9F0F2"/>
+  <rect x="88" y="224" width="336" height="64" rx="32" ry="32" fill="url(#congestion16)"/>
+</svg>

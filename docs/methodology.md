@@ -1,0 +1,84 @@
+# IMVT analytic engine: methodology
+
+The default engine (`imvt.engine.analytic`) is a closed-form, **planning-level** estimate.
+It is meant for ranking design options (more lanes vs. free left vs. flyover vs. re-timed
+signal) on the same junction, not for predicting exact delays. Calibrate with real counts
+before relying on absolute numbers.
+
+## Inputs and units
+- Volumes are veh/h per movement. PCU/h = veh/h x mean PCU per vehicle, where the mean comes
+  from `vehicle_mix` and `pcu_factors` (defaults after IRC:106-1990: two-wheeler 0.5, auto 1.2,
+  car 1.0, bus/truck 2.2, bicycle 0.4).
+- Movement destination comes from `imvt.engine.geometry.destination` (left-hand traffic).
+  A movement with no destination arm is skipped with a warning. Disallowed movements are
+  removed; allowed zero-volume movements are reported with v/c 0, delay 0, LOS A.
+
+## Saturation flow and lane sharing
+- Per-lane saturation flow `S = 525 x lane_width_m` PCU/h (IRC:SP:41 width-based; about 1840 at 3.5 m).
+- Turn factors: through 1.0, left 0.90, right 0.85, u-turn 0.70.
+- At-grade, non-free-left, non-grade-separated movements share their approach's `lanes`:
+  movement m gets `lanes x v_m / V_approach` lanes (PCU-weighted). This assumes lanes
+  self-balance (de facto shared lanes), which is optimistic for approaches with marked
+  turn-only lanes.
+
+## Signal (HCM 2000)
+- Phase time = green + amber + all-red; cycle C = sum of phase times.
+- Effective green g = green + amber - 2 s (start-up lost time 2 s; clearance lost time is the
+  all-red). A movement's g is the sum over all phases that serve it.
+- Capacity `c = S x f_turn x lane_share x g / C`; `x = v/c`.
+- Delay `d = d1 + d2`: `d1 = 0.5 C (1-g/C)^2 / (1 - min(1,x) g/C)` (uniform);
+  `d2 = 900 T [(x-1) + sqrt((x-1)^2 + 8 k I x / (c T))]`, k = 0.5, I = 1, T = `analysis_period_h`
+  (incremental, includes oversaturation). Progression is ignored.
+- LOS (s/veh): A <= 10, B <= 20, C <= 35, D <= 55, E <= 80, else F; x > 1 is always F.
+- A movement with volume that is not in any phase raises `ValueError("movement X:turn not served by any phase")`.
+  Zero-volume unserved movements are reported as A with no error.
+- Phases are not checked for conflicts: the user is responsible for a safe phasing.
+
+### Webster auto-timing
+`auto_timing=True` computes: critical ratio per phase `y_i = max(v / (S f lane_share))` over its
+movements; lost time `L = sum(2 + all_red)`; `Y = sum y_i`; `C0 = (1.5 L + 5)/(1 - Y)` clamped to
+[40, 180] s (Y >= 0.95 gives 180 s plus a warning). Effective green (C - L) is split in proportion
+to y_i with a 7 s minimum green per phase. Pedestrian crossing time is **not** considered.
+
+## Roundabout (HCM 6th ed.)
+- Entry lanes `n = min(approach.lanes, circulating_lanes, 2)`.
+- Circulating flow at an entry = PCU of at-grade movements that pass in front of it (clockwise
+  circulation, via `geometry.passes_in_front_of`).
+- n = 1: `c = 1380 exp(-1.02e-3 v_c)`; n = 2: `c = 1420 exp(-0.85e-3 v_c) + 1350 exp(-0.92e-3 v_c)`.
+  Approach capacity is split between movements in proportion to volume.
+- Delay `d = 3600/c + 900T[(x-1) + sqrt((x-1)^2 + (3600/c) x/(450T))] + 5 min(x,1)`.
+  LOS (s/veh): A <= 10, B <= 15, C <= 25, D <= 35, E <= 50, else F; x > 1 is F.
+- Inscribed diameter is accepted but **not used** by the capacity model (HCM 6 gives only
+  entry/circulating lanes). Flare, pedestrians and exit blocking are ignored.
+
+## Uncontrolled (crude)
+Conflicting flow = 0.5 x sum of PCU of all other approaches' at-grade movements; per-lane
+capacity `1200 exp(-1.1e-3 v_c) x lanes`; same unsignalized delay and LOS. This is a judgement
+model, not a standard method, and a warning is always emitted. Real uncontrolled Indian junctions
+are governed by negotiation and priority-by-size behaviour that this cannot capture.
+
+## Free left and grade separation
+- `free_left` on an approach: its left movement uses a slip lane of 1200 PCU/h capacity with the
+  unsignalized delay formula, and does not load the signal or roundabout (nor take lane share).
+  Pedestrian conflicts and merge with the exit stream are ignored.
+- `grade_separated` movement: 2 lanes x 1800 PCU/h, fixed 5 s delay, and it does not load the
+  at-grade junction. Ramp geometry, merging and downstream bottlenecks are ignored.
+
+## Queues and aggregates
+- Queue (m) = (v_pcu x d / 3600) x 6.0 m / max(lane_share, 1) (Little's law; average, not 95th percentile).
+- Approach: volume-weighted delay, max v/c, sum of movement queues.
+- Overall: volume-weighted avg delay; total delay = sum(v x d)/3600 veh-h; throughput = sum min(v, c)
+  in veh/h; worst v/c; LOS from avg delay using the control type's table.
+- Results are JSON-safe: v/c capped at 9.99 and delay at 3600 s. Approaches with no capacity
+  (0 lanes or no green) but demand are reported at those caps with LOS F.
+
+## Limitations
+- Planning-level only. It uses a steady-state analysis period `T` (default 15 min) with no
+  residual queue carry-over between periods, no spillback, and no interaction between adjacent junctions.
+- Defaults come from HCM/IRC; Indian mixed traffic (lane-less two-wheeler filtering, auto-rickshaws,
+  mid-block parking, pedestrians, signal non-compliance) deviates substantially. Two-wheelers filter
+  through queues, so PCU 0.5 and width-based saturation flow may under- or over-estimate capacity by
+  20% or more locally.
+- Always calibrate with field counts: measure saturation flow and discharge headways, adjust
+  the PCU factors and lane widths until baseline delay and queues look like observation, then compare designs.
+- Absolute LOS letters use HCM thresholds designed for car traffic; treat them as relative indicators.

@@ -1,0 +1,45 @@
+# systemd unit for IMVT. Template: install.sh replaces the @...@ placeholders.
+# Installed as a system unit when run as root, otherwise as a user unit
+# (install.sh deletes the DynamicUser line for user units).
+[Unit]
+Description=IMVT - Infrastructure Modeller for Vehicular Traffic
+Documentation=https://github.com/OWNER/imvt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@EXEC@ serve --host @HOST@ --port @PORT@
+Restart=on-failure
+RestartSec=3
+# Unprivileged throwaway user (system unit only).
+DynamicUser=yes
+# Writable state directory: /var/lib/imvt (system) or $XDG_STATE_HOME/imvt (user).
+StateDirectory=imvt
+WorkingDirectory=%S/imvt
+UMask=0027
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=@PROTECT_HOME@
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=@WANTED_BY@

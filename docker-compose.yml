@@ -1,0 +1,21 @@
+services:
+  imvt:
+    build:
+      context: .
+      args:
+        WITH_SUMO: "false"
+    image: imvt:latest
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    environment:
+      IMVT_HOST: "0.0.0.0"
+      IMVT_PORT: "8080"
+      # Use a different Overpass mirror (default: https://overpass-api.de/api/interpreter)
+      # IMVT_OVERPASS_URL: "https://overpass.kumi.systems/api/interpreter"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

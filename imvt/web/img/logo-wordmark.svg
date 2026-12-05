@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" width="880" height="200">
+  <title>IMVT - Infrastructure Modeller for Vehicular Traffic</title>
+  <defs>
+    <linearGradient id="congestion-wm" x1="88" y1="0" x2="348" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2BB673"/>
+      <stop offset="0.5" stop-color="#F5A623"/>
+      <stop offset="1" stop-color="#E5484D"/>
+    </linearGradient>
+  </defs>
+  <!-- icon, scaled to 192 px -->
+  <g transform="translate(0 4) scale(0.375)">
+    <rect x="0" y="0" width="512" height="512" rx="112" ry="112" fill="#0F3D4C"/>
+    <path d="M216 72 H296 V176 A40 40 0 0 0 336 216 H440 V296 H336 A40 40 0 0 0 296 336 V440 H216 V336 A40 40 0 0 0 176 296 H72 V216 H176 A40 40 0 0 0 216 176 Z" fill="#E9F0F2"/>
+    <path d="M256 80 V124 M256 388 V432" fill="none" stroke="#0F3D4C" stroke-width="8" stroke-dasharray="18 12"/>
+    <g fill="#0F3D4C">
+      <rect x="228" y="136" width="8" height="32"/>
+      <rect x="244" y="136" width="8" height="32"/>
+      <rect x="260" y="136" width="8" height="32"/>
+      <rect x="276" y="136" width="8" height="32"/>
+      <rect x="228" y="344" width="8" height="32"/>
+      <rect x="244" y="344" width="8" height="32"/>
+      <rect x="260" y="344" width="8" height="32"/>
+      <rect x="276" y="344" width="8" height="32"/>
+    </g>
+    <g fill="url(#congestion-wm)">
+      <rect x="88" y="240" width="64" height="32" rx="16" ry="16"/>
+      <rect x="170" y="240" width="52" height="32" rx="16" ry="16"/>
+      <rect x="236" y="240" width="40" height="32" rx="16" ry="16"/>
+      <rect x="286" y="240" width="30" height="32" rx="16" ry="16"/>
+      <rect x="324" y="240" width="24" height="32" rx="16" ry="16"/>
+    </g>
+  </g>
+  <text x="208" y="112" font-family="sans-serif" font-size="88" font-weight="700" fill="#0F3D4C" letter-spacing="2">IMVT</text>
+  <text x="212" y="150" font-family="sans-serif" font-size="26" fill="#3E6470">Infrastructure Modeller for Vehicular Traffic</text>
+</svg>

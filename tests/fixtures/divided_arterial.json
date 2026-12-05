@@ -1,0 +1,99 @@
+{
+ "version": 0.6,
+ "generator": "hand-written",
+ "elements": [
+  {
+   "type": "node",
+   "id": 1,
+   "lat": 12.9707017,
+   "lon": 77.5945078
+  },
+  {
+   "type": "node",
+   "id": 2,
+   "lat": 12.9716,
+   "lon": 77.5945078
+  },
+  {
+   "type": "node",
+   "id": 3,
+   "lat": 12.9724983,
+   "lon": 77.5945078
+  },
+  {
+   "type": "node",
+   "id": 4,
+   "lat": 12.9724983,
+   "lon": 77.5946922
+  },
+  {
+   "type": "node",
+   "id": 5,
+   "lat": 12.9716,
+   "lon": 77.5946922
+  },
+  {
+   "type": "node",
+   "id": 6,
+   "lat": 12.9707017,
+   "lon": 77.5946922
+  },
+  {
+   "type": "node",
+   "id": 7,
+   "lat": 12.9716,
+   "lon": 77.5936782
+  },
+  {
+   "type": "node",
+   "id": 8,
+   "lat": 12.9716,
+   "lon": 77.5955218
+  },
+  {
+   "type": "way",
+   "id": 1001,
+   "nodes": [
+    1,
+    2,
+    3
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Outer Ring Road",
+    "oneway": "yes",
+    "lanes": "2"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1002,
+   "nodes": [
+    4,
+    5,
+    6
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Outer Ring Road",
+    "oneway": "yes",
+    "lanes": "3"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1003,
+   "nodes": [
+    7,
+    2,
+    5,
+    8
+   ],
+   "tags": {
+    "highway": "secondary",
+    "name": "Brigade Road",
+    "lanes": "4"
+   }
+  }
+ ]
+}

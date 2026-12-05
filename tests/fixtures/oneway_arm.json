@@ -1,0 +1,77 @@
+{
+ "version": 0.6,
+ "generator": "hand-written",
+ "elements": [
+  {
+   "type": "node",
+   "id": 1,
+   "lat": 12.9716,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 2,
+   "lat": 12.9724983,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 3,
+   "lat": 12.9707017,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 4,
+   "lat": 12.9716,
+   "lon": 77.5936782
+  },
+  {
+   "type": "node",
+   "id": 5,
+   "lat": 12.9716,
+   "lon": 77.5955218
+  },
+  {
+   "type": "way",
+   "id": 1001,
+   "nodes": [
+    3,
+    1,
+    2
+   ],
+   "tags": {
+    "highway": "secondary",
+    "name": "Church Street",
+    "lanes": "2"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1002,
+   "nodes": [
+    4,
+    1
+   ],
+   "tags": {
+    "highway": "secondary",
+    "name": "Church Street",
+    "lanes": "2"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1003,
+   "nodes": [
+    1,
+    5
+   ],
+   "tags": {
+    "highway": "secondary",
+    "name": "Church Street",
+    "oneway": "yes",
+    "lanes": "2"
+   }
+  }
+ ]
+}

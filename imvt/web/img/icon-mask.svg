@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Monochrome junction for mask-icon / favicon use. Single colour, transparent background. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>IMVT</title>
+  <path d="M216 72 H296 V176 A40 40 0 0 0 336 216 H440 V296 H336 A40 40 0 0 0 296 336 V440 H216 V336 A40 40 0 0 0 176 296 H72 V216 H176 A40 40 0 0 0 216 176 Z" fill="#000000"/>
+</svg>

@@ -1,0 +1,218 @@
+"""FastAPI application for IMVT.
+
+Endpoints are documented in SPEC.md (``imvt.api`` section). Dependencies are
+referenced as module attributes (``osm.fetch_osm``, ``engine_pkg.evaluate``,
+``sumo.is_available``...) so tests can monkeypatch them.
+"""
+
+import os
+import re
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from imvt import __version__, linkparse, osm
+from imvt import engine as engine_pkg
+from imvt.engine import sumo
+from imvt.models import Comparison, LatLon, Results, Scenario
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+JUNCTION_CACHE_TTL_S = 600.0
+JUNCTION_CACHE_MAX_ENTRIES = 256
+TEMPLATE_ARMS = (3, 4, 5)
+MAX_APPROACHES = 8
+MAX_MOVEMENTS = 64
+ENGINE_NAMES = Literal["analytic", "sumo"]
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+_PLACEHOLDER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>IMVT</title></head>
+<body>
+<h1>IMVT</h1>
+<p>Infrastructure Modeller for Vehicular Traffic. The web frontend is not installed.</p>
+<p>API: <a href="/api/health">/api/health</a></p>
+</body>
+</html>
+"""
+
+
+class LocateBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000, description="Coordinates or a map link, possibly short")
+
+
+class EvaluateBody(BaseModel):
+    scenario: Scenario
+    engine: ENGINE_NAMES = "analytic"
+
+
+class CompareBody(BaseModel):
+    baseline: Scenario
+    proposed: Scenario
+    engine: ENGINE_NAMES = "analytic"
+
+
+class JunctionCache:
+    """Small TTL + LRU cache for Overpass-derived junctions."""
+
+    def __init__(
+        self,
+        ttl_s: float = JUNCTION_CACHE_TTL_S,
+        max_entries: int = JUNCTION_CACHE_MAX_ENTRIES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_s = ttl_s
+        self.max_entries = max_entries
+        self.clock = clock
+        self._data: OrderedDict[tuple[Any, ...], tuple[float, Scenario]] = OrderedDict()
+
+    def get(self, key: tuple[Any, ...]) -> Scenario | None:
+        item = self._data.get(key)
+        if item is None:
+            return None
+        stored_at, scenario = item
+        if self.clock() - stored_at > self.ttl_s:
+            del self._data[key]
+            return None
+        self._data.move_to_end(key)
+        return scenario
+
+    def put(self, key: tuple[Any, ...], scenario: Scenario) -> None:
+        self._data[key] = (self.clock(), scenario)
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def _cors_origins_from_env() -> list[str]:
+    raw = os.environ.get("IMVT_CORS_ORIGINS", "")
+    return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+def _ensure_engine(name: str) -> None:
+    if name == "sumo" and not sumo.is_available():
+        raise HTTPException(
+            status_code=400,
+            detail="engine 'sumo' is not available: the sumo and netconvert binaries were not found",
+        )
+
+
+def _check_size(scenario: Scenario, label: str) -> None:
+    """Reject oversized scenarios so public hosts cannot run very large SUMO networks."""
+    if len(scenario.approaches) > MAX_APPROACHES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label}: at most {MAX_APPROACHES} approaches allowed, got {len(scenario.approaches)}",
+        )
+    if len(scenario.movements) > MAX_MOVEMENTS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label}: at most {MAX_MOVEMENTS} movements allowed, got {len(scenario.movements)}",
+        )
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="IMVT", version=__version__)
+    app.state.junction_cache = JunctionCache()
+
+    origins = _cors_origins_from_env()
+    if origins:
+        app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
+
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR), check_dir=False), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> Any:
+        index_path = WEB_DIR / "index.html"
+        if index_path.is_file():
+            return FileResponse(index_path, media_type="text/html")
+        return HTMLResponse(_PLACEHOLDER_HTML)
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "version": __version__, "sumo": bool(sumo.is_available())}
+
+    @app.post("/api/locate", response_model=LatLon)
+    async def locate(body: LocateBody) -> LatLon:
+        target = body.text.strip()
+        if linkparse.is_short_link(target):
+            match = _URL_RE.search(target)
+            url = match.group(0) if match else target
+            try:
+                target = await linkparse.resolve_short_link(url)
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail=f"could not resolve short link: {exc}") from exc
+        try:
+            return linkparse.parse_location(target)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/junction", response_model=Scenario)
+    async def junction(
+        request: Request,
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        radius_m: int = Query(default=120, ge=10, le=500),
+    ) -> Scenario:
+        cache: JunctionCache = request.app.state.junction_cache
+        key = (round(lat, 4), round(lon, 4), radius_m)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            raw = await osm.fetch_osm(lat, lon, radius_m)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"OpenStreetMap lookup failed: {exc}") from exc
+        try:
+            scenario = osm.extract_junction(raw, lat, lon)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc) or "no junction found near this point") from exc
+        cache.put(key, scenario)
+        return scenario
+
+    @app.get("/api/template", response_model=Scenario)
+    def template(arms: int = Query(default=4)) -> Scenario:
+        if arms not in TEMPLATE_ARMS:
+            raise HTTPException(status_code=422, detail=f"arms must be one of {list(TEMPLATE_ARMS)}")
+        return osm.blank_junction(arms)
+
+    @app.post("/api/evaluate", response_model=Results)
+    def evaluate(body: EvaluateBody) -> Results:
+        _check_size(body.scenario, "scenario")
+        _ensure_engine(body.engine)
+        try:
+            return engine_pkg.evaluate(body.scenario, engine=body.engine)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/compare", response_model=Comparison)
+    def compare(body: CompareBody) -> Comparison:
+        _check_size(body.baseline, "baseline")
+        _check_size(body.proposed, "proposed")
+        _ensure_engine(body.engine)
+        try:
+            return engine_pkg.compare(body.baseline, body.proposed, engine=body.engine)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return app
+
+
+app = create_app()
