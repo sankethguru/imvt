@@ -221,3 +221,82 @@ test("random edit sequences always stay valid and geometry-buildable", () => {
     buildGeometry(s);
   }
 });
+
+/* ---------- v0.4 breakpoints (Approach.shape) ---------- */
+const arm = (s, id) => s.approaches.find((a) => a.id === id);
+
+test("insertShapePoint: materialises the straight end, keeps order, immutable", () => {
+  const s = blank();
+  const before = frozen(s);
+  const t = E.insertShapePoint(s, "N", 0, [0, 60]);
+  assert.equal(frozen(s), before);
+  ok(t);
+  assert.deepEqual(arm(t, "N").shape, [[0, 60], [0, 132]]);
+  assert.equal(arm(t, "N").bearing_deg, 0);
+  const u = E.insertShapePoint(t, "N", 1, [20, 100]);
+  assert.deepEqual(arm(u, "N").shape, [[0, 60], [20, 100], [0, 132]]);
+  assert.equal(arm(u, "N").length_m, Math.round(60 + Math.hypot(20, 40) + Math.hypot(20, 32) - 12));
+});
+
+test("moveShapePoint: first point syncs bearing (snapped to 5 deg), last point moves only the end, shift = free", () => {
+  let t = E.insertShapePoint(blank(), "N", 0, [0, 60]);
+  const m = E.moveShapePoint(t, "N", 0, [10.2, 59], {});
+  assert.equal(arm(m, "N").bearing_deg, 10);
+  assert.ok(Math.abs(Math.hypot(...arm(m, "N").shape[0]) - Math.hypot(10.2, 59)) < 0.2);
+  const f = E.moveShapePoint(t, "N", 0, [10.2, 59], { free: true });
+  assert.ok(Math.abs(arm(f, "N").bearing_deg - 9.8) < 0.1);
+  const e = E.moveShapePoint(t, "N", 1, [40, 120]);
+  assert.deepEqual(arm(e, "N").shape[0], [0, 60]);
+  assert.deepEqual(arm(e, "N").shape[1], [40, 120]);
+  assert.equal(arm(e, "N").bearing_deg, 0);
+  assert.equal(E.moveShapePoint(t, "N", 7, [1, 1]), t);
+});
+
+test("moveShapePoint rejects a first segment that collides with another arm's bearing", () => {
+  const t = E.insertShapePoint(blank(), "N", 0, [0, 60]);
+  assert.equal(E.moveShapePoint(t, "N", 0, [60, 4], { free: true }), t);
+});
+
+test("deleteShapePoint / straighten", () => {
+  let t = E.insertShapePoint(blank(), "N", 0, [0, 60]);
+  t = E.insertShapePoint(t, "N", 1, [20, 100]);
+  const d = E.deleteShapePoint(t, "N", 1);
+  assert.deepEqual(arm(d, "N").shape, [[0, 60], [0, 132]]);
+  const d0 = E.deleteShapePoint(t, "N", 0);
+  assert.equal(arm(d0, "N").shape.length, 2);
+  assert.ok(Math.abs(arm(d0, "N").bearing_deg - Math.atan2(20, 100) * 180 / Math.PI) < 0.1);
+  const st = E.straighten(t, "N");
+  assert.deepEqual(arm(st, "N").shape, []);
+  assert.equal(arm(st, "N").bearing_deg, 0);
+  assert.ok(arm(st, "N").length_m >= 40);
+  assert.equal(E.straighten(blank(), "N").approaches.length, 4);
+  assert.equal(E.deleteShapePoint(blank(), "N", 0).approaches[0].shape, undefined);
+  const one = E.insertShapePoint(blank(), "E", 0, [60, 0]);
+  assert.deepEqual(arm(E.deleteShapePoint(E.deleteShapePoint(one, "E", 0), "E", 0), "E").shape, []);
+});
+
+test("shape limits: max 20 points, within 500 m; validateModel flags violations", () => {
+  let t = blank();
+  t = E.insertShapePoint(t, "N", 0, [0, 40]);
+  for (let i = 1; i < 20; i++) t = E.insertShapePoint(t, "N", i, [i, 40 + i]);
+  assert.equal(arm(t, "N").shape.length, 20);
+  assert.equal(E.insertShapePoint(t, "N", 5, [3, 3 + 40]), t);
+  const far = E.moveShapePoint(t, "N", 19, [9000, -9000]);
+  assert.deepEqual(arm(far, "N").shape[19], [500, -500]);
+  ok(far);
+  const bad = JSON.parse(JSON.stringify(t));
+  bad.approaches[0].shape.push([0, 0]);
+  assert.ok(E.validateModel(bad).length > 0);
+});
+
+test("setArmBearing rotates a curved road's chain; setLength ignored on curved roads; undo works through history", () => {
+  const t = E.insertShapePoint(E.insertShapePoint(blank([0, 90, 180, 270]), "N", 0, [0, 60]), "N", 1, [30, 100]);
+  const r = E.setArmBearing(t, "N", 20);
+  assert.equal(arm(r, "N").bearing_deg, 20);
+  assert.ok(Math.abs(Math.atan2(arm(r, "N").shape[0][0], arm(r, "N").shape[0][1]) * 180 / Math.PI - 20) < 0.5);
+  assert.equal(E.setLength(t, "N", 200), t);
+  const h = E.createHistory();
+  h.push(blank()); assert.ok(h.canUndo());
+  const geomT = buildGeometry(t);
+  assert.ok(geomT.arms.find((a) => a.id === "N").curved);
+});

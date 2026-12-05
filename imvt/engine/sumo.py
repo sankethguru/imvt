@@ -6,9 +6,12 @@ approach), runs ``netconvert`` + ``sumo`` and converts tripinfo output into
 
 Modelling notes / simplifications (also surfaced as result warnings):
 
-* Geometry: centre node ``C`` at (0, 0); arm node ``n_<id>`` at 200 m along the
-  approach bearing. Edges ``in_<id>`` (arm -> centre, ``lanes`` lanes) and
-  ``out_<id>`` (centre -> arm, ``exit_lanes`` lanes). Left-hand traffic.
+* Geometry: centre node ``C`` at (0, 0). A straight arm has its node ``n_<id>`` 200 m along
+  the approach bearing. An arm with ``shape`` has its node at the shape's last point (the arm
+  end) and the edges carry the shape as their SUMO ``shape`` attribute (same local metres as
+  the synthetic frame: x east, y north, centre at the origin). Edges ``in_<id>`` (arm -> centre,
+  ``lanes`` lanes) and ``out_<id>`` (centre -> arm, ``exit_lanes`` lanes). Left-hand traffic.
+  Curvature is not used by the analytic engine.
 * Connections exist only for allowed, at-grade movements that have a destination.
   Lane use: left from the left-most lane, right from the right-most lane, through
   on the remaining lanes (all lanes if none remain), u-turn from the left-most lane.
@@ -42,6 +45,7 @@ from pathlib import Path
 
 from imvt.engine import analytic
 from imvt.models import (
+    Approach,
     ApproachResult,
     MovementResult,
     Results,
@@ -113,6 +117,20 @@ class _Link:
 def _arm_xy(bearing_deg: float, r: float = ARM_LENGTH_M) -> tuple[float, float]:
     b = math.radians(bearing_deg)
     return round(r * math.sin(b), 3), round(r * math.cos(b), 3)
+
+
+def _arm_path(a: Approach) -> list[tuple[float, float]]:
+    """Centreline of one arm in the synthetic frame, from the centre (0, 0) to the arm node.
+
+    With ``shape`` empty the arm is straight along ``bearing_deg`` for ARM_LENGTH_M.
+    """
+    if a.shape:
+        return [(0.0, 0.0)] + [(round(x, 3), round(y, 3)) for x, y in a.shape]
+    return [(0.0, 0.0), _arm_xy(a.bearing_deg)]
+
+
+def _shape_attr(pts: list[tuple[float, float]]) -> str:
+    return " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
 
 
 def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[str]]:
@@ -212,7 +230,7 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
         nodes.insert(0, ET.Comment(
             f" roundabout (inscribed {ctl.inscribed_diameter_m} m) approximated by a priority node "))
     for a in scenario.approaches:
-        x, y = _arm_xy(a.bearing_deg)
+        x, y = _arm_path(a)[-1]
         ET.SubElement(nodes, "node", id=f"n_{a.id}", x=str(x), y=str(y), type="priority")
     nod = outdir / "imvt.nod.xml"
     _write(nodes, nod)
@@ -220,11 +238,20 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     # ---- edges ----
     edges = ET.Element("edges")
     for a in scenario.approaches:
+        path = _arm_path(a)
+        # SUMO shape attribute only for curved arms; straight arms keep the plain edge
+        curved = bool(a.shape)
         if a.lanes > 0:
-            ET.SubElement(edges, "edge", {"from": f"n_{a.id}", "to": "C"}, id=f"in_{a.id}",
+            attrs = {"from": f"n_{a.id}", "to": "C"}
+            if curved:
+                attrs["shape"] = _shape_attr(list(reversed(path)))
+            ET.SubElement(edges, "edge", attrs, id=f"in_{a.id}",
                           numLanes=str(a.lanes), width=str(a.lane_width_m), speed="13.9", priority="1")
         if a.exit_lanes > 0:
-            ET.SubElement(edges, "edge", {"from": "C", "to": f"n_{a.id}"}, id=f"out_{a.id}",
+            attrs = {"from": "C", "to": f"n_{a.id}"}
+            if curved:
+                attrs["shape"] = _shape_attr(path)
+            ET.SubElement(edges, "edge", attrs, id=f"out_{a.id}",
                           numLanes=str(a.exit_lanes), width=str(a.lane_width_m), speed="13.9", priority="1")
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)

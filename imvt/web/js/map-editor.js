@@ -1,6 +1,6 @@
 // Interactive road editor on a Leaflet map, plus background layers and the "My image" overlay.
 // Everything goes through setScenario(newScenario) (immutable updates from scenario-edit.js).
-import { buildGeometry } from "./geom.js";
+import { buildGeometry, armLine, armPoint, projectOnPolyline } from "./geom.js";
 import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint } from "./geo.js";
 import * as E from "./scenario-edit.js";
 import { cloneScenario, compassLabel } from "./logic.js";
@@ -98,11 +98,15 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const gSel = L.layerGroup().addTo(map);
   const gHit = L.layerGroup().addTo(map);
   const gHandles = L.layerGroup().addTo(map);
+  const gBp = L.layerGroup().addTo(map);   // breakpoint + midpoint handles of the selected road
+  let bpKey = "";
 
   const scenario = () => getScenario();
   const origin = () => { const s = scenario(); return s && s.lat != null && s.lon != null ? { lat: s.lat, lon: s.lon } : fallbackOrigin; };
   const ll = (o, p) => { const r = toLatLon(o, p[0], p[1]); return [r.lat, r.lon]; };
-  const onArm = (a, s, off) => [a.u[0] * s + a.p[0] * off, a.u[1] * s + a.p[1] * off];
+  const onArm = armPoint;   // follows the curved axis of curved roads
+  const sideLine = (a, s0, s1, off) => armLine(a, s0, s1, off);
+  const roadPoly = (a, s0, s1, k) => [...armLine(a, s0, s1, -k), ...armLine(a, s0, s1, k).reverse()];
 
   /* ---------- history / commit ---------- */
   function after() { render(); syncCard(); updateToolbar(); if (opts.onChange) opts.onChange(scenario()); }
@@ -131,21 +135,21 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     gRoads.addLayer(L.polygon(geom.junction.polygon.map((p) => ll(o, p)), fill));
     for (const a of geom.arms) {
       const far = a.stopDist + a.length, k = a.kerbOffset;
-      gRoads.addLayer(L.polygon([onArm(a, a.stopDist - 0.5, -k), onArm(a, a.stopDist - 0.5, k), onArm(a, far, k), onArm(a, far, -k)].map((p) => ll(o, p)), fill));
+      gRoads.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far, k).map((p) => ll(o, p)), fill));
       const edge = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1.6, opacity: 0.85 };
-      gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 6, k), onArm(a, far, k)].map((p) => ll(o, p)), edge));
-      gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 6, -k), onArm(a, far, -k)].map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, k).map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, -k).map((p) => ll(o, p)), edge));
       const mh = a.mh;
       if (a.median) {
         gRoads.addLayer(L.polygon(a.median.map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#d7eccf", weight: 1.2, fillColor: "#7fb87a", fillOpacity: 0.95 }));
       } else {
         const c = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#f2c94c", weight: 1.4, opacity: 0.95 };
-        gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 1, mh), onArm(a, far, mh)].map((p) => ll(o, p)), c));
-        gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 1, -mh), onArm(a, far, -mh)].map((p) => ll(o, p)), c));
+        gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 1, far, mh).map((p) => ll(o, p)), c));
+        gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 1, far, -mh).map((p) => ll(o, p)), c));
       }
       const dash = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1, opacity: 0.7, dashArray: "6 8" };
-      for (let i = 1; i < a.nEntry; i++) gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 2, mh + i * a.laneWidth), onArm(a, far, mh + i * a.laneWidth)].map((p) => ll(o, p)), dash));
-      for (let i = 1; i < a.nExit; i++) gRoads.addLayer(L.polyline([onArm(a, a.stopDist + 2, -(mh + i * a.laneWidth)), onArm(a, far, -(mh + i * a.laneWidth))].map((p) => ll(o, p)), dash));
+      for (let i = 1; i < a.nEntry; i++) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, mh + i * a.laneWidth).map((p) => ll(o, p)), dash));
+      for (let i = 1; i < a.nExit; i++) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, -(mh + i * a.laneWidth)).map((p) => ll(o, p)), dash));
       // arm id chip
       const chipAt = onArm(a, Math.max(a.stopDist + 16, far - 30), 0);
       const armDef = s.approaches.find((x) => x.id === a.id);
@@ -153,8 +157,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       gRoads.addLayer(L.marker(ll(o, chipAt), { interactive: false, keyboard: false, pane: "imvt-sel", icon: L.divIcon({ className: "ime-chip-wrap", html: `<span class="ime-chip${a.id === selected ? " sel" : ""}">${esc(label)}</span>`, iconSize: [0, 0] }) }));
       // hit areas: accurate polygon + a >= 44 px wide invisible stroke so thin roads are tappable
       const hitOpts = { renderer: hitRenderer, pane: "imvt-hit", bubblingMouseEvents: false, className: "ime-hit" };
-      const poly = L.polygon([onArm(a, a.stopDist - 3, -k - 1), onArm(a, a.stopDist - 3, k + 1), onArm(a, far, k + 1), onArm(a, far, -k - 1)].map((p) => ll(o, p)), { ...hitOpts, stroke: false, fill: true, fillOpacity: 0 });
-      const line = L.polyline([onArm(a, a.stopDist + 2, 0), onArm(a, far, 0)].map((p) => ll(o, p)), { ...hitOpts, weight: 44, opacity: 0, lineCap: "butt" });
+      const poly = L.polygon(roadPoly(a, a.stopDist - 3, far, k + 1).map((p) => ll(o, p)), { ...hitOpts, stroke: false, fill: true, fillOpacity: 0 });
+      const line = L.polyline(sideLine(a, a.stopDist + 2, far, 0).map((p) => ll(o, p)), { ...hitOpts, weight: 44, opacity: 0, lineCap: "butt" });
       for (const lyr of [poly, line]) {
         lyr.on("click", (ev) => { L.DomEvent.stopPropagation(ev); if (tool === "select") select(a.id); });
         lyr.on("mouseover", () => { if (tool === "select") container.classList.add("ime-hover"); });
@@ -163,7 +167,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       }
       if (a.id === selected) {
         const accent = "#2f81f7";
-        gSel.addLayer(L.polygon([onArm(a, a.stopDist - 0.5, -k), onArm(a, a.stopDist - 0.5, k), onArm(a, far, k), onArm(a, far, -k)].map((p) => ll(o, p)),
+        gSel.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far, k).map((p) => ll(o, p)),
           { renderer: selRenderer, pane: "imvt-sel", interactive: false, color: accent, weight: 3, opacity: 1, fillColor: accent, fillOpacity: 0.16 }));
       }
     }
@@ -172,7 +176,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   /* ---------- handles ---------- */
-  function clearHandles() { gHandles.clearLayers(); markers.clear(); centreMarker = null; handleKey = ""; }
+  function clearHandles() { gHandles.clearLayers(); gBp.clearLayers(); bpKey = ""; markers.clear(); centreMarker = null; handleKey = ""; }
 
   function placeHandles() {
     if (!geom) return clearHandles();
@@ -186,7 +190,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         const isSel = a.id === selected;
         const m = L.marker([0, 0], {
           draggable: isSel && tool === "select", keyboard: false, autoPan: false, zIndexOffset: isSel ? 1000 : 0,
-          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-end${isSel ? " ime-handle" : ""}" title="${isSel ? "Drag to rotate and resize" : "Select road " + esc(a.id)}"><span>${isSel ? svgHtml(["M7 12h10", "M9 8l-4 4 4 4", "M15 8l4 4-4 4"], 18) : ""}</span></div>`, iconSize: [48, 48], iconAnchor: [24, 24] }),
+          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-end${isSel ? " ime-handle" : ""}" title="${isSel ? "Drag to move the end of the road (turn and resize)" : "Select road " + esc(a.id)}"><span>${isSel ? svgHtml(["M7 12h10", "M9 8l-4 4 4 4", "M15 8l4 4-4 4"], 18) : ""}</span></div>`, iconSize: [48, 48], iconAnchor: [24, 24] }),
         });
         if (isSel) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
         markers.set(a.id, m);
@@ -204,6 +208,84 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       if (m && !(gesture && gesture.id === a.id)) m.setLatLng(ll(o, onArm(a, a.stopDist + a.length, 0)));
     }
     if (centreMarker && !(gesture && gesture.kind === "centre")) centreMarker.setLatLng(ll(o, [0, 0]));
+    placeBreakpoints();
+  }
+
+
+  /* ---------- breakpoints (curved roads) ---------- */
+  const BP_ICON = L.divIcon({ className: "ime-end-wrap", html: '<div class="ime-bp" title="Drag to bend the road. Double-click or long-press to remove this point."><span></span></div>', iconSize: [44, 44], iconAnchor: [22, 22] });
+  const MID_ICON = L.divIcon({ className: "ime-end-wrap", html: '<div class="ime-mid" title="Add a bend point here"><span>+</span></div>', iconSize: [44, 44], iconAnchor: [22, 22] });
+  const armDef = () => scenario()?.approaches.find((x) => x.id === selected);
+
+  function placeBreakpoints() {
+    const def = selected && tool === "select" && geom ? armDef() : null;
+    const a = def && geom.arms.find((x) => x.id === selected);
+    if (!a) { if (bpKey) { gBp.clearLayers(); bpKey = ""; } return; }
+    if (gesture) return;
+    const pts = def.shape || [];
+    const key = `${selected}|${JSON.stringify(pts)}|${def.bearing_deg}|${a.stopDist.toFixed(1)}`;
+    if (key === bpKey) return;
+    gBp.clearLayers(); bpKey = key;
+    const o = origin();
+    const id = selected, stopDist = a.stopDist;
+    // breakpoints: every point except the last (the end handle owns it)
+    for (let i = 0; i < pts.length - 1; i++) wireBreakpoint(L.marker(ll(o, pts[i]), { icon: BP_ICON, draggable: true, keyboard: false, autoPan: false, zIndexOffset: 700 }), id, i, stopDist).addTo(gBp);
+    // "+" midpoints on the (smoothed) centreline of every segment
+    const chain = pts.length ? pts : [onArm(a, a.stopDist + a.length, 0)];
+    const startPt = a.axis ? a.axis[0] : onArm(a, a.stopDist + 4, 0);
+    for (let k = 0; k < chain.length; k++) {
+      const p0 = k === 0 ? startPt : chain[k - 1], p1 = chain[k];
+      let m = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2];
+      if (a.axis) { const r = projectOnPolyline(a.axis, m[0], m[1]); m = onArm(a, a.stopDist + r.s, 0); }
+      if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 14) continue;   // too short for a separate handle
+      const mk = L.marker(ll(o, m), { icon: MID_ICON, draggable: false, keyboard: false, zIndexOffset: 500 });
+      mk.on("click", (ev) => { L.DomEvent.stopPropagation(ev); commit(E.insertShapePoint(scenario(), id, k, [+m[0].toFixed(1), +m[1].toFixed(1)], { stopDist }), "Cannot add more bend points (max 20)."); });
+      mk.addTo(gBp);
+    }
+  }
+
+  function wireBreakpoint(marker, id, idx, stopDist) {
+    let timer = null, start = null, fired = false;
+    const cancel = () => { clearTimeout(timer); timer = null; };
+    const remove = () => { fired = true; cancel(); gesture = null; commit(E.deleteShapePoint(scenario(), id, idx, { stopDist }), "Cannot remove that point."); };
+    marker.on("add", () => {
+      const el = marker.getElement(); if (!el) return;
+      el.addEventListener("pointerdown", (ev) => {
+        fired = false; start = [ev.clientX, ev.clientY]; cancel();
+        timer = setTimeout(remove, 650);
+      });
+      el.addEventListener("pointermove", (ev) => { if (start && Math.hypot(ev.clientX - start[0], ev.clientY - start[1]) > 8) cancel(); });
+      el.addEventListener("pointerup", cancel); el.addEventListener("pointercancel", cancel);
+      el.addEventListener("dblclick", (ev) => { ev.preventDefault(); ev.stopPropagation(); if (!fired) remove(); });
+    });
+    marker.on("click", (ev) => L.DomEvent.stopPropagation(ev));   // a listener makes Leaflet keep the click off the map (which would deselect)
+    const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -20], className: "ime-tip" });
+    marker.on("dragstart", () => {
+      cancel();
+      if (fired) return;
+      gesture = { kind: "bp", id, before: cloneScenario(scenario()) };
+      gBp.eachLayer((l) => { if (l !== marker && !l.dragging?.enabled()) gBp.removeLayer(l); });
+      marker.bindTooltip(tip).openTooltip();
+    });
+    marker.on("drag", (ev) => {
+      if (!gesture || gesture.kind !== "bp") return;
+      const cur = scenario(), o = origin(), pos = marker.getLatLng();
+      const [x, y] = toXY(o, pos.lat, pos.lng);
+      const free = !!(ev.originalEvent && ev.originalEvent.shiftKey);
+      const next = E.moveShapePoint(cur, id, idx, [x, y], { free, stopDist });
+      if (next !== cur) live(next);
+      const d = scenario().approaches.find((q) => q.id === id);
+      if (d && d.shape[idx]) marker.setLatLng(ll(o, d.shape[idx]));
+      tip.setContent(idx === 0 ? `${String(Math.round(d.bearing_deg)).padStart(3, "0")}° ${compassLabel(d.bearing_deg)}${free ? " · free" : ""}` : `${Math.round(Math.hypot(...d.shape[idx]))} m out`);
+    });
+    marker.on("dragend", () => {
+      cancel();
+      const g = gesture; gesture = null;
+      marker.unbindTooltip();
+      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) history.push(g.before);
+      bpKey = ""; handleKey = ""; after();
+    });
+    return marker;
   }
 
   function wireEndHandle(marker, id) {
@@ -232,6 +314,18 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       const [x, y] = toXY(o, pos.lat, pos.lng);
       const shift = !!(ev.originalEvent && ev.originalEvent.shiftKey);
       const isFree = free || shift;
+      const def = cur.approaches.find((q) => q.id === id);
+      if (def && def.shape && def.shape.length) {   // curved road: the end handle moves only the last breakpoint
+        const g0 = geom && geom.arms.find((q) => q.id === id);
+        const nxt = E.moveShapePoint(cur, id, def.shape.length - 1, [x, y], { free: isFree, stopDist: g0 ? g0.stopDist : 12 });
+        bad = nxt === cur;
+        marker.getElement()?.classList.toggle("ime-bad", bad);
+        if (nxt !== cur) live(nxt);
+        const d2 = scenario().approaches.find((q) => q.id === id);
+        if (d2) marker.setLatLng(ll(o, d2.shape[d2.shape.length - 1]));
+        tip.setContent(`${compassLabel(d2.bearing_deg)} · end ${Math.round(Math.hypot(...d2.shape[d2.shape.length - 1]))} m from centre${isFree ? " · free" : ""}`);
+        return;
+      }
       let b = bearingOfXY(x, y);
       if (!isFree) b = snapAngle(b, 5);
       const arm = buildGeometry(cur).arms.find((a) => a.id === id);
@@ -432,7 +526,14 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       medianRow,
       seg("way", "Traffic", [["both", "Two-way"], ["entry", "Entry only"], ["exit", "Exit only"]], (v) => commit(E.setOneWay(scenario(), selected, v), "Another road must still allow entry.")),
       h("label", { class: "ime-row ime-switch" }, h("span", { class: "ime-lbl", text: "Free left (slip lane)" }), ui.freeLeft),
-      h("div", { class: "ime-row" }, h("span", { class: "ime-lbl", text: "Length (m)" }),
+      ui.curveRow = h("div", { class: "ime-row col ime-curve" },
+        h("span", { class: "ime-lbl", text: "Shape" }),
+        h("div", { class: "ime-curve-hint", text: "Tap a + on the road to add a bend point, drag points to curve it. Double-click or long-press a point to remove it." }),
+        ui.straighten = h("button", { type: "button", class: "ime-straighten", onclick: () => {
+          const g = geom && geom.arms.find((q) => q.id === selected);
+          commit(E.straighten(scenario(), selected, { stopDist: g ? g.stopDist : 12 }));
+        } }, icon(["M4 12h16"], 18), h("span", { text: "Straighten road" }))),
+      ui.lenRow = h("div", { class: "ime-row" }, h("span", { class: "ime-lbl", text: "Length (m)" }),
         h("div", { class: "ime-stepper" },
           h("button", { type: "button", class: "ime-step", "aria-label": "Shorter", onclick: () => commit(E.setLength(scenario(), selected, arm().length_m - 10)) }, icon(["M6 12h12"], 18)),
           ui.length,
@@ -459,7 +560,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.chip.textContent = a.id;
     if (document.activeElement !== ui.name) ui.name.value = a.name || "";
     const way = E.getOneWay(a);
-    ui.sub.textContent = `Bearing ${Math.round(a.bearing_deg)}° ${compassLabel(a.bearing_deg)} · ${a.length_m} m long · drag the blue handle to turn or resize`;
+    const curved = !!(a.shape && a.shape.length);
+    ui.sub.textContent = `Bearing ${Math.round(a.bearing_deg)}° ${compassLabel(a.bearing_deg)} · ${a.length_m} m long · ` + (curved ? `${a.shape.length} bend point${a.shape.length === 1 ? "" : "s"} · drag the blue handle to move the end` : "drag the blue handle to turn or resize");
+    ui.straighten.hidden = !curved; ui.lenRow.hidden = curved;
     const nIn = entryN(a);
     ui.inVal.textContent = String(nIn); ui.outVal.textContent = String(a.exit_lanes);
     ui.inMinus.disabled = nIn <= 0 || (nIn === 1 && a.exit_lanes === 0);

@@ -21,6 +21,14 @@ It is built for Indian mixed traffic and left-hand driving.
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
 
+## What's new in v0.4
+
+- **Curved roads**: select a road, tap **+** to add bend points, drag them to shape the road, and double-click or long-press one
+  to remove it. **Straighten road** resets the shape. Imports from OpenStreetMap pick up real road bends automatically.
+- **Lane discipline**: in the Tune panel, set each design to Strict, Moderate or Chaotic (a 0–1 slider). At low discipline,
+  vehicles use the whole carriageway, two-wheelers and autos fill gaps and creep to the front, and cars straddle lanes. This
+  affects the live simulation only. The analytic numbers already size capacity by carriageway width (IRC:SP:41).
+
 ## Screenshots
 
 **Map workspace (v0.3)**: draw or import a junction and vehicles start moving immediately. Split view runs Design A
@@ -142,6 +150,7 @@ width-based saturation flow and Webster timing. Every assumption, formula and de
 - Results depend on real counts. Default volumes are placeholders and should be replaced with surveyed turning counts.
 - OpenStreetMap data quality varies. Lane counts, one-way tags and missing arms are common, so check the geometry first.
 - Mixed traffic is approximated with PCU factors in the analytic engine. Lane discipline and informal crossings are not modelled explicitly.
+- Lane-discipline mode can occasionally show small (<1 m) vehicle overlaps at very high demand.
 - The live simulation is a visual, plausibility-level model (IDM car-following, gap reservation at conflicts, two-wheeler
   lateral offsets). There are no lane changes or pedestrians yet, and free-left slips are drawn with a generous radius. Use the
   analytic or SUMO engine for numbers.

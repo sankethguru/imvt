@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildGeometry, pathLength, pointAt, ARM_LENGTH, destination } from "../imvt/web/js/geom.js";
+import { buildGeometry, pathLength, pointAt, ARM_LENGTH, destination, projectOnPolyline, polylineLength } from "../imvt/web/js/geom.js";
 
 function scen(bearings, { lanes = 2, ids, control = {}, ban = [], flyover = [], freeLeft = [] } = {}) {
   const names = ids || { 0: "N", 90: "E", 180: "S", 270: "W" };
@@ -231,4 +231,102 @@ test("length_m is respected for lanes, paths and bounds", () => {
   assert.ok(g.bounds.maxY >= N.stopDist + 199);
   // default stays 120
   assert.equal(arm(buildGeometry(four()), "E").length, 120);
+});
+
+/* ---------- v0.4 curved arms ---------- */
+function withShape(id, shape, o = {}) {
+  const sc = four(o);
+  sc.approaches.find((a) => a.id === id).shape = shape;
+  return sc;
+}
+const S_BEND = [[0, 40], [0, 60], [25, 100], [25, 140]];
+const BEND90 = [[50, 0], [100, 0], [100, -70]];
+
+test("projectOnPolyline: arc length, signed lateral offset (+ left), segment index", () => {
+  const poly = [[0, 0], [10, 0], [10, 10]];
+  const a = projectOnPolyline(poly, 5, 2);
+  assert.ok(Math.abs(a.s - 5) < 1e-9 && Math.abs(a.d - 2) < 1e-9 && a.i === 0);
+  const b = projectOnPolyline(poly, 12, 5);
+  assert.ok(Math.abs(b.s - 15) < 1e-9 && Math.abs(b.d + 2) < 1e-9 && b.i === 1);
+  assert.equal(polylineLength(poly), 20);
+});
+
+test("empty shape is identical to a straight arm (2-point lane centres)", () => {
+  const g0 = buildGeometry(four());
+  const g1 = buildGeometry(withShape("N", []));
+  assert.deepEqual(g1.arms.map((a) => a.entry), g0.arms.map((a) => a.entry));
+  assert.deepEqual(g1.movements.map((m) => m.path), g0.movements.map((m) => m.path));
+  assert.ok(g0.arms.every((a) => !a.curved && a.entry.every((l) => l.centre.length === 2)));
+});
+
+test("S-bend arm: lane centres are dense polylines that follow the shape", () => {
+  const g = buildGeometry(withShape("N", S_BEND));
+  const N = arm(g, "N");
+  assert.ok(N.curved);
+  for (const l of [...N.entry, ...N.exit]) {
+    assert.ok(l.centre.length > 50);
+    for (let i = 1; i < l.centre.length; i++) assert.ok(Math.hypot(l.centre[i][0] - l.centre[i - 1][0], l.centre[i][1] - l.centre[i - 1][1]) <= 1.2);
+  }
+  const e0 = N.entry[0].centre;
+  assert.ok(Math.abs(e0[0][0] - 25 - 6) < 1.5 && e0[0][1] > 130, "far end is ~laneOffset right of the last shape point");
+  assert.ok(Math.abs(e0[e0.length - 1][0] - 6) < 1e-6 && Math.abs(e0[e0.length - 1][1] - N.stopDist) < 1e-6, "ends on the straight stop line");
+  assert.ok(N.length > 100 && N.length < 140);
+});
+
+test("90 degree bend: arm turns and exit lanes end heading south", () => {
+  const g = buildGeometry(withShape("E", BEND90));
+  const E = arm(g, "E");
+  const far = E.exit[0].centre[E.exit[0].centre.length - 1];
+  assert.ok(far[0] > 90 && far[1] < -50, "end is south-east");
+  const e = E.entry[0].centre;
+  assert.ok(e[0][1] < 0 && Math.abs(e[0][1] + 100 * 0) > 0);
+});
+
+test("offset lanes stay parallel on curves (spacing = lane width within 5%)", () => {
+  for (const [id, shape] of [["N", S_BEND], ["E", BEND90]]) {
+    const g = buildGeometry(withShape(id, shape));
+    const A = arm(g, id);
+    const a = A.entry[0].centre;
+    for (const q of A.entry[1].centre) {
+      const r = projectOnPolyline(a, q[0], q[1]);
+      if (r.s < 1 || r.s > pathLength(a) - 1) continue;
+      assert.ok(Math.abs(Math.abs(r.d) - 3.5) / 3.5 < 0.05, `${id}: spacing ${r.d}`);
+    }
+    const x0 = A.exit[0].centre, x1 = A.exit[1].centre;
+    for (const q of x1) {
+      const r = projectOnPolyline(x0, q[0], q[1]);
+      if (r.s < 1 || r.s > pathLength(x0) - 1) continue;
+      assert.ok(Math.abs(Math.abs(r.d) - 3.5) / 3.5 < 0.05);
+    }
+  }
+});
+
+test("movement paths are continuous and start/end on the curved lanes", () => {
+  const g = buildGeometry(withShape("N", S_BEND));
+  const N = arm(g, "N");
+  for (const m of g.movements) {
+    for (let i = 1; i < m.path.length; i++) assert.ok(Math.hypot(m.path[i][0] - m.path[i - 1][0], m.path[i][1] - m.path[i - 1][1]) < 1.6, `${m.key} gap`);
+  }
+  const m = mv(g, "N:through");
+  const lane = N.entry[m.entryLane].centre;
+  const p0 = m.path[0];
+  assert.ok(Math.hypot(p0[0] - lane[0][0], p0[1] - lane[0][1]) < 1e-6);
+  const toArm = arm(g, m.to);
+  const last = m.path[m.path.length - 1], ex = toArm.exit[m.exitLane].centre;
+  assert.ok(Math.hypot(last[0] - ex[ex.length - 1][0], last[1] - ex[ex.length - 1][1]) < 1e-6);
+  const incoming = mv(g, "S:through");
+  const exN = N.exit[incoming.exitLane].centre;
+  assert.ok(Math.hypot(incoming.path[incoming.path.length - 1][0] - exN[exN.length - 1][0], incoming.path[incoming.path.length - 1][1] - exN[exN.length - 1][1]) < 1e-6);
+});
+
+test("tight bend: inner lane never self-intersects or reverses", () => {
+  const sc = withShape("N", [[0, 30], [0, 40], [30, 45], [40, 45]], { lanes: 3 });
+  const g = buildGeometry(sc);
+  for (const l of arm(g, "N").entry) {
+    for (let i = 2; i < l.centre.length; i++) {
+      const a = [l.centre[i - 1][0] - l.centre[i - 2][0], l.centre[i - 1][1] - l.centre[i - 2][1]];
+      const b = [l.centre[i][0] - l.centre[i - 1][0], l.centre[i][1] - l.centre[i - 1][1]];
+      assert.ok(a[0] * b[0] + a[1] * b[1] > 0, "no reversal");
+    }
+  }
 });

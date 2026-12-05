@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from imvt import __version__, osm
 from imvt.engine.geometry import destination
-from imvt.models import Scenario
+from imvt.models import Approach, Scenario
 
 FIXTURES = Path(__file__).parent / "fixtures"
 LAT0, LON0 = 12.9716, 77.5946
@@ -528,3 +530,85 @@ def test_new_fields_round_trip_through_analytic_engine(tmp_path, capsys):
     assert main(["evaluate", str(path), "--json"]) == 0
     results = Results.model_validate_json(capsys.readouterr().out)
     assert results.throughput_vph > 0
+
+
+# ------------------------------------------------------------------ arm shape (v0.4)
+
+
+def test_curved_arm_shape_follows_the_way():
+    sc = osm.extract_junction(load("curved_arm"), LAT0, LON0)
+    n = by_id(sc)["N"]
+    # bend node 50 m out (north), arm end 70 m further on at bearing 60
+    assert n.shape == pytest.approx([(0.0, 50.0), (60.62, 85.0)], abs=0.5)
+    assert osm._polyline_length([(0.0, 0.0), *n.shape]) == pytest.approx(120.0, abs=1.0)
+    assert len(n.shape) <= 12
+    # bearing_deg is the direction of the first segment
+    assert n.bearing_deg == pytest.approx(osm._shape_bearing(n.shape), abs=0.1)
+    assert n.bearing_deg == pytest.approx(0.0, abs=0.1)
+
+
+def test_straight_arms_have_empty_shape():
+    arms = by_id(osm.extract_junction(load("curved_arm"), LAT0, LON0))
+    assert all(arms[a].shape == [] for a in ("E", "S", "W"))
+    for name in ("cross_4way", "t_junction", "divided_arterial", "oneway_arm", "wide_divided"):
+        sc = osm.extract_junction(load(name), LAT0, LON0)
+        assert all(a.shape == [] for a in sc.approaches), name
+
+
+def test_kinked_arm_is_reanchored_on_its_bearing():
+    # the first node is 18 m out at 30 deg, but the arm bearing (50 m point) is about 10 deg
+    sc = osm.extract_junction(load("kinked_arm"), LAT0, LON0)
+    n = by_id(sc)["N"]
+    assert 0 < n.bearing_deg < 15
+    assert 2 <= len(n.shape) <= 12
+    assert osm._shape_bearing(n.shape) == pytest.approx(n.bearing_deg, abs=1.0)
+    # the 15 m anchor sits on the arm bearing; the rest of the curve is kept
+    assert math.hypot(*n.shape[0]) == pytest.approx(15.0, abs=0.1)
+    assert n.shape[0][0] > 0 and n.shape[0][1] > 0
+
+
+def test_arm_shape_is_simplified_to_at_most_12_points():
+    # wiggly centreline, 120 m long, 1 m sampled
+    path = [(0.0, 0.0)] + [(s, 6.0 * math.sin(s / 5.0)) for s in range(1, 121)]
+    shape = osm._arm_shape([path])
+    assert 2 <= len(shape) <= 12
+    assert shape[-1] == pytest.approx((120.0, 6.0 * math.sin(24.0)), abs=0.5)
+
+
+def test_arm_shape_straight_path_is_empty():
+    path = [(0.0, 0.0)] + [(0.0, float(s)) for s in range(1, 121)]
+    assert osm._arm_shape([path]) == []
+
+
+def test_merged_carriageways_give_the_mean_centreline():
+    # 50 m straight north, then 70 m at bearing 60; each carriageway is offset 4 m east or west
+    centre = [(0.0, 0.0)] + [(0.0, float(s)) for s in range(1, 51)]
+    centre += [(70.0 * math.sin(math.radians(60)) * t / 70.0, 50.0 + 70.0 * math.cos(math.radians(60)) * t / 70.0)
+               for t in range(1, 71)]
+    west = [(0.0, 0.0)] + [(x - 4.0, y) for x, y in centre[1:]]
+    east = [(0.0, 0.0)] + [(x + 4.0, y) for x, y in centre[1:]]
+    shape = osm._arm_shape([west, east])
+    assert shape[0] == pytest.approx((0.0, 50.0), abs=0.5)
+    assert shape[-1] == pytest.approx((60.62, 85.0), abs=0.5)
+
+
+def test_shape_validator_rejects_too_many_points_and_far_points():
+    ok = [(0.0, float(i)) for i in range(1, 21)]
+    assert len(Approach(id="N", bearing_deg=0, shape=ok).shape) == 20
+    with pytest.raises(ValidationError):
+        Approach(id="N", bearing_deg=0, shape=[(0.0, float(i)) for i in range(1, 22)])
+    with pytest.raises(ValueError):
+        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(0.0, 501.0)]), Approach(id="E", bearing_deg=90)])
+    with pytest.raises(ValueError):
+        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(-600.0, 0.0)]), Approach(id="E", bearing_deg=90)])
+
+
+def test_analytic_results_ignore_shape():
+    from imvt.engine import analytic
+
+    curved = osm.extract_junction(load("curved_arm"), LAT0, LON0)
+    straight = curved.model_copy(deep=True)
+    for a in straight.approaches:
+        a.shape = []
+        a.bearing_deg = by_id(curved)[a.id].bearing_deg
+    assert analytic.evaluate(curved).model_dump() == analytic.evaluate(straight).model_dump()

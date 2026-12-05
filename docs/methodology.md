@@ -13,6 +13,34 @@ before relying on absolute numbers.
   A movement with no destination arm is skipped with a warning. Disallowed movements are
   removed; allowed zero-volume movements are reported with v/c 0, delay 0, LOS A.
 
+## Arm shape (curved roads)
+- `Approach.shape` is an optional centreline in local metres (x east, y north) from the junction
+  centre outward, with at most 20 points and each point within 500 m. An empty shape means the
+  arm is straight along `bearing_deg` for `length_m`.
+- `bearing_deg` is the direction of the first shape segment, because turn assignment (left = nearest
+  bearing + 90, and so on) depends on it.
+- **OSM import.** The arm's way is followed from the junction out to 120 m (the arm end is the way
+  point at 120 m, or the way's last node). A merged divided arm takes the mean of its two carriageways,
+  sampled at equal arc length (1 m), so the centreline lies midway between them. The centreline is simplified
+  with Douglas-Peucker at 2 m tolerance, raised in steps until there are at most 12 points. An arm whose
+  centreline deviates less than 3 m from a straight line keeps an empty shape. If the first
+  segment disagrees with the arm bearing measured 50 m out by more than 15 degrees (for example, a
+  kink right at the junction), the shape is re-anchored: a point 15 m out along `bearing_deg` is put
+  first, the next point is dropped if it lies within 5 m of it, and the rest of the shape is kept (still at most 12 points).
+- **Analytic engine.** Curvature is not modelled: capacity uses lane count and lane width only, per IRC:SP:41.
+  The shape affects analytic results only through `bearing_deg`, which can change turn assignment.
+- **SUMO engine.** The shape becomes the SUMO `shape` attribute of the arm's `in_` and `out_` edges, in
+  the synthetic frame (centre at the origin), and the arm node sits at the shape's end. Straight arms keep
+  the 200 m straight edge and no `shape` attribute.
+
+## Lane discipline
+- `Scenario.lane_discipline` (0 to 1, default 1) describes the simulated traffic behaviour. 1 is strict lane
+  discipline, where vehicles keep to their lanes. 0 is no lane discipline, where vehicles use the whole
+  carriageway. The value is a simulation setting: the analytic engine (width-based capacity per IRC:SP:41)
+  does not read it, so analytic results do not change with it.
+- Lane sharing in the analytic engine (see above) stays as it is. Lane discipline changes how vehicles
+  fill the approach in a microsimulation, so it is not an analytic input.
+
 ## Estimated volumes (placeholder, not counts)
 When a junction is imported from OpenStreetMap, or a blank template is created, no traffic counts
 exist. IMVT fills every movement with an **estimated** volume so the model runs and animates at once.

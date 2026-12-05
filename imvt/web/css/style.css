@@ -284,7 +284,7 @@ td.center, th.center { text-align: center; }
 
 /* compact sim bar over the map */
 .simbar { position: absolute; z-index: 900; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: .6rem; padding: .35rem .6rem .35rem .4rem;
-  background: rgba(15, 20, 27, .82); color: #e6eaf0; border-radius: 999px; backdrop-filter: blur(6px); box-shadow: 0 6px 20px rgba(0, 0, 0, .35); max-width: calc(100% - 20px); }
+  background: rgba(15, 20, 27, .82); color: #e6eaf0; border-radius: 26px; backdrop-filter: blur(6px); box-shadow: 0 6px 20px rgba(0, 0, 0, .35); max-width: calc(100% - 20px); }
 .simbar button { color: inherit; border-color: rgba(255, 255, 255, .22); background: rgba(255, 255, 255, .08); }
 .simbar button:hover:not(:disabled) { border-color: #fff; }
 .simbar .play { width: 2.5rem; height: 2.5rem; border-radius: 50%; padding: 0; background: #2bb673; border-color: #2bb673; position: relative; flex: none; }
@@ -295,10 +295,15 @@ td.center, th.center { text-align: center; }
 .simbar .seg button { border: 0; border-radius: 0; padding: .3rem .55rem; background: transparent; font-size: .85rem; font-weight: 600; min-width: 2.2rem; }
 .simbar .seg button.on { background: #fff; color: #0f141b; }
 .simbar .tune { padding: .3rem .7rem; font-size: .85rem; }
-.simbar .tune-panel { display: none; gap: .9rem; align-items: center; font-size: .8rem; }
+.simbar .tune-panel { display: none; gap: .5rem .9rem; align-items: center; font-size: .8rem; flex-wrap: wrap; max-width: 41rem; }
 .simbar .tune-panel label { display: flex; align-items: center; gap: .4rem; white-space: nowrap; }
 .simbar .tune-panel input[type=range] { width: 6.5rem; accent-color: #2bb673; }
 .simbar .tune-panel b { min-width: 2.6rem; font-variant-numeric: tabular-nums; }
+.simbar .ld-rows { flex-basis: 100%; display: flex; flex-direction: column; gap: .3rem; padding-top: .25rem; border-top: 1px solid rgba(255, 255, 255, .14); }
+.simbar .ld-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.simbar .ld-row[hidden] { display: none; }
+.simbar .ld-row .ld-name { min-width: 7.2rem; font-weight: 600; }
+.simbar .ld-presets button { font-size: .78rem; padding: .22rem .5rem; min-width: 0; }
 .simbar.tune-open .tune-panel { display: flex; }
 @media (min-width: 900px) { .simbar .tune { display: none; } .simbar .tune-panel { display: flex; } }
 @media (max-width: 899px) {

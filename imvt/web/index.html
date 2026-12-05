@@ -73,11 +73,21 @@
               <div class="seg" role="group" aria-label="Simulation speed">
                 <button type="button" data-speed="1">1&times;</button><button type="button" data-speed="2">2&times;</button><button type="button" data-speed="5">5&times;</button><button type="button" data-speed="10">10&times;</button>
               </div>
-              <button type="button" id="tune-btn" class="tune" aria-expanded="false" aria-controls="tune-panel" title="Demand, two-wheelers, road opacity">Tune</button>
+              <button type="button" id="tune-btn" class="tune" aria-expanded="false" aria-controls="tune-panel" title="Demand, two-wheelers, lane discipline, road opacity">Tune</button>
               <div class="tune-panel" id="tune-panel">
                 <label>Demand <input type="range" id="demand-range" min="0.25" max="2" step="0.05" value="1"><b id="demand-val">1.00&times;</b></label>
                 <label>Two-wheelers <input type="range" id="tw-range" min="0" max="80" step="1" value="55"><b id="tw-val">55%</b></label>
                 <label>Roads <input type="range" id="opacity-range" min="0.35" max="1" step="0.05" value="0.85"><b id="opacity-val">85%</b></label>
+                <div class="ld-rows" id="ld-rows">
+                  <div class="ld-row" data-design="baseline">
+                    <label title="How closely vehicles keep to lanes. 1 = strict lanes, 0 = every gap is used, bikes creep to the front, cars straddle lanes"><span class="ld-name" id="ld-name-baseline">Lane discipline</span> <input type="range" id="ld-range-baseline" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design A"><b id="ld-val-baseline">1.00</b></label>
+                    <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design A"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
+                  </div>
+                  <div class="ld-row" data-design="proposed" hidden>
+                    <label title="Lane discipline of Design B"><span class="ld-name" id="ld-name-proposed">Lane discipline B</span> <input type="range" id="ld-range-proposed" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design B"><b id="ld-val-proposed">1.00</b></label>
+                    <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design B"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

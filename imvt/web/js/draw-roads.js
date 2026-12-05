@@ -13,6 +13,7 @@
 // Palettes: mode "dark" | "light" (opaque ground, for the stand-alone sim view) and "map" (no ground, dark asphalt that
 // reads over OSM / satellite / user images). Medians come from geometry.arms[].median (polygon) as built by geom.js.
 import { VEHICLE_TYPES } from "./sim.js";
+import { armLine } from "./geom.js";
 
 export const ARM_LEN = 120;
 export const SIGNAL_COLOURS = { green: "#22d36b", amber: "#ffb020", red: "#ff4040" };
@@ -64,6 +65,7 @@ export function rrect(ctx, x, y, w, h, r) {
   ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r); ctx.closePath();
 }
 function lineXY(c, a, b) { c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); }
+function strokePath(c, pts) { c.beginPath(); pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]))); c.stroke(); }
 function tracePoly(c, pts) { c.beginPath(); pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]))); c.closePath(); }
 function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
 function mixHex(h, to, k) {
@@ -113,12 +115,8 @@ export function drawAsphalt(c, geometry, cl) {
       c.lineTo(a.u[0] * s1 - a.p[0] * (k + fl), a.u[1] * s1 - a.p[1] * (k + fl));
       c.closePath(); c.fill();
     }
-    c.beginPath();
-    c.moveTo(a.p[0] * k, a.p[1] * k);
-    c.lineTo(a.p[0] * k + a.u[0] * far, a.p[1] * k + a.u[1] * far);
-    c.lineTo(-a.p[0] * k + a.u[0] * far, -a.p[1] * k + a.u[1] * far);
-    c.lineTo(-a.p[0] * k, -a.p[1] * k);
-    c.closePath(); c.fill();
+    const right = armLine(a, 0, far, k), left = armLine(a, 0, far, -k);
+    tracePoly(c, [...right, ...left.reverse()]); c.fill();
   }
   tracePoly(c, geometry.junction.polygon); c.fill();
   // slip-lane carriageways (outlined so the kerb shows through when asphalt is translucent)
@@ -139,7 +137,7 @@ export function drawMedians(c, geometry, cl) {
     tracePoly(c, a.median); c.fill(); c.stroke();
     // thin highlight line down the middle so a divider reads as raised planting
     c.strokeStyle = cl.islandEdge; c.globalAlpha = 0.35; c.lineWidth = 0.15; c.setLineDash([2, 3]);
-    lineXY(c, [a.u[0] * (a.stopDist || 12) + a.u[0] * (a.medianW / 2), a.u[1] * (a.stopDist || 12) + a.u[1] * (a.medianW / 2)], [a.u[0] * armFar(a), a.u[1] * armFar(a)]);
+    strokePath(c, armLine(a, (a.stopDist || 12) + a.medianW / 2, armFar(a), 0));
     c.setLineDash([]); c.globalAlpha = 1;
   }
 }
@@ -214,7 +212,7 @@ export function drawMarkings(c, geometry, cl) {
   for (const a of geometry.arms) {
     const far = armFar(a), k = a.kerbOffset, s0 = a.stopDist || 12;
     for (const sg of [1, -1]) {
-      lineXY(c, [sg * a.p[0] * k + a.u[0] * s0, sg * a.p[1] * k + a.u[1] * s0], [sg * a.p[0] * k + a.u[0] * far, sg * a.p[1] * k + a.u[1] * far]);
+      strokePath(c, armLine(a, s0, far, sg * k));
     }
   }
   // corner kerb arcs: short polygon pieces (mouth segments are long, corner samples are short)
@@ -235,20 +233,15 @@ export function drawMarkings(c, geometry, cl) {
     const s0 = a.stopDist || 12, far = armFar(a);
     if (!a.median) { // painted double centre line
       c.strokeStyle = cl.median; c.lineWidth = 0.14; c.setLineDash([]);
-      for (const sg of [1, -1]) lineXY(c, [a.u[0] * s0 + a.p[0] * 0.3 * sg, a.u[1] * s0 + a.p[1] * 0.3 * sg], [a.u[0] * far + a.p[0] * 0.3 * sg, a.u[1] * far + a.p[1] * 0.3 * sg]);
+      for (const sg of [1, -1]) strokePath(c, armLine(a, s0, far, 0.3 * sg));
     }
     c.strokeStyle = cl.lane; c.lineWidth = 0.13; c.setLineDash([3, 4.5]);
-    for (const lanes of [a.entry, a.exit]) {
-      for (let i = 0; i + 1 < lanes.length; i++) {
-        const A = lanes[i].centre, B = lanes[i + 1].centre;
-        lineXY(c, [(A[0][0] + B[0][0]) / 2, (A[0][1] + B[0][1]) / 2], [(A[1][0] + B[1][0]) / 2, (A[1][1] + B[1][1]) / 2]);
-      }
-    }
+    for (let i = 0; i + 1 < a.entry.length; i++) strokePath(c, armLine(a, s0, far, a.mh + (a.entry.length - i - 1) * a.laneWidth).reverse());
+    for (let i = 0; i + 1 < a.exit.length; i++) strokePath(c, armLine(a, s0, far, -(a.mh + (a.exit.length - i - 1) * a.laneWidth)));
     c.setLineDash([]);
     c.strokeStyle = cl.edge; c.lineWidth = 0.12;
     for (const sg of [1, -1]) {
-      const k = (a.kerbOffset - 0.3) * sg;
-      lineXY(c, [a.u[0] * s0 + a.p[0] * k, a.u[1] * s0 + a.p[1] * k], [a.u[0] * far + a.p[0] * k, a.u[1] * far + a.p[1] * k]);
+      strokePath(c, armLine(a, s0, far, (a.kerbOffset - 0.3) * sg));
     }
     if (rb) {
       const r0 = rb.rOuter + 0.8, r1 = s0 + 9;
@@ -295,7 +288,8 @@ function defaultScratch(w, h) {
 
 /**
  * Draw the static road surface and markings. opts: { mode: "dark"|"light"|"map", palette, asphaltOpacity (0..1, default 1),
- * ground (default true when the palette has a ground colour), createCanvas(w,h) for the translucent-asphalt scratch layer }.
+ * ground (default true when the palette has a ground colour), createCanvas(w,h) for the translucent-asphalt scratch layer,
+ * laneMarkingAlpha (0..1, default 1: opacity of the lane dashes; the sim fades them when lane discipline < 0.5) }.
  * Translucent asphalt is drawn on a scratch canvas then composited once, so overlapping arms do not darken twice.
  */
 export function drawRoads(ctx, geometry, tf, opts = {}) {
@@ -318,9 +312,18 @@ export function drawRoads(ctx, geometry, tf, opts = {}) {
   }
   applyTransform(ctx, tf);
   if (!drawn) { ctx.globalAlpha = op; drawAsphalt(ctx, geometry, cl); ctx.globalAlpha = 1; }
-  drawMarkings(ctx, geometry, cl);
+  drawMarkings(ctx, geometry, opts.laneMarkingAlpha != null && opts.laneMarkingAlpha < 1 ? { ...cl, lane: fadeColour(cl.lane, opts.laneMarkingAlpha) } : cl);
   if (opts.fadeEnds !== undefined ? opts.fadeEnds : !cl.ground) fadeArmEnds(ctx, geometry, opts.fadeLength || 36);
   ctx.restore();
+}
+
+/** Multiply the alpha of a '#rrggbb' / 'rgba(r,g,b,a)' colour (lane dashes fade when nobody follows lanes: opts.laneMarkingAlpha). */
+function fadeColour(col, k) {
+  const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(col);
+  if (m) return `rgba(${m[1]},${m[2]},${m[3]},${((m[4] == null ? 1 : +m[4]) * k).toFixed(3)})`;
+  const h = /^#([0-9a-f]{6})$/i.exec(col);
+  if (h) { const n = parseInt(h[1], 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${k.toFixed(3)})`; }
+  return col;
 }
 
 /** Fade each arm's far end to transparent so roads blend into the map instead of stopping abruptly (needs a transparent canvas). */
@@ -330,10 +333,15 @@ export function fadeArmEnds(c, geometry, fadeLen = 36) {
   for (const a of geometry.arms) {
     const far = armFar(a), len = Math.min(fadeLen, (a.length || ARM_LEN) * 0.4), k = a.kerbOffset + 6;
     c.save();
-    c.rotate(Math.atan2(a.u[1], a.u[0]));
-    const g = c.createLinearGradient(far - len, 0, far + 1, 0);
+    let ox = 0, oy = 0, ang = Math.atan2(a.u[1], a.u[0]), x0 = far;
+    if (a.curved && a._ax) { // curved arm: fade along the end tangent
+      const last = a._ax.pts.length - 1;
+      ox = a._ax.pts[last][0]; oy = a._ax.pts[last][1]; ang = Math.atan2(a._ax.tan[last][1], a._ax.tan[last][0]); x0 = 0;
+    }
+    c.translate(ox, oy); c.rotate(ang);
+    const g = c.createLinearGradient(x0 - len, 0, x0 + 1, 0);
     g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(1, "rgba(0,0,0,1)");
-    c.fillStyle = g; c.fillRect(far - len, -k, len + 2, 2 * k);
+    c.fillStyle = g; c.fillRect(x0 - len, -k, len + 2, 2 * k);
     c.restore();
   }
   c.restore();

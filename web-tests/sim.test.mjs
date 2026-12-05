@@ -334,3 +334,193 @@ test("free-left merge into a single-lane exit yields to conflicting traffic", ()
   assert.ok(st.exited > 0.75 * st.spawned - 30, `${st.exited}/${st.spawned}`);
   void waited;
 });
+
+/* ------------------------- v0.4: lane discipline (scenario.lane_discipline) ------------------------- */
+import { laneMarkingAlpha } from "../imvt/web/js/sim.js";
+
+const withDisc = (sc, d) => { sc.lane_discipline = d; return sc; };
+/** Penetration depth (m) of two oriented vehicle rectangles; > 0 means they overlap (separating-axis test). */
+function penetration(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, ca = Math.cos(a.angle), sa = Math.sin(a.angle), cb = Math.cos(b.angle), sb = Math.sin(b.angle);
+  let best = Infinity;
+  for (const [ux, uy] of [[ca, sa], [-sa, ca], [cb, sb], [-sb, cb]]) {
+    const ra = (a.length / 2) * Math.abs(ca * ux + sa * uy) + (a.width / 2) * Math.abs(-sa * ux + ca * uy);
+    const rb = (b.length / 2) * Math.abs(cb * ux + sb * uy) + (b.width / 2) * Math.abs(-sb * ux + cb * uy);
+    best = Math.min(best, ra + rb - Math.abs(dx * ux + dy * uy));
+  }
+  return best;
+}
+/** Worst rectangle overlap (m) seen while running; samples every 0.5 s. */
+function worstOverlap(sim, seconds) {
+  let worst = -Infinity, hits = 0;
+  run(sim, seconds, 0.1, (i) => {
+    if (i % 5) return;
+    const vs = sim.vehicles;
+    for (let a = 0; a < vs.length; a++) for (let b = a + 1; b < vs.length; b++) {
+      const A = vs[a], B = vs[b];
+      if (A.gradeSeparated !== B.gradeSeparated || Math.abs(A.x - B.x) > 12 || Math.abs(A.y - B.y) > 12) continue;
+      const p = penetration(A, B);
+      if (p > worst) worst = p;
+      if (p > 0.1) hits++;
+    }
+  });
+  return { worst, hits };
+}
+const isSmall = (v) => v.type === "two_wheeler" || v.type === "bicycle";
+
+test("lane discipline: default comes from the scenario, setLaneDiscipline is live and clamped", () => {
+  const { sim } = make(blank({ vol: 300 }), { seed: 1 });
+  assert.equal(sim.getLaneDiscipline(), 1);
+  const { sim: s0 } = make(withDisc(blank({ vol: 300 }), 0.25), { seed: 1 });
+  assert.equal(s0.getLaneDiscipline(), 0.25);
+  sim.setLaneDiscipline(0); assert.equal(sim.getLaneDiscipline(), 0);
+  sim.setLaneDiscipline(7); assert.equal(sim.getLaneDiscipline(), 1);
+  assert.equal(laneMarkingAlpha(1), 1); assert.equal(laneMarkingAlpha(0.5), 1);
+  assert.ok(laneMarkingAlpha(0.25) < 1 && laneMarkingAlpha(0) < laneMarkingAlpha(0.25) && laneMarkingAlpha(0) > 0);
+});
+
+test("lane discipline: deterministic by seed at 0 and 0.5, and different from strict", () => {
+  const snap = (d, seed) => {
+    const { sim } = make(withDisc(blank({ vol: 500 }), d), { seed });
+    run(sim, 150);
+    return JSON.stringify({ s: sim.stats(), v: sim.vehicles.map((v) => [v.id, v.type, v.movement, +v.s.toFixed(4), +v.v.toFixed(4), +v.lateral.toFixed(4)]) });
+  };
+  for (const d of [0, 0.5]) { assert.equal(snap(d, 7), snap(d, 7)); assert.notEqual(snap(d, 7), snap(1, 7)); }
+});
+
+test("lane discipline: no physical overlaps (rectangles intersect by <= 0.1 m) at 0, 0.5 and 1", () => {
+  for (const d of [0, 0.5, 1]) for (const seed of [2, 4, 6]) {
+    const { sim } = make(withDisc(blank({ vol: 700 }), d), { seed });
+    const { worst, hits } = worstOverlap(sim, 400);
+    assert.equal(hits, 0, `discipline ${d}, seed ${seed}: rectangles overlapped by ${worst.toFixed(2)} m`);
+  }
+});
+
+test("lane discipline: vehicles spread across the whole carriageway at 0 and stay in lane at 1", () => {
+  const spread = (d) => {
+    const { sim } = make(withDisc(blank({ vol: 700 }), d), { seed: 3 });
+    let straddle = 0, cars = 0;
+    run(sim, 300, 0.1, (i) => {
+      if (i % 10) return;
+      for (const v of sim.vehicles) if (v.type === "car" && v.region === 0 && v.v < 1) { cars++; if (Math.abs(v.jit) > 0.6) straddle++; }
+    });
+    return straddle / Math.max(1, cars);
+  };
+  assert.ok(spread(1) < 0.02, "strict cars stay centred in their lane");
+  assert.ok(spread(0) > 0.25, "chaotic cars sit between and across lanes");
+});
+
+/** Mean (over arms and time) distance from the stop line to the last stopped vehicle, and the two-wheelers in the front row. */
+function queueStats(d, vol, seeds, seconds = 600) {
+  let q = 0, qn = 0, row = 0, rowTW = 0, rows = 0;
+  for (const seed of seeds) {
+    const { sim } = make(withDisc(blank({ vol }), d), { seed });
+    run(sim, seconds, 0.1, (i) => {
+      if (i < 1500 || i % 10) return;
+      for (const arm of ["N", "E", "S", "W"]) {
+        const stopped = sim.vehicles.filter((v) => v.from === arm && v.region <= 1 && v.v < 1 && v.m.stopS - v.s < 70 && v.s < v.m.stopS + 3);
+        let back = 0;
+        for (const v of stopped) back = Math.max(back, v.m.stopS - v.s + v.length);
+        q += back; qn++;
+        if (stopped.length < 8) continue;
+        rows++;
+        const front = stopped.filter((v) => v.m.stopS - v.s < 3.5);
+        row += front.length; rowTW += front.filter(isSmall).length;
+      }
+    });
+  }
+  return { queue: q / qn, front: row / Math.max(1, rows), frontTW: rowTW / Math.max(1, rows), rows };
+}
+
+test("lane discipline: at 0 the queue is shorter in metres (denser packing) and bikes fill the front row", () => {
+  const strict = queueStats(1, 900, [3, 5, 9]);
+  const chaos = queueStats(0, 900, [3, 5, 9]);
+  console.log(`# queue m: strict ${strict.queue.toFixed(1)} chaotic ${chaos.queue.toFixed(1)}; front-row two-wheelers: ${strict.frontTW.toFixed(2)} -> ${chaos.frontTW.toFixed(2)}`);
+  assert.ok(strict.rows > 200 && chaos.rows > 200, "queues formed");
+  assert.ok(chaos.queue < 0.9 * strict.queue, `queue ${chaos.queue.toFixed(1)} m vs ${strict.queue.toFixed(1)} m`);
+  assert.ok(chaos.front > 1.1 * strict.front, `front row holds ${chaos.front.toFixed(2)} vs ${strict.front.toFixed(2)} vehicles`);
+  assert.ok(chaos.frontTW > 1.1 * strict.frontTW, `front-row two-wheelers ${chaos.frontTW.toFixed(2)} vs ${strict.frontTW.toFixed(2)}`);
+});
+
+test("lane discipline: two-wheelers may sit past the stop line only below 0.3", () => {
+  const past = (d) => {
+    const { sim } = make(withDisc(blank({ vol: 900 }), d), { seed: 5 });
+    let n = 0, bad = 0;
+    run(sim, 500, 0.1, (i) => {
+      if (i % 5) return;
+      for (const v of sim.vehicles) {
+        if (v.region !== 0 || v.granted || v.v > 0.5 || v.m.freeLeft) continue;
+        if (v.s > v.m.stopS && isSmall(v)) n++;
+        if (v.s > v.m.stopS + 1.7 || (v.s > v.m.stopS && !isSmall(v))) bad++;
+      }
+    });
+    return { n, bad };
+  };
+  const strict = past(1), mid = past(0.5), chaos = past(0);
+  assert.equal(strict.n, 0); assert.equal(mid.n, 0);
+  assert.ok(chaos.n > 20, `two-wheelers creeping past the line: ${chaos.n}`);
+  assert.equal(chaos.bad, 0, "never more than 1.7 m past the line, and only two-wheelers");
+});
+
+test("lane discipline: throughput is not worse than strict at moderate demand", () => {
+  for (const seed of [3, 5, 9]) {
+    const ex = (d) => { const { sim } = make(withDisc(blank({ vol: 600 }), d), { seed }); run(sim, 600); return sim.stats().exited; };
+    const strict = ex(1);
+    for (const d of [0.5, 0]) { const e = ex(d); assert.ok(e >= 0.97 * strict, `seed ${seed}: discipline ${d} moved ${e} vs ${strict}`); }
+  }
+});
+
+test("lane discipline: changing it live keeps the sim running without overlaps", () => {
+  const { sim } = make(blank({ vol: 600 }), { seed: 4 });
+  run(sim, 100);
+  const n0 = sim.vehicles.length;
+  sim.setLaneDiscipline(0);
+  assert.equal(sim.vehicles.length, n0, "no reset");
+  const chaos = worstOverlap(sim, 200);
+  sim.setLaneDiscipline(1);
+  const back = worstOverlap(sim, 200);
+  assert.ok(chaos.hits <= 2 && back.hits <= 2, `overlaps after live switch: ${chaos.hits}, ${back.hits}`);
+  assert.ok(sim.stats().exited > 200);
+});
+
+test("lane discipline: curved arms (S-bend and 90-degree bend) work at 1, 0.5 and 0", () => {
+  for (const d of [1, 0.5, 0]) {
+    const sc = withDisc(blank({ vol: 500 }), d);
+    sc.approaches[0].shape = [[0, 30], [0, 45], [15, 70], [15, 95], [0, 120]];
+    sc.approaches[1].shape = [[40, 0], [70, 0], [95, 25], [95, 60]];
+    const { geometry, sim } = make(sc, { seed: 4 });
+    assert.ok(geometry.arms[0].entry[0].centre.length > 3, "polyline lane centres");
+    const { hits, worst } = worstOverlap(sim, 300);
+    const st = sim.stats();
+    assert.ok(sim.vehicles.every((v) => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.angle)));
+    assert.ok(st.exited > 0.8 * st.spawned - 30, `discipline ${d}: ${st.exited}/${st.spawned}`);
+    assert.ok(hits <= 2, `discipline ${d}: overlap ${worst.toFixed(2)} m`);
+    // vehicles really follow the bend: on the S-bend arm some vehicle is more than 8 m off the arm's straight axis
+    let off = 0;
+    run(sim, 100, 0.1, (i) => { if (i % 10) return; for (const v of sim.vehicles) if (v.from === "N" && v.region === 0) off = Math.max(off, Math.abs(v.x)); });
+    assert.ok(off > 8, `vehicles stay on the curved arm (max |x| ${off.toFixed(1)})`);
+  }
+});
+
+test("lane discipline: free-left slip lanes and roundabouts still run without lateral wandering at 0", () => {
+  const sc = withDisc(blank({ vol: 450 }), 0);
+  for (const a of sc.approaches) if (a.id === "N" || a.id === "S") a.free_left = true;
+  const { sim } = make(sc, { seed: 8 });
+  const { hits } = worstOverlap(sim, 400);
+  assert.ok(hits <= 2, `slip-lane overlaps ${hits}`);
+  const st = sim.stats();
+  assert.ok(st.exited > 0.8 * st.spawned - 30, `${st.exited}/${st.spawned}`);
+  const rb = withDisc(blank({ type: "roundabout", vol: 300 }), 0);
+  const { sim: r } = make(rb, { seed: 6 });
+  run(r, 500);
+  assert.ok(r.stats().exited > 0.7 * r.stats().spawned - 20);
+});
+
+test("performance at discipline 0: 4 arms x 1500 veh/h, 600 s at dt 0.1 in < 3 s", () => {
+  const { sim } = make(withDisc(blank({ vol: 1500 }), 0), { seed: 1 });
+  const t0 = performance.now();
+  run(sim, 600);
+  const ms = performance.now() - t0;
+  console.log(`# perf (discipline 0): 6000 steps, ${sim.vehicles.length} vehicles at end, ${ms.toFixed(0)} ms`);
+  assert.ok(ms < 3000, `${ms} ms`);
+});

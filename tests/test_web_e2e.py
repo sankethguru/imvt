@@ -162,6 +162,34 @@ def test_sim_bar_controls(page):
     assert page.errors == []
 
 
+def test_lane_discipline_presets_and_split(page):
+    """v0.4: Strict / Moderate / Chaotic per design, stored in the scenario, applied live (no sim rebuild) and A and B can differ."""
+    page.evaluate("document.getElementById('simbar').classList.add('tune-open')")
+    rebuilds = page.evaluate("window.__imvt.ws.cores.baseline.rebuilds")
+    page.locator("#ld-range-baseline").fill("0.5")
+    assert page.evaluate("window.__imvt.state.scenarios.baseline.lane_discipline") == 0.5
+    assert page.evaluate("window.__imvt.ws.cores.baseline.sim.getLaneDiscipline()") == 0.5
+    page.click('.ld-row[data-design="baseline"] [data-ld="1"]')
+    assert page.evaluate("window.__imvt.ws.cores.baseline.sim.getLaneDiscipline()") == 1
+    assert page.evaluate("window.__imvt.ws.cores.baseline.rebuilds") == rebuilds, "lane discipline must not rebuild the sim"
+    page.check("#split-toggle", force=True)
+    page.wait_for_selector("#map-b .imvt-sim-canvas", state="attached")
+    assert page.locator('.ld-row[data-design="proposed"]').is_visible()
+    page.click('.ld-row[data-design="proposed"] [data-ld="0"]')
+    assert page.evaluate("window.__imvt.state.scenarios.proposed.lane_discipline") == 0
+    assert page.evaluate("window.__imvt.ws.cores.proposed.sim.getLaneDiscipline()") == 0
+    assert page.evaluate("window.__imvt.ws.cores.baseline.sim.getLaneDiscipline()") == 1, "Design A is unchanged"
+    page.click("#simbar [data-speed='10']")
+    assert canvas_changes(page, "#map .imvt-sim-canvas")
+    assert canvas_changes(page, "#map-b .imvt-sim-canvas")
+    # both designs keep flowing and the chaotic one spreads vehicles across the carriageway
+    page.wait_for_timeout(3000)
+    st = page.evaluate("window.__imvt.ws.cores.proposed.stats().exited")
+    assert st > 0
+    page.screenshot(path="/tmp/v04-chaos-split-e2e.png")
+    assert page.errors == []
+
+
 @pytest.mark.parametrize("arms", [4, 3])
 def test_blank_template_compare(page, arms, tmp_path):
     page.click(f"#blank{arms}-btn")

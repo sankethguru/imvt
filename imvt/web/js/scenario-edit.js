@@ -3,9 +3,13 @@
 // detect a rejected edit with `next === prev`.
 import { cloneScenario, compassLabel, unservedMovements, moveKey } from "./logic.js";
 import { destination } from "./geom.js";
+import { bearingOfXY, snapAngle } from "./geo.js";
 
 export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 400] };
 export const DEFAULT_ARM = { lanes: 2, exit_lanes: 2, lane_width_m: 3.5, length_m: 120, median_m: 0 };
+export const MAX_SHAPE_POINTS = 20;  // mirrors imvt/models.py Approach.shape
+export const SHAPE_LIMIT_M = 500;
+export const MIN_SHAPE_RADIUS_M = 4; // first breakpoint must be at least this far from the centre
 export const MIN_ARM_GAP_DEG = 15;   // arms closer than this overlap visually
 export const EST_VPH_PER_LANE = 450; // secondary-class default (matches the backend)
 const SPLIT = { left: 0.2, through: 0.6, right: 0.2 };
@@ -112,7 +116,7 @@ export function addArm(scenario, bearing, opts = {}) {
     id, name: opts.name || "", bearing_deg: b,
     lanes: opts.lanes ?? DEFAULT_ARM.lanes, exit_lanes: opts.exit_lanes ?? DEFAULT_ARM.exit_lanes,
     lane_width_m: DEFAULT_ARM.lane_width_m, free_left: false, exit_only: false, median_m: 0,
-    length_m: clamp(Math.round(opts.length_m ?? DEFAULT_ARM.length_m), ...LIMITS.length),
+    length_m: clamp(Math.round(opts.length_m ?? DEFAULT_ARM.length_m), ...LIMITS.length), shape: [],
   });
   return finish(s);
 }
@@ -133,10 +137,15 @@ export function setArmBearing(scenario, id, bearing, length_m) {
   if (!arm) return scenario;
   const b = normBearing(bearing);
   if (!bearingFree(scenario, b, id)) return scenario;
-  const len = length_m == null ? arm.length_m : clamp(Math.round(length_m), ...LIMITS.length);
+  const curved = Array.isArray(arm.shape) && arm.shape.length > 0;
+  const len = length_m == null || curved ? arm.length_m : clamp(Math.round(length_m), ...LIMITS.length);
   if (b === arm.bearing_deg && len === arm.length_m) return scenario;
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
+  if (curved) { // rotate the whole breakpoint chain with the road
+    const d = ((b - arm.bearing_deg) * Math.PI) / 180, c = Math.cos(d), sn = Math.sin(d);
+    a.shape = arm.shape.map(([x, y]) => [round1(x * c + y * sn), round1(-x * sn + y * c)]);
+  }
   a.bearing_deg = b;
   a.length_m = len;
   return finish(s);
@@ -145,6 +154,7 @@ export function setArmBearing(scenario, id, bearing, length_m) {
 export function setLength(scenario, id, length_m) {
   const arm = armOf(scenario, id);
   if (!arm) return scenario;
+  if (arm.shape && arm.shape.length) return scenario;   // a curved road's length follows its breakpoints
   const len = clamp(Math.round(Number(length_m) || DEFAULT_ARM.length_m), ...LIMITS.length);
   if (len === arm.length_m) return scenario;
   const s = cloneScenario(scenario);
@@ -235,6 +245,98 @@ export function setArmName(scenario, id, name) {
   return s;
 }
 
+/* ---------- curved roads: breakpoints (Approach.shape, local metres from the junction centre, last point = arm end) ---------- */
+const polyLen = (pts) => { let t = 0; for (let i = 1; i < pts.length; i++) t += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); return t; };
+const clampPt = (p) => [round1(clamp(p[0], -SHAPE_LIMIT_M, SHAPE_LIMIT_M)), round1(clamp(p[1], -SHAPE_LIMIT_M, SHAPE_LIMIT_M))];
+
+/** End of a straight arm in local metres (stop line distance + length). */
+export function straightEnd(arm, stopDist = 12) {
+  const b = (arm.bearing_deg * Math.PI) / 180, r = stopDist + (arm.length_m || DEFAULT_ARM.length_m);
+  return [round1(Math.sin(b) * r), round1(Math.cos(b) * r)];
+}
+/** The breakpoints to edit: the shape, or the single end point of a straight arm. */
+export function shapePoints(arm, stopDist = 12) {
+  return arm.shape && arm.shape.length ? arm.shape.map((p) => [p[0], p[1]]) : [straightEnd(arm, stopDist)];
+}
+export const isCurved = (arm) => !!(arm && arm.shape && arm.shape.length > 0);
+
+/** Keep length_m ~ the length of the chain beyond the stop line; bearing_deg = direction of the first segment (snapped to 5 deg unless free). */
+function finishShape(s, a, { snap, stopDist = 12 }) {
+  if (a.shape.length) {
+    let bdeg = null;
+    if (snap) {
+      const p = a.shape[0], r = Math.hypot(p[0], p[1]);
+      bdeg = snapAngle(bearingOfXY(p[0], p[1]), 5);
+      const b = bdeg * Math.PI / 180;
+      a.shape[0] = [round1(Math.sin(b) * r), round1(Math.cos(b) * r)];
+    }
+    a.bearing_deg = bdeg != null ? normBearing(bdeg) : normBearing(bearingOfXY(a.shape[0][0], a.shape[0][1]));
+    a.length_m = clamp(Math.round(polyLen([[0, 0], ...a.shape]) - stopDist), ...LIMITS.length);
+  }
+  return finish(s);
+}
+const shapeOk = (scenario, id, shape) => {
+  if (shape.length > MAX_SHAPE_POINTS) return false;
+  if (shape.length && Math.hypot(shape[0][0], shape[0][1]) < MIN_SHAPE_RADIUS_M) return false;
+  if (shape.length && !bearingFree(scenario, normBearing(bearingOfXY(shape[0][0], shape[0][1])), id)) return false;
+  return true;
+};
+
+/** Insert a breakpoint so that it becomes shape[index] (0 = before the current first point). On a straight arm the end point is materialised first. */
+export function insertShapePoint(scenario, id, index, pt, opts = {}) {
+  const arm = armOf(scenario, id);
+  if (!arm || !pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return scenario;
+  const pts = shapePoints(arm, opts.stopDist);
+  const i = clamp(Math.round(index), 0, pts.length);
+  pts.splice(i, 0, clampPt(pt));
+  if (!shapeOk(scenario, id, pts)) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.shape = pts;
+  return finishShape(s, a, { snap: i === 0 && !opts.free, stopDist: opts.stopDist });
+}
+
+/** Move breakpoint `index` to `pt`. Moving the first one syncs bearing_deg (snapped to 5 deg unless opts.free). Moving the last moves only the end. */
+export function moveShapePoint(scenario, id, index, pt, opts = {}) {
+  const arm = armOf(scenario, id);
+  if (!arm || !pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return scenario;
+  const pts = shapePoints(arm, opts.stopDist);
+  if (!(index >= 0 && index < pts.length)) return scenario;
+  pts[index] = clampPt(pt);
+  if (!shapeOk(scenario, id, pts)) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.shape = pts;
+  const next = finishShape(s, a, { snap: index === 0 && !opts.free, stopDist: opts.stopDist });
+  return JSON.stringify(next.approaches) === JSON.stringify(scenario.approaches) ? scenario : next;
+}
+
+/** Remove breakpoint `index`. Removing the only one makes the road straight again. */
+export function deleteShapePoint(scenario, id, index, opts = {}) {
+  const arm = armOf(scenario, id);
+  if (!arm || !isCurved(arm) || !(index >= 0 && index < arm.shape.length)) return scenario;
+  if (arm.shape.length === 1) return straighten(scenario, id, opts);
+  const pts = arm.shape.map((p) => [p[0], p[1]]);
+  pts.splice(index, 1);
+  if (!shapeOk(scenario, id, pts)) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.shape = pts;
+  return finishShape(s, a, { snap: false, stopDist: opts.stopDist });
+}
+
+/** Clear the shape: the road runs straight along its bearing. Length keeps the current end distance. */
+export function straighten(scenario, id, opts = {}) {
+  const arm = armOf(scenario, id);
+  if (!arm || !isCurved(arm)) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  const last = arm.shape[arm.shape.length - 1];
+  a.length_m = clamp(Math.round(Math.hypot(last[0], last[1]) - (opts.stopDist ?? 12)), ...LIMITS.length);
+  a.shape = [];
+  return finish(s);
+}
+
 /** Switch junction control: "signal" | "roundabout" | "uncontrolled". */
 export function setControl(scenario, type) {
   if (!["signal", "roundabout", "uncontrolled"].includes(type)) return scenario;
@@ -271,6 +373,8 @@ export function validateModel(s) {
     if (!(a.bearing_deg >= 0 && a.bearing_deg < 360)) bad.push(`${a.id} bearing ${a.bearing_deg}`);
     range(`${a.id}.lanes`, a.lanes, 0, 8); range(`${a.id}.exit_lanes`, a.exit_lanes, 0, 8);
     range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, 40, 400);
+    if ((a.shape || []).length > MAX_SHAPE_POINTS) bad.push(`${a.id}: more than ${MAX_SHAPE_POINTS} shape points`);
+    for (const [x, y] of a.shape || []) if (Math.abs(x) > SHAPE_LIMIT_M || Math.abs(y) > SHAPE_LIMIT_M) bad.push(`${a.id}: shape point (${x}, ${y}) beyond ${SHAPE_LIMIT_M} m`);
   }
   const idset = new Set(ids), seen = new Set();
   for (const m of s.movements) {

@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -26,6 +26,14 @@ EARTH_RADIUS_M = 6371000.0
 _M_PER_DEG_LAT = math.pi * EARTH_RADIUS_M / 180.0
 CLUSTER_RADIUS_M = 30.0
 ARM_REACH_M = 50.0  # arm bearing is measured to the point this far along the way
+SHAPE_LENGTH_M = 120.0  # arm centreline is imported out to this distance (Approach.length_m default)
+SHAPE_SAMPLE_M = 1.0  # resampling step before simplification
+SHAPE_TOLERANCE_M = 2.0  # Douglas-Peucker tolerance
+SHAPE_MIN_DEVIATION_M = 3.0  # arms straighter than this keep an empty shape
+SHAPE_MAX_POINTS = 12
+SHAPE_BEARING_TOL_DEG = 15.0  # a first segment further off the arm bearing than this is re-anchored
+SHAPE_ALIGN_M = 15.0  # distance out along bearing_deg of the point that re-anchors the first segment
+SHAPE_ALIGN_MERGE_M = 5.0  # a simplified point this close to the anchor is dropped
 CLUSTER_MAX_FROM_SEED_M = 60.0
 MAX_SELECT_DISTANCE_M = 80.0
 MERGE_BEARING_DEG = 25.0
@@ -104,6 +112,127 @@ def _circular_mean(angles: list[float]) -> float:
     if abs(s) < 1e-12 and abs(c) < 1e-12:
         return angles[0] % 360.0
     return math.degrees(math.atan2(s, c)) % 360.0
+
+
+def _local_xy(lat: float, lon: float, lat0: float, lon0: float) -> tuple[float, float]:
+    """Local metres (x east, y north) of a lat/lon relative to (lat0, lon0)."""
+    return (
+        (lon - lon0) * _M_PER_DEG_LAT * math.cos(math.radians(lat0)),
+        (lat - lat0) * _M_PER_DEG_LAT,
+    )
+
+
+def _polyline_length(pts: list[tuple[float, float]]) -> float:
+    return sum(math.dist(a, b) for a, b in zip(pts, pts[1:], strict=False))
+
+
+def _resample(pts: list[tuple[float, float]], step: float) -> list[tuple[float, float]]:
+    """Points at arc lengths 0, step, 2 step, ... along ``pts`` (the last point is not forced in)."""
+    out = [pts[0]]
+    next_s = step  # next arc length to emit
+    cum = 0.0  # arc length at the start of the current segment
+    for a, b in zip(pts, pts[1:], strict=False):
+        seg = math.dist(a, b)
+        while seg > 0 and next_s <= cum + seg:
+            t = (next_s - cum) / seg
+            out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+            next_s += step
+        cum += seg
+    return out
+
+
+def _point_line_distance(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    norm = math.hypot(dx, dy)
+    if norm == 0:
+        return math.dist(p, a)
+    return abs(dx * (a[1] - p[1]) - dy * (a[0] - p[0])) / norm
+
+
+def _douglas_peucker(pts: list[tuple[float, float]], tol: float) -> list[tuple[float, float]]:
+    """Ramer-Douglas-Peucker simplification; the first and last points are always kept."""
+    if len(pts) < 3:
+        return list(pts)
+    dmax, idx = -1.0, 0
+    for i in range(1, len(pts) - 1):
+        d = _point_line_distance(pts[i], pts[0], pts[-1])
+        if d > dmax:
+            dmax, idx = d, i
+    if dmax <= tol:
+        return [pts[0], pts[-1]]
+    left = _douglas_peucker(pts[: idx + 1], tol)
+    right = _douglas_peucker(pts[idx:], tol)
+    return left[:-1] + right
+
+
+def _mean_centreline(paths: list[list[tuple[float, float]]]) -> list[tuple[float, float]]:
+    """Mean of several arm polylines (all starting at the junction centre) sampled at equal arc length.
+
+    A single path is returned as its own resampled centreline. For a merged divided arm the two
+    carriageways are averaged, which puts the centreline midway between them.
+    """
+    sampled = [_resample(p, SHAPE_SAMPLE_M) for p in paths if len(p) >= 2]
+    if not sampled:
+        return []
+    depth = max(len(s) for s in sampled)
+    mean: list[tuple[float, float]] = []
+    for k in range(depth):
+        members = [s[k] for s in sampled if k < len(s)]
+        mean.append((sum(p[0] for p in members) / len(members), sum(p[1] for p in members) / len(members)))
+    ends = [p[-1] for p in paths if len(p) >= 2]
+    end = (sum(p[0] for p in ends) / len(ends), sum(p[1] for p in ends) / len(ends))
+    if math.dist(mean[-1], end) > 0.5:
+        mean.append(end)
+    return mean
+
+
+def _arm_shape(paths: list[list[tuple[float, float]]]) -> list[tuple[float, float]]:
+    """Approach.shape for an arm from its way polylines (local metres, junction centre excluded).
+
+    Returns an empty list when the arm is straighter than SHAPE_MIN_DEVIATION_M, so straight arms
+    keep the exact ``bearing_deg`` / ``length_m`` behaviour.
+    """
+    if not paths:
+        return []
+    centre = _mean_centreline(paths)
+    if len(centre) < 2:
+        return []
+    origin, end = centre[0], centre[-1]
+    if max(_point_line_distance(p, origin, end) for p in centre) < SHAPE_MIN_DEVIATION_M:
+        return []
+    tol = SHAPE_TOLERANCE_M
+    simplified = _douglas_peucker(centre, tol)
+    while len(simplified) - 1 > SHAPE_MAX_POINTS:
+        tol *= 1.25
+        simplified = _douglas_peucker(centre, tol)
+    shape = [(round(x, 2), round(y, 2)) for x, y in simplified[1:]]
+    return shape
+
+
+def _align_first_segment(shape: list[tuple[float, float]], bearing: float) -> list[tuple[float, float]]:
+    """Re-anchor a curved shape so its first segment runs along ``bearing``.
+
+    Prepends a point SHAPE_ALIGN_M out along ``bearing``; the next simplified point is dropped if it lies
+    within SHAPE_ALIGN_MERGE_M of the anchor. If that leaves more than SHAPE_MAX_POINTS points, the interior
+    point that deviates least from its neighbours is removed until the limit holds. The anchor and the arm
+    end are never removed.
+    """
+    b = math.radians(bearing)
+    anchor = (round(SHAPE_ALIGN_M * math.sin(b), 2), round(SHAPE_ALIGN_M * math.cos(b), 2))
+    rest = list(shape)
+    if rest and math.dist(rest[0], anchor) <= SHAPE_ALIGN_MERGE_M and len(rest) > 1:
+        rest = rest[1:]
+    out = [anchor, *rest]
+    while len(out) > SHAPE_MAX_POINTS:
+        i = min(range(1, len(out) - 1), key=lambda k: _point_line_distance(out[k], out[k - 1], out[k + 1]))
+        del out[i]
+    return out
+
+
+def _shape_bearing(shape: list[tuple[float, float]]) -> float:
+    """Bearing (degrees clockwise from north) of the first segment, from the junction centre."""
+    x, y = shape[0]
+    return math.degrees(math.atan2(x, y)) % 360.0
 
 
 def compass_label(bearing: float) -> str:
@@ -234,6 +363,7 @@ class _Arm:
     target: tuple[float, float] | None = None
     divider_tag: str = ""
     median_m: float = 0.0
+    paths: list[list[tuple[float, float]]] = field(default_factory=list)  # local metres, origin first
 
 
 @dataclass
@@ -332,6 +462,7 @@ def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> l
                 rank=best.rank,
                 highway=best.highway,
                 median_m=_median_for_group(g, bearing, centre),
+                paths=[p for a in g for p in a.paths],
             )
         )
     return sorted(merged, key=lambda a: a.bearing)
@@ -421,6 +552,8 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                 if haversine_m(o_lat, o_lon, *target) < 1.0:
                     continue
                 out_l, in_l = (fwd, bwd) if step == 1 else (bwd, fwd)
+                reach_pts = _walk_path(ids, coords, cluster, i, step, SHAPE_LENGTH_M)
+                path = [(0.0, 0.0)] + [_local_xy(la, lo, c_lat, c_lon) for la, lo in reach_pts]
                 raw.append(
                     _Arm(
                         bearing=bearing_deg(o_lat, o_lon, *target),
@@ -432,6 +565,7 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                         way=way_idx,
                         target=target,
                         divider_tag=divider_tag,
+                        paths=[path],
                     )
                 )
 
@@ -441,15 +575,24 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
 
     approaches = []
     for arm, aid in zip(arms, _unique_ids([a.bearing for a in arms]), strict=True):
+        shape = _arm_shape(arm.paths)
+        bearing = arm.bearing
+        if shape:
+            # the first segment must run along bearing_deg (turn assignment uses it); a curve that
+            # disagrees by more than the tolerance is re-anchored 15 m out on the arm bearing
+            if _angle_diff(_shape_bearing(shape), arm.bearing) > SHAPE_BEARING_TOL_DEG:
+                shape = _align_first_segment(shape, arm.bearing)
+            bearing = _shape_bearing(shape)
         approaches.append(
             Approach(
                 id=aid,
                 name=arm.name,
-                bearing_deg=round(arm.bearing, 1) % 360.0,
+                bearing_deg=round(bearing, 1) % 360.0,
                 lanes=min(8, arm.inbound),
                 exit_lanes=min(8, arm.outbound),
                 exit_only=arm.inbound == 0,
                 median_m=round(arm.median_m, 1),
+                shape=shape,
             )
         )
     lane_vph = {ap.id: _lane_vph(arm.highway) for ap, arm in zip(approaches, arms, strict=True)}
@@ -497,12 +640,20 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
     ways within 40 m, or a ``divider``/``dual_carriageway`` tag) get an
     estimated ``median_m``.
 
+    Each arm's ``shape`` follows the way out to 120 m (the arm end is the way
+    point at 120 m or its last node). For a merged divided arm the two
+    carriageways are averaged. The shape is simplified (Douglas-Peucker,
+    2 m tolerance, at most 12 points) and left empty when the arm deviates
+    less than 3 m from a straight line. ``bearing_deg`` then equals the
+    direction of the first shape segment. If the simplified first segment
+    disagrees with the arm bearing by more than 15 degrees, the shape is
+    re-anchored with a point 15 m out on the arm bearing, so the curve is kept.
+
     Known limitations: roundabout ring ways are not turned into arms (only
     their spokes are); ``service`` roads are ignored; turn lanes, restrictions
     and slip lanes are not read; lane counts for odd two-way totals are
-    rounded up per direction; bearings use the first node >= 15 m along the
-    way, so strongly curved approaches are approximated; median widths assume
-    3.5 m lanes.
+    rounded up per direction; the arm bearing is still measured to the point
+    about 50 m along the way; median widths assume 3.5 m lanes.
     """
     net = _parse_network(osm)
     if not net.candidates:
@@ -553,6 +704,34 @@ def list_junctions(
         )
     found.sort(key=lambda c: c.distance_m)
     return found[:limit]
+
+
+def _walk_path(
+    ids: list[int], coords: dict[int, tuple[float, float]], cluster: set[int], i: int, step: int, reach: float
+) -> list[tuple[float, float]]:
+    """Every point of the way from cluster node ``ids[i]`` outward, up to ``reach`` metres of arc length.
+
+    The last point is interpolated at ``reach`` when the way is longer, otherwise it is the way's
+    last node before it re-enters the cluster or ends. Empty if the edge is internal to the cluster.
+    """
+    j = i + step
+    if not 0 <= j < len(ids) or ids[j] in cluster:
+        return []
+    pts = [coords[ids[i]]]
+    cum = 0.0
+    prev = coords[ids[i]]
+    while 0 <= j < len(ids) and ids[j] not in cluster:
+        cur = coords[ids[j]]
+        seg = haversine_m(*prev, *cur)
+        if seg > 0 and cum + seg >= reach:
+            t = (reach - cum) / seg
+            pts.append((prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])))
+            return pts
+        cum += seg
+        pts.append(cur)
+        prev = cur
+        j += step
+    return pts
 
 
 def _walk(

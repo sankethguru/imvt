@@ -428,6 +428,12 @@ function wireSimBar() {
   }));
   $("demand-range").addEventListener("input", (e) => { const c = anyCore(); if (c) c.setDemand(Number(e.target.value)); syncBar(); });
   $("tw-range").addEventListener("input", (e) => { const c = anyCore(); if (c) c.setTwoWheelerShare(Number(e.target.value) / 100); syncBar(); });
+  // Lane discipline: one row per design shown (Design A / Design B in split view), stored in that design's scenario, applied live
+  for (const row of ["baseline", "proposed"]) {
+    const setLd = (v) => ldApply(row, Number(v));
+    $(`ld-range-${row}`).addEventListener("input", (e) => setLd(e.target.value));
+    document.querySelectorAll(`.ld-row[data-design="${row}"] [data-ld]`).forEach((b) => b.addEventListener("click", () => setLd(b.dataset.ld)));
+  }
   $("opacity-range").addEventListener("input", (e) => {
     state.opacity = Number(e.target.value);
     for (const l of Object.values(ws.layers)) l && l.setAsphaltOpacity(state.opacity);
@@ -442,6 +448,30 @@ function wireSimBar() {
     e.preventDefault(); const c = anyCore(); if (c) { c.toggle(); syncBar(); }
   });
   $("split-toggle").addEventListener("change", (e) => setSplit(e.target.checked));
+}
+
+/** The design a lane-discipline row edits: row "baseline" = the main pane's design, row "proposed" = Design B in split view. */
+const ldKey = (row) => (row === "baseline" ? designFor("baseline") : "proposed");
+function ldApply(row, v) {
+  const key = ldKey(row), sc = state.scenarios[key];
+  if (!sc || !Number.isFinite(v)) return;
+  sc.lane_discipline = Math.max(0, Math.min(1, v));
+  if (ws.cores[key]) ws.cores[key].setLaneDiscipline(sc.lane_discipline); // live: no rebuild, the clock keeps running
+  save(); syncBar();
+}
+function syncLd() {
+  const rows = ["baseline", "proposed"];
+  for (const row of rows) {
+    const el = document.querySelector(`.ld-row[data-design="${row}"]`);
+    if (row === "proposed") el.hidden = !state.split;
+    const key = ldKey(row), sc = state.scenarios[key];
+    const v = sc && sc.lane_discipline != null ? sc.lane_discipline : 1;
+    const range = $(`ld-range-${row}`);
+    if (range !== document.activeElement) range.value = v;
+    $(`ld-val-${row}`).textContent = v.toFixed(2);
+    $(`ld-name-${row}`).textContent = state.split ? `Lane discipline ${key === "baseline" ? "A" : "B"}` : "Lane discipline";
+    el.querySelectorAll("[data-ld]").forEach((b) => b.classList.toggle("on", Math.abs(Number(b.dataset.ld) - v) < 0.026));
+  }
 }
 
 function syncBar() {
@@ -459,6 +489,7 @@ function syncBar() {
   $("demand-val").textContent = `${demand.toFixed(2)}×`;
   $("tw-val").textContent = `${Math.round(tw * 100)}%`;
   $("opacity-val").textContent = `${Math.round(state.opacity * 100)}%`;
+  syncLd();
 }
 
 /* ---------- metric strips + headline ---------- */

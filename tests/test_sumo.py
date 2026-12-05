@@ -232,3 +232,36 @@ def test_end_to_end_unsignalised(ctype):
     res = sumo.evaluate(make(ctype, vol=150.0), sim_seconds=600, seed=3)
     assert res.engine == "sumo" and res.signal_timing is None
     assert res.warnings and res.throughput_vph > 0
+
+
+CURVED_N = [(0.0, 50.0), (60.62, 85.0)]  # 60 degree bend 50 m out, arm end 120 m along the way
+
+
+def test_curved_arm_edge_shape_and_node(tmp_path):
+    sc = make()
+    sc.approaches[0].shape = list(CURVED_N)  # N arm
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
+    assert edges["out_N"].get("shape") == "0.000,0.000 0.000,50.000 60.620,85.000"
+    assert edges["in_N"].get("shape") == "60.620,85.000 0.000,50.000 0.000,0.000"
+    assert "shape" not in edges["out_E"].attrib and "shape" not in edges["in_E"].attrib
+    nodes = {n.get("id"): n for n in root(f["nod"]).findall("node")}
+    assert (float(nodes["n_N"].get("x")), float(nodes["n_N"].get("y"))) == pytest.approx((60.62, 85.0))
+    assert (float(nodes["n_E"].get("x")), float(nodes["n_E"].get("y"))) == pytest.approx((200.0, 0.0), abs=1e-6)
+
+
+def test_straight_scenario_has_no_shape_attributes(tmp_path):
+    f = sumo.build_files(make(), tmp_path)
+    for e in root(f["edg"]).findall("edge"):
+        assert "shape" not in e.attrib
+
+
+@needs_sumo
+def test_end_to_end_curved_arm():
+    sc = make(vol=300.0)
+    sc.approaches[0].shape = list(CURVED_N)
+    res = sumo.evaluate(sc, sim_seconds=900, seed=5)
+    assert res.engine == "sumo"
+    assert res.throughput_vph > 0 and res.avg_delay_s >= 0
+    assert {a.approach for a in res.approaches} == {"N", "E", "S", "W"}
+    assert not any("shape" in w.lower() for w in res.warnings)

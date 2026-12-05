@@ -92,6 +92,26 @@ test("setScenario rebuilds after the debounce with the LATEST scenario, keeping 
   c.destroy();
 });
 
+test("lane discipline is per design, applied live without a rebuild, and survives a rebuild", () => {
+  const a = junction({ name: "A" }), b = junction({ name: "B" });
+  const ca = createSimCore({ scenario: a, seed: 1 });
+  const cb = createSimCore({ scenario: b, seed: 1, linkedTo: ca });
+  assert.equal(ca.laneDiscipline, 1); assert.equal(ca.sim.getLaneDiscipline(), 1);
+  const rebuilds = ca.rebuilds;
+  let draws = 0; cb.handlers.draw = () => draws++;
+  cb.setLaneDiscipline(0);
+  assert.equal(cb.sim.getLaneDiscipline(), 0); assert.equal(ca.sim.getLaneDiscipline(), 1, "A and B differ");
+  assert.equal(b.lane_discipline, 0, "stored in the scenario"); assert.equal(a.lane_discipline, undefined);
+  assert.equal(cb.rebuilds, 1); assert.equal(ca.rebuilds, rebuilds, "no rebuild");
+  assert.ok(draws >= 1, "redraws so the lane markings fade");
+  ca.advance(5); cb.advance(5);
+  cb.setLaneDiscipline(0.35); cb.flush();
+  assert.equal(cb.laneDiscipline, 0.35);
+  cb.setScenario(b, { immediate: true });
+  assert.equal(cb.sim.getLaneDiscipline(), 0.35, "a rebuilt sim keeps it");
+  ca.destroy(); cb.destroy();
+});
+
 test("immediate and flush rebuild synchronously", () => {
   const T = fakeTimers();
   const c = createSimCore({ scenario: junction(), timers: T.timers, now: T.now });

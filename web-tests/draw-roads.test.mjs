@@ -172,3 +172,18 @@ test("works for 3-arm and 5 smaller edge cases without throwing", () => {
   }
   assert.ok(true);
 });
+
+test("drawRoads laneMarkingAlpha fades only the lane dashes (palette lane colour), full alpha by default", () => {
+  const g = buildGeometry(junction());
+  const strokes = (opts) => {
+    const f = fakeCtx();
+    drawRoads(f.ctx, g, tfFor(), { mode: "map", ...opts });
+    return f.log.filter((e) => e[0] === "set:strokeStyle").map((e) => e[1]);
+  };
+  const full = strokes({}), faded = strokes({ laneMarkingAlpha: 0.25 });
+  const lane = roadPalette("map").lane;
+  assert.ok(full.includes(lane), "default draws lane dashes in the palette colour");
+  assert.ok(!faded.includes(lane), "faded run no longer uses the full-strength lane colour");
+  assert.ok(faded.some((c) => /^rgba\(240,243,247,0\.2\d+\)$/.test(c)), `faded lane colour present: ${faded.filter((c) => /rgba/.test(c)).slice(0, 4)}`);
+  assert.ok(faded.includes(roadPalette("map").stop), "stop lines keep full strength");
+});

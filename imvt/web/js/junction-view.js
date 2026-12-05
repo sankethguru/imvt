@@ -1,9 +1,11 @@
 // Lane-level junction drawing (SVG). All geometry comes from geom.js; no innerHTML is used.
-import { buildGeometry, pointAt, ARM_LENGTH, MEDIAN_HALF } from "./geom.js";
+import { buildGeometry, pointAt, ARM_LENGTH, MEDIAN_HALF, armPoint, armLine } from "./geom.js";
 import { losColor } from "./logic.js";
 
 const NS = "http://www.w3.org/2000/svg";
 export const VIEW_LEN = 46;          // m of each arm shown beyond the stop line
+export const CURVED_VIEW_LEN = 85;   // curved arms are shown further so the bend is visible
+const vl = (a) => (a.curved ? Math.min(CURVED_VIEW_LEN, Math.max(VIEW_LEN, a.length)) : VIEW_LEN);
 const SIGNAL = { red: "#e5484d", amber: "#f5a623", green: "#2bb673" };
 const TURN_COLOURS = { left: "#7cc6ff", through: "#ffffff", right: "#ffcf70", u_turn: "#e3a6ff" };
 let uid = 0;
@@ -22,7 +24,8 @@ const r2 = (n) => Math.round(n * 100) / 100;
 /** World (y up) -> screen (y down) point string. */
 const P = ([x, y]) => `${r2(x)} ${r2(-y)}`;
 const dPath = (pts, close = false) => pts.map((p, i) => (i ? "L" : "M") + P(p)).join(" ") + (close ? " Z" : "");
-const onArm = (arm, s, o) => [arm.u[0] * s + arm.p[0] * o, arm.u[1] * s + arm.p[1] * o];
+const onArm = armPoint;   // follows the curved axis of curved arms
+const armD = (a, s0, s1, o) => dPath(armLine(a, s0, Math.min(s1, a.stopDist + a.length), o));
 const lineD = (a, b) => `M${P(a)} L${P(b)}`;
 /** SVG rotation (deg, clockwise on screen) that turns local "up" into the world heading vector (hx, hy). */
 const rotFor = (hx, hy) => (Math.atan2(hx, hy) * 180) / Math.PI;
@@ -91,8 +94,9 @@ export function renderJunction(container, scenario, opts = {}) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     const grow = (pt) => { minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]); minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]); };
     for (const a of arms) {
-      grow(onArm(a, a.stopDist + VIEW_LEN, a.kerbOffset + 2));
-      grow(onArm(a, a.stopDist + VIEW_LEN, -a.kerbOffset - 2));
+      grow(onArm(a, a.stopDist + vl(a), a.kerbOffset + 2));
+      grow(onArm(a, a.stopDist + vl(a), -a.kerbOffset - 2));
+      if (a.curved) for (const sg of [1, -1]) for (const q of armLine(a, a.stopDist, a.stopDist + vl(a), sg * (a.kerbOffset + 2))) grow(q);
     }
     for (const p of geom.junction.polygon) grow(p);
     if (!arms.length) { minX = minY = -30; maxX = maxY = 30; }
@@ -115,9 +119,12 @@ export function renderJunction(container, scenario, opts = {}) {
     root.append(el("rect", { x: minX - 5, y: -maxY - 5, width: vbW + 10, height: vbH + 10, class: "jv-ground" }));
 
     const gKerb = el("g", { class: "jv-kerb" }), gAsph = el("g", { class: "jv-asphalt" });
-    const armRect = (a) => [onArm(a, 0, -a.kerbOffset), onArm(a, 0, a.kerbOffset), onArm(a, a.stopDist + VIEW_LEN + 8, a.kerbOffset), onArm(a, a.stopDist + VIEW_LEN + 8, -a.kerbOffset)];
+    const armPoly = (a) => {
+      const end = Math.min(a.stopDist + vl(a) + 8, a.stopDist + a.length);
+      return [...armLine(a, 0, end, -a.kerbOffset), ...armLine(a, 0, end, a.kerbOffset).reverse()];
+    };
     const shapes = [];
-    for (const a of arms) shapes.push(dPath([armRect(a)[0], armRect(a)[1], armRect(a)[2], armRect(a)[3]], true));
+    for (const a of arms) shapes.push(dPath(armPoly(a), true));
     if (rb) shapes.push(`M${r2(rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(-rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(rb.rOuter)} 0 Z`);
     else shapes.push(dPath(geom.junction.polygon, true));
     // free-left slip lanes are asphalt too
@@ -181,8 +188,15 @@ export function renderJunction(container, scenario, opts = {}) {
     for (const a of arms) {
       if (!a.median) continue;
       // clip the island to the drawn length of the arm
-      const far = a.stopDist + VIEW_LEN + 8;
-      const pts = a.median.map((pt) => {
+      const far = a.stopDist + vl(a) + 8;
+      let pts;
+      if (a.curved) {
+        const hw = Math.min(a.medianW / 2, a.mh), D = a.stopDist, e = Math.min(far, D + a.length);
+        const left = armLine(a, D + hw, e, -hw), right = armLine(a, D + hw, e, hw);
+        pts = [left[left.length - 1], ...right.slice().reverse()];
+        for (let i = 1; i < 10; i++) { const t = (i / 10) * Math.PI; pts.push(onArm(a, D + hw - hw * Math.sin(t), hw * Math.cos(t))); }
+        pts.push(...left.slice(0, -1));
+      } else pts = a.median.map((pt) => {
         const s = pt[0] * a.u[0] + pt[1] * a.u[1];
         return s > far ? [pt[0] - a.u[0] * (s - far), pt[1] - a.u[1] * (s - far)] : pt;
       });
@@ -207,9 +221,9 @@ export function renderJunction(container, scenario, opts = {}) {
         for (const [ln, los] of worst) {
           const lane = a.entry[ln];
           if (!lane) continue;
-          const [p0, p1] = lane.stopLine;
-          const ext = (pt, s) => [pt[0] + a.u[0] * s, pt[1] + a.u[1] * s];
-          gT.append(el("path", { d: dPath([p0, p1, ext(p1, 28), ext(p0, 28)], true), fill: losColor(los), "fill-opacity": 0.42 }));
+          const oc = a.mh + (a.nEntry - ln - 0.5) * a.laneWidth, hw = a.laneWidth / 2;
+          const quad = [...armLine(a, a.stopDist, a.stopDist + 28, oc - hw), ...armLine(a, a.stopDist, a.stopDist + 28, oc + hw).reverse()];
+          gT.append(el("path", { d: dPath(quad, true), fill: losColor(los), "fill-opacity": 0.42 }));
         }
         const al = losByArm.get(a.id);
         if (al && a.nEntry > 0) {
@@ -224,21 +238,21 @@ export function renderJunction(container, scenario, opts = {}) {
     // road markings
     const gM = el("g", { class: "jv-marks", fill: "none" });
     for (const a of arms) {
-      const D = a.stopDist, end = D + VIEW_LEN + 8;
+      const D = a.stopDist, end = D + vl(a) + 8;
       const m = a.mh != null ? a.mh : MEDIAN_HALF, w = a.laneWidth;
       // centre double line
       if (a.median) {
         // kerbed median: white edge lines sit beside the island instead of a double centre line
-        for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-white", "stroke-width": 0.2, opacity: 0.8 }));
+        for (const sgn of [-1, 1]) gM.append(el("path", { d: armD(a, D + 0.2, end, sgn * m), class: "jv-white", "stroke-width": 0.2, opacity: 0.8 }));
       } else {
-        for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-yellow", "stroke-width": 0.22 }));
+        for (const sgn of [-1, 1]) gM.append(el("path", { d: armD(a, D + 0.2, end, sgn * m), class: "jv-yellow", "stroke-width": 0.22 }));
       }
       // lane separators
-      for (let k = 1; k < a.nEntry; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, m + k * w), onArm(a, end, m + k * w)), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
-      for (let k = 1; k < a.nExit; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, -(m + k * w)), onArm(a, end, -(m + k * w))), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      for (let k = 1; k < a.nEntry; k++) gM.append(el("path", { d: armD(a, D + 5, end, m + k * w), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      for (let k = 1; k < a.nExit; k++) gM.append(el("path", { d: armD(a, D + 5, end, -(m + k * w)), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
       // edge lines
-      if (a.nEntry) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, m + a.nEntry * w), onArm(a, end, m + a.nEntry * w)), class: "jv-white", "stroke-width": 0.25 }));
-      if (a.nExit) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, -(m + a.nExit * w)), onArm(a, end, -(m + a.nExit * w))), class: "jv-white", "stroke-width": 0.25 }));
+      if (a.nEntry) gM.append(el("path", { d: armD(a, D + 0.2, end, m + a.nEntry * w), class: "jv-white", "stroke-width": 0.25 }));
+      if (a.nExit) gM.append(el("path", { d: armD(a, D + 0.2, end, -(m + a.nExit * w)), class: "jv-white", "stroke-width": 0.25 }));
       // zebra
       gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbOffset + 0.4), onArm(a, D + 2.7, a.kerbOffset - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
     }
@@ -392,7 +406,7 @@ export function renderJunction(container, scenario, opts = {}) {
         gL.append(g);
       }
       // arm label chip
-      const c = onArm(a, a.stopDist + VIEW_LEN - 5, 0);
+      const c = onArm(a, a.stopDist + vl(a) - 5, 0);
       const name = (a.name || "").length > 24 ? a.name.slice(0, 23) + "…" : a.name || "";
       const wChip = Math.max(sizeFs * 2.4, name.length * sizeFs * 0.56 + 3);
       const hChip = name ? sizeFs * 2.5 : sizeFs * 1.7;

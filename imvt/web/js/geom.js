@@ -81,6 +81,32 @@ export function pointAt(path, s) {
   return { x: a[0] + (b[0] - a[0]) * t, y: a[1] + (b[1] - a[1]) * t, angle };
 }
 
+export const polylineLength = pathLength;
+
+/** Project (x, y) on a polyline: { s: arc length of the foot point, d: signed lateral offset (+ = left of travel direction), i: segment index }. */
+export function projectOnPolyline(poly, x, y) {
+  const n = poly ? poly.length : 0;
+  if (n < 2) return { s: 0, d: 0, i: 0 };
+  const c = cumulative(poly);
+  let best = Infinity, out = { s: 0, d: 0, i: 0 };
+  for (let i = 0; i < n - 1; i++) {
+    const ax = poly[i][0], ay = poly[i][1];
+    const dx = poly[i + 1][0] - ax, dy = poly[i + 1][1] - ay;
+    const l2 = dx * dx + dy * dy;
+    if (l2 < 1e-12) continue;
+    const l = Math.sqrt(l2);
+    const vx = x - ax, vy = y - ay;
+    const t = Math.max(0, Math.min(1, (vx * dx + vy * dy) / l2));
+    const ex = vx - dx * t, ey = vy - dy * t;
+    const dd = ex * ex + ey * ey;
+    if (dd < best - 1e-12) {
+      best = dd;
+      out = { s: c[i] + l * t, d: (dx * vy - dy * vx) / l, i };
+    }
+  }
+  return out;
+}
+
 /** Insert points so consecutive spacing <= maxStep; drops zero-length duplicates. */
 function densify(points, maxStep = 1) {
   const out = [];
@@ -175,10 +201,128 @@ function representativeLane(kind, lanes) {
   return lanes[Math.ceil((lanes.length - 1) / 2)];
 }
 
-/* ---------- geometry ---------- */
-function pointOnArm(arm, s, offset) {
-  return [arm.u[0] * s + arm.p[0] * offset, arm.u[1] * s + arm.p[1] * offset];
+/* ---------- curved arm axes ---------- */
+const FILLET_MAX = 45;
+
+/** Smooth a raw polyline with quadratic-Bezier corner fillets, then resample at ~1 m. */
+function smoothCentreline(raw) {
+  const out = [raw[0]];
+  for (let i = 1; i < raw.length - 1; i++) {
+    const V = raw[i];
+    const lp = dist(raw[i - 1], V), ln = dist(V, raw[i + 1]);
+    if (lp < 1e-6 || ln < 1e-6) continue;
+    const a = mul(sub(V, raw[i - 1]), 1 / lp), b = mul(sub(raw[i + 1], V), 1 / ln);
+    if (Math.abs(cross(a, b)) < 0.01 && dot(a, b) > 0) { out.push(V); continue; }
+    const t = Math.min(lp / 2, ln / 2, FILLET_MAX);
+    const P0 = sub(V, mul(a, t)), P2 = add(V, mul(b, t));
+    const n = Math.max(6, Math.ceil(2 * t / 0.8));
+    for (let k = 0; k <= n; k++) {
+      const q = k / n, u = 1 - q;
+      out.push([u * u * P0[0] + 2 * u * q * V[0] + q * q * P2[0], u * u * P0[1] + 2 * u * q * V[1] + q * q * P2[1]]);
+    }
+  }
+  out.push(raw[raw.length - 1]);
+  // resample at uniform arc spacing
+  const d = [out[0]];
+  const cum = [0];
+  for (let i = 1; i < out.length; i++) { const l = dist(out[i - 1], out[i]); if (l > 1e-9) { d.push(out[i]); cum.push(cum[cum.length - 1] + l); } }
+  const total = cum[cum.length - 1];
+  const nseg = Math.max(1, Math.round(total));
+  const pts = [];
+  let j = 0;
+  for (let k = 0; k <= nseg; k++) {
+    const sA = (total * k) / nseg;
+    while (j < d.length - 2 && cum[j + 1] < sA) j++;
+    const seg = cum[j + 1] - cum[j];
+    const t = seg > 1e-9 ? (sA - cum[j]) / seg : 0;
+    pts.push([d[j][0] + (d[j + 1][0] - d[j][0]) * t, d[j][1] + (d[j + 1][1] - d[j][1]) * t]);
+  }
+  return pts;
 }
+
+/** Axis data of a curved arm: points from the stop line outward with S (distance-from-centre parameter), unit tangents, signed curvature. */
+function buildAxis(a, D) {
+  const shape = a.shape || [];
+  if (!shape.length) return null;
+  const start = [a.u[0] * D, a.u[1] * D];
+  const raw = [start];
+  for (const q of shape) {
+    if (Math.hypot(q[0], q[1]) > D + 3 && dist(q, raw[raw.length - 1]) > 1) raw.push([q[0], q[1]]);
+  }
+  if (raw.length < 2) return null;
+  let pts = smoothCentreline(raw);
+  if (pts.length < 3) return null;
+  const n = pts.length;
+  const S = [D];
+  for (let i = 1; i < n; i++) S.push(S[i - 1] + dist(pts[i - 1], pts[i]));
+  const th = pts.map((_, i) => {
+    const q0 = pts[Math.max(0, i - 2)], q1 = pts[Math.min(n - 1, i + 2)];
+    return Math.atan2(q1[1] - q0[1], q1[0] - q0[0]);
+  });
+  th[0] = Math.atan2(a.u[1], a.u[0]);
+  const kap = pts.map((_, i) => {
+    const i0 = Math.max(0, i - 3), i1 = Math.min(n - 1, i + 3);
+    let dth = th[i1] - th[i0];
+    while (dth > Math.PI) dth -= TWO_PI;
+    while (dth < -Math.PI) dth += TWO_PI;
+    return dth / Math.max(1e-6, S[i1] - S[i0]);
+  });
+  const tan = th.map((t) => [Math.cos(t), Math.sin(t)]);
+  return { pts, S, tan, kap, cache: new Map() };
+}
+
+/** Offset (+ = towards a.p, i.e. the inbound side) polyline of a curved axis; clamped where it would fold on the inside of a bend. */
+function offsetAxis(ax, o) {
+  const key = Math.round(o * 1e4);
+  let r = ax.cache.get(key);
+  if (r) return r;
+  const n = ax.pts.length;
+  let oe = ax.kap.map((k) => (1 + o * k >= 0.5 ? o : -0.5 / k));
+  if (oe.some((v) => v !== o)) {
+    const sm = oe.map((_, i) => { let t = 0, c = 0; for (let j = Math.max(0, i - 6); j <= Math.min(n - 1, i + 6); j++) { t += oe[j]; c++; } return t / c; });
+    oe = sm.map((v, i) => (1 + v * ax.kap[i] >= 0.4 ? v : -0.6 / ax.kap[i]));
+  }
+  r = ax.pts.map((q, i) => [q[0] + ax.tan[i][1] * oe[i], q[1] - ax.tan[i][0] * oe[i]]);
+  ax.cache.set(key, r);
+  return r;
+}
+
+function axisIndex(ax, S) {
+  let lo = 0, hi = ax.S.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (ax.S[m] <= S) lo = m; else hi = m; }
+  return lo;
+}
+const lerp2 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+/** Point at distance S (from the junction centre along the arm axis; straight up to stopDist, then the curved axis) and lateral offset o (+ = inbound side). */
+export function armPoint(a, S, o) {
+  const ax = a._ax;
+  if (!ax || S <= a.stopDist) return [a.u[0] * S + a.p[0] * o, a.u[1] * S + a.p[1] * o];
+  const off = offsetAxis(ax, o);
+  const last = ax.S.length - 1;
+  if (S >= ax.S[last]) { const e = S - ax.S[last]; return [off[last][0] + ax.tan[last][0] * e, off[last][1] + ax.tan[last][1] * e]; }
+  const i = axisIndex(ax, S);
+  return lerp2(off[i], off[i + 1], (S - ax.S[i]) / (ax.S[i + 1] - ax.S[i]));
+}
+
+/** Offset line of an arm between distances S0 and S1 (from the centre). 2 points when straight, a <=1 m polyline when curved. */
+export function armLine(a, S0, S1, o) {
+  const ax = a._ax;
+  if (!ax) return [armPoint(a, S0, o), armPoint(a, S1, o)];
+  const out = [armPoint(a, S0, o)];
+  if (S1 > S0) {
+    const off = offsetAxis(ax, o);
+    const stop = a.stopDist;
+    if (S0 < stop) out.push(armPoint(a, stop, o));
+    for (let i = 0; i < ax.S.length; i++) if (ax.S[i] > Math.max(S0, stop) + 1e-6 && ax.S[i] < S1 - 1e-6) out.push(off[i]);
+    out.push(armPoint(a, S1, o));
+  }
+  // drop duplicates
+  return out.filter((q, i) => i === 0 || dist(q, out[i - 1]) > 1e-6);
+}
+
+/* ---------- geometry ---------- */
+const pointOnArm = armPoint;
 const entryOffset = (arm, i) => arm.mh + (arm.nEntry - i - 0.5) * arm.laneWidth;
 const exitOffset = (arm, i) => -(arm.mh + (arm.nExit - i - 0.5) * arm.laneWidth);
 
@@ -208,7 +352,7 @@ function buildArms(scenario, roundabout) {
     const mh = Math.max(MEDIAN_HALF, medianW / 2);   // half the central gap (painted line or kerbed median)
     const len = Math.max(40, Math.min(400, Number(a.length_m) || ARM_LENGTH));
     const kerbOffset = mh + Math.max(nEntry, nExit, 1) * w;
-    return { id: a.id, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
+    return { id: a.id, shape: Array.isArray(a.shape) ? a.shape : [], _ax: null, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
              freeLeftFlag: !!a.free_left && !roundabout, stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
   });
   // stop-line distance: clear of the neighbouring road's kerb at both corners
@@ -228,17 +372,21 @@ function buildArms(scenario, roundabout) {
   for (const a of arms) {
     a.stopDist = roundabout ? rOuter + 5 : Math.min(60, a.stopDist);
     const D = a.stopDist;
+    a._ax = roundabout ? null : buildAxis(a, D);
+    if (a._ax) a.len = a._ax.S[a._ax.S.length - 1] - D;
+    const far = D + a.len;
     for (let i = 0; i < a.nEntry; i++) {
       const o = entryOffset(a, i);
+      const line = armLine(a, D, far, o);
       a.entry.push({
         index: i, width: a.laneWidth,
-        centre: [pointOnArm(a, D + a.len, o), pointOnArm(a, D, o)],
+        centre: line.slice().reverse(),
         stopLine: [pointOnArm(a, D, o - a.laneWidth / 2), pointOnArm(a, D, o + a.laneWidth / 2)],
       });
     }
     for (let i = 0; i < a.nExit; i++) {
       const o = exitOffset(a, i);
-      a.exit.push({ index: i, width: a.laneWidth, centre: [pointOnArm(a, D, o), pointOnArm(a, D + a.len, o)] });
+      a.exit.push({ index: i, width: a.laneWidth, centre: armLine(a, D, far, o) });
     }
     a.mouth = [pointOnArm(a, D, -a.kerbOffset), pointOnArm(a, D, a.kerbOffset)];
     if (a.medianW > 0) a.median = medianPolygon(a, D);
@@ -251,14 +399,15 @@ function medianPolygon(a, D) {
   const hw = Math.min(a.medianW / 2, a.mh);
   const r = hw;
   const far = D + a.len;
-  const pts = [pointOnArm(a, far, -hw), pointOnArm(a, far, hw), pointOnArm(a, D + r, hw)];
+  const left = armLine(a, D + r, far, -hw), right = armLine(a, D + r, far, hw);
+  const poly = [left[left.length - 1], ...right.slice().reverse()];
   const steps = 10;
   for (let i = 1; i < steps; i++) {
     const t = (i / steps) * Math.PI;                 // sweep +hw -> -hw around the nose
-    pts.push(pointOnArm(a, D + r - r * Math.sin(t), hw * Math.cos(t)));
+    poly.push(pointOnArm(a, D + r - r * Math.sin(t), hw * Math.cos(t)));
   }
-  pts.push(pointOnArm(a, D + r, -hw));
-  return pts;
+  poly.push(...left.slice(0, -1));
+  return poly;
 }
 
 function junctionPolygon(arms, roundabout, rOuter, corners) {
@@ -308,7 +457,7 @@ function slipPath(ai, aj, laneIdx, exitIdx) {
   const k = Math.max(4, dist(B, C) * 0.4);
   const corner = bezier3(B, add(B, mul(din, k)), sub(C, mul(aj.u, k)), C);
   const mergeTaper = bezier3(C2, add(C2, mul(aj.u, 10)), sub(C3, mul(aj.u, 10)), C3);
-  const j = joinPieces([[start, A], taper, corner, [C, C2], mergeTaper, [C3, end]]);
+  const j = joinPieces([armLine(ai, Di + Math.min(44, ai.len - 4), Di + ai.len, off0).reverse(), taper, corner, [C, C2], mergeTaper, armLine(aj, Dj + Math.min(58, aj.len - 3), Dj + aj.len, exOff)]);
   // stop line / box exit measured by projection onto the arm axes
   const cum = cumulative(j.path);
   let stopS = j.marks[1], exitS = j.marks[2];
@@ -331,7 +480,7 @@ function normalPath(ai, aj, laneIdx, exitIdx, turn) {
   const chord = dist(E, X);
   const k = turn === "u_turn" ? Math.max(chord * 0.5 + 3, 6) : Math.max(chord * 0.38, 3);
   const curve = bezier3(E, add(E, mul(ai.u, -k)), sub(X, mul(aj.u, k)), X);
-  const j = joinPieces([[start, E], curve, [X, end]]);
+  const j = joinPieces([armLine(ai, D, D + ai.len, oe).reverse(), curve, armLine(aj, aj.stopDist, aj.stopDist + aj.len, exitOffset(aj, exitIdx))]);
   return { path: j.path, stopS: j.marks[0], exitS: j.marks[1] };
 }
 
@@ -362,7 +511,7 @@ function roundaboutPath(ai, aj, laneIdx, exitIdx, rc) {
   }
   const k2 = Math.max(4, dist(cOut, X) * 0.45);
   const exitCurve = bezier3(cOut, add(cOut, mul(tOut, k2)), sub(X, mul(aj.u, k2)), X);
-  const j = joinPieces([[start, E], entryCurve, arc, exitCurve, [X, end]]);
+  const j = joinPieces([armLine(ai, D, D + ai.len, oe).reverse(), entryCurve, arc, exitCurve, armLine(aj, aj.stopDist, aj.stopDist + aj.len, exitOffset(aj, exitIdx))]);
   return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1] };
 }
 
@@ -538,12 +687,13 @@ export function buildGeometry(scenario) {
   for (const a of arms) {
     grow(pointOnArm(a, a.stopDist + a.len, a.kerbOffset));
     grow(pointOnArm(a, a.stopDist + a.len, -a.kerbOffset));
+    if (a._ax) for (const sg of [1, -1]) for (const q of armLine(a, a.stopDist, a.stopDist + a.len, sg * a.kerbOffset)) grow(q);
   }
   for (const pt of polygon) grow(pt);
   if (!arms.length) { minX = minY = -20; maxX = maxY = 20; }
 
   const outArms = arms.map((a) => ({
-    id: a.id, bearing: a.bearing, name: a.name, entry: a.entry, exit: a.exit,
+    id: a.id, bearing: a.bearing, name: a.name, curved: !!a._ax, axis: a._ax ? a._ax.pts : null, _ax: a._ax, entry: a.entry, exit: a.exit,
     kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft,
     stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),

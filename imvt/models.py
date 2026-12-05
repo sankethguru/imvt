@@ -116,7 +116,10 @@ class Scenario(BaseModel):
     analysis_period_h: float = Field(default=0.25, gt=0, le=2)
     lane_discipline: float = Field(
         default=1.0, ge=0, le=1,
-        description="Simulation behaviour: 1 = strict lane-based, 0 = no lane discipline (vehicles use the whole carriageway)",
+        description=(
+            "Simulation behaviour: 1 = strict lane-based, "
+            "0 = no lane discipline (vehicles use the whole carriageway)"
+        ),
     )
 
     @model_validator(mode="after")

@@ -26,7 +26,7 @@
  *   createSimClock({ speed, seed, autoplay, demand, twShare }) -> { playing, speed, seed, demand, twShare, views,
  *      play(), pause(), setSpeed(x), reset(seed), setDemand(x), setTwoWheelerShare(f), onTick(fn)->off }
  */
-import { createSim, VEHICLE_TYPES } from "./sim.js";
+import { createSim, VEHICLE_TYPES, laneMarkingAlpha } from "./sim.js";
 import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect } from "./draw-roads.js";
 
 const DT = 0.1;
@@ -174,7 +174,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
   const frameTf = () => makeTransform({ width: canvas.width, height: canvas.height, dpr, scale: scale * dpr, cx: wcx, cy: wcy });
   function buildLayer() {
     const off = newCanvas();
-    drawRoads(off.getContext("2d"), geometry, frameTf(), { palette: colours() });
+    drawRoads(off.getContext("2d"), geometry, frameTf(), { palette: colours(), laneMarkingAlpha: laneMarkingAlpha(scenario.lane_discipline ?? 1) });
     return off;
   }
   function buildDeckLayer() {
@@ -317,6 +317,8 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     setDemand(x) { clock.setDemand(x); }, setTwoWheelerShare(f) { clock.setTwoWheelerShare(f); },
     setTheme(t) { themeSetting = t; applyTheme(); draw(); },
     setHeat(h) { heat = !!h; draw(); },
+    /** Lane discipline 0..1, live (no rebuild): vehicles spread across the carriageway as it falls; markings fade below 0.5. */
+    setLaneDiscipline(x) { const d = Math.max(0, Math.min(1, x)); scenario.lane_discipline = d; if (sim) sim.setLaneDiscipline(d); layer = null; draw(); },
     setCaption(c) { caption = c; draw(); },
     onTick(fn) { return clock.onTick(fn); },
     getStats() { return sim.stats(); },

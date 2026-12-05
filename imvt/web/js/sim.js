@@ -9,6 +9,19 @@
 //  * Junction conflicts use a reservation rule: a vehicle may cross its stop line ("be granted") only when, for every
 //    conflict zone on its path, no committed vehicle is predicted within the time window (about 1.5-2 s).
 //  * Live-tunable: sim.setDemandScale(x), sim.setTwoWheelerShare(f|null) take effect from the next arrival.
+//  * Lane discipline d = scenario.lane_discipline (sim.setLaneDiscipline(x), live): d = 1 is the lane-based model above.
+//    d < 1 gives every vehicle a continuous lateral position across the whole inbound carriageway of its approach
+//    (carriageway coordinate c = lane centre + lateral offset, longitudinal coordinate u along the arm axis polyline).
+//    About every 0.5 s a vehicle scores ~8 candidate lateral positions (free gap ahead, lateral-move cost, pull to lane
+//    centres and to its turn side, both weighted by d) and drifts to the best one at <= 1.5 m/s (2W) / 0.8 m/s, only
+//    through corridors with no vehicle alongside (reserved lateral intervals, cut-in gap rules). Leaders are found by
+//    lateral overlap in a per-approach list sorted by u. Past the stop line the offset relaxes toward the exit lane while
+//    a world-space rectangle test keeps neighbours from touching. At d < 0.3 two-wheelers may sit 1.2 m past the line.
+
+import * as G from "./geom.js";
+
+/** Opacity of drawn lane markings for a lane discipline value: full at >= 0.5, fading to 25% at 0 (nobody follows them). */
+export const laneMarkingAlpha = (d) => (d >= 0.5 ? 1 : 0.25 + 1.5 * Math.max(0, d));
 
 export const VEHICLE_TYPES = {
   two_wheeler: { length: 2.0, width: 0.8, vmax: 11, color: "#ff8c1a" },
@@ -78,6 +91,59 @@ function angDelta(a, b) {
   return d;
 }
 
+/* polyline helpers: geom.js's projectOnPolyline when exported, otherwise this local copy with the same signature (the local one also extends past both ends) */
+const cumCache = new WeakMap();
+function cumOf(poly) {
+  let c = cumCache.get(poly);
+  if (!c) {
+    c = new Float64Array(poly.length);
+    for (let i = 1; i < poly.length; i++) c[i] = c[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]);
+    cumCache.set(poly, c);
+  }
+  return c;
+}
+function projectLocal(poly, x, y) {
+  const cum = cumOf(poly);
+  let best = Infinity, bs = 0, bd = 0, bi = 0;
+  for (let i = 0; i < poly.length - 1; i++) {
+    const ax = poly[i][0], ay = poly[i][1], dx = poly[i + 1][0] - ax, dy = poly[i + 1][1] - ay;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+    const tc = t < 0 ? 0 : t > 1 ? 1 : t;
+    const ex = x - (ax + dx * tc), ey = y - (ay + dy * tc);
+    const d2 = ex * ex + ey * ey;
+    if (d2 < best) {
+      best = d2; bi = i;
+      const l = Math.sqrt(l2) || 1;
+      const ts = Math.min(i === poly.length - 2 ? Infinity : 1, Math.max(i === 0 ? -Infinity : 0, t)); // extend past both ends
+      bs = cum[i] + ts * l;
+      bd = (dx * (y - ay) - dy * (x - ax)) / l;
+    }
+  }
+  return { s: bs, d: bd, i: bi };
+}
+const projectOn = (poly, x, y) => (G.projectOnPolyline ? G.projectOnPolyline(poly, x, y) : projectLocal(poly, x, y));
+const lastPt = (poly) => poly[poly.length - 1];
+
+/** Penetration depth of two oriented rectangles (centre, heading, length, width): > 0 when they overlap, else minus the gap along the best separating axis. */
+function rectPen(ax, ay, ah, al, aw, bx, by, bh, bl, bw) {
+  const dx = bx - ax, dy = by - ay;
+  const ca = Math.cos(ah), sa = Math.sin(ah), cb = Math.cos(bh), sb = Math.sin(bh);
+  let best = Infinity;
+  for (let k = 0; k < 4; k++) {
+    const ux = k === 0 ? ca : k === 1 ? -sa : k === 2 ? cb : -sb, uy = k === 0 ? sa : k === 1 ? ca : k === 2 ? sb : cb;
+    const ra = (al / 2) * Math.abs(ca * ux + sa * uy) + (aw / 2) * Math.abs(-sa * ux + ca * uy);
+    const rb = (bl / 2) * Math.abs(cb * ux + sb * uy) + (bw / 2) * Math.abs(-sb * ux + cb * uy);
+    const p = ra + rb - Math.abs(dx * ux + dy * uy);
+    if (p < best) best = p;
+  }
+  return best;
+}
+/** Oriented rectangles overlap by more than `m` metres? (separating-axis test; negative m demands a gap) */
+function rectsOverlap(ax, ay, ah, al, aw, bx, by, bh, bl, bw, m) {
+  return rectPen(ax, ay, ah, al, aw, bx, by, bh, bl, bw) > m;
+}
+
 function sampleAt(m, s, out) {
   const { px, py, ph, N } = m;
   if (s <= 0) {
@@ -95,7 +161,8 @@ function sampleAt(m, s, out) {
 }
 
 /* ------------------------------------ engine ------------------------------------ */
-export function createSim(scenario, geometry, { seed = 1, timing = null, demandScale = 1, twShare = null } = {}) {
+export function createSim(scenario, geometry, { seed = 1, timing = null, demandScale = 1, twShare = null, laneDiscipline = null } = {}) {
+  let disc = Math.max(0, Math.min(1, laneDiscipline ?? scenario.lane_discipline ?? 1));
   const ctrl = scenario.control || { type: "signal", phases: [] };
   const armById = new Map(geometry.arms.map((a) => [a.id, a]));
 
@@ -106,6 +173,18 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   }
   const baseMix = Object.entries(scenario.vehicle_mix && Object.keys(scenario.vehicle_mix).length
     ? scenario.vehicle_mix : { car: 0.5, two_wheeler: 0.5 }).filter(([k]) => VEHICLE_TYPES[k]);
+
+  /* carriageway coordinate of each approach: c = signed lateral offset (left of travel +) from entry lane 0's centre line */
+  const armInfo = new Map();
+  for (const a of geometry.arms) {
+    const ref = a.entry && a.entry[0] && a.entry[0].centre;
+    if (!ref || ref.length < 2) continue;
+    const cl = a.entry.map((e) => (e === a.entry[0] ? 0 : projectOn(ref, e.centre[0][0], e.centre[0][1]).d));
+    let cLo = Infinity, cHi = -Infinity;
+    a.entry.forEach((e, k) => { cLo = Math.min(cLo, cl[k] - e.width / 2); cHi = Math.max(cHi, cl[k] + e.width / 2); });
+    const kerbSide = cl.length > 1 ? Math.sign(cl[0] - cl[cl.length - 1]) || 1 : 1; // lane 0 is the kerbside lane
+    armInfo.set(a.id, { ref, cl, cLo, cHi, kerbSide });
+  }
 
   const movs = [];
   const movByKey = new Map();
@@ -137,11 +216,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const p0 = { x: m.px[0], y: m.py[0] }, n0 = [-Math.sin(m.ph[0]), Math.cos(m.ph[0])];
     const pe = { x: m.px[m.N - 1], y: m.py[m.N - 1] }, ne = [-Math.sin(m.ph[m.N - 1]), Math.cos(m.ph[m.N - 1])];
     const lanes = m.freeLeft ? ["fl"] : (g.lanes && g.lanes.length ? g.lanes : [g.entryLane ?? 0]);
-    for (const L of lanes) {
+    const mkLane = (L) => {
       let off = 0, width = arm?.entry?.[0]?.width || 3.5;
       if (L !== "fl") {
         const e = arm?.entry?.[L];
-        if (!e) continue;
+        if (!e) return null;
         width = e.width;
         off = (e.centre[0][0] - p0.x) * n0[0] + (e.centre[0][1] - p0.y) * n0[1];
         if (Math.abs(off) < 0.05) off = 0;
@@ -152,34 +231,50 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (exits.length) {
         let best = Infinity;
         exits.forEach((ex, i) => {
-          const lat = (ex.centre[1][0] - pe.x) * ne[0] + (ex.centre[1][1] - pe.y) * ne[1];
+          const ep = lastPt(ex.centre);
+          const lat = (ep[0] - pe.x) * ne[0] + (ep[1] - pe.y) * ne[1];
           const dd = Math.abs(lat - off);
           if (dd < best - 1e-6) { best = dd; exitOff = lat; exitLane = i; }
         });
       }
-      m.lanes.push({ lane: L, key: m.gradeSep ? `${m.from}|gs${L}` : L === "fl" ? `${m.from}|0` : `${m.from}|${L}`, off, exitOff, exitKey: `${m.to}|${exitLane}`, slipKey: `${m.to}|slip${m.from}`, width });
-    }
-    if (!m.lanes.length) m.lanes.push({ lane: 0, key: `${m.from}|0`, off: 0, exitOff: 0, exitKey: `${m.to}|0`, width: 3.5 });
+      const ai = armInfo.get(m.from);
+      const cLane = ai ? (L === "fl" ? ai.cl[0] : ai.cl[L] ?? 0) : 0;
+      return ({ lane: L, c: cLane, key: m.gradeSep ? `${m.from}|gs${L}` : L === "fl" ? `${m.from}|0` : `${m.from}|${L}`, off, exitOff, exitKey: `${m.to}|${exitLane}`, slipKey: `${m.to}|slip${m.from}`, width });
+    };
+    const laneCache = new Map();
+    m.laneAt = (L) => { let li = laneCache.get(L); if (!li) { li = mkLane(L); laneCache.set(L, li); } return li; };
+    for (const L of lanes) { const li = m.laneAt(L); if (li) m.lanes.push(li); }
+    if (!m.lanes.length) m.lanes.push({ lane: 0, c: 0, key: `${m.from}|0`, off: 0, exitOff: 0, exitKey: `${m.to}|0`, width: 3.5 });
     m.tBase = m.exitS; m.mergeS = 0;
     if (m.freeLeft && toArm && toArm.exit.length) {
-      const dl = (i, L) => { const dx = L[1][0] - L[0][0], dy = L[1][1] - L[0][1]; return Math.abs((m.px[i] - L[0][0]) * dy - (m.py[i] - L[0][1]) * dx) / (Math.hypot(dx, dy) || 1); };
       const exL = toArm.exit[Number(m.lanes[0].exitKey.split("|")[1])] || toArm.exit[0];
+      const dl = (i) => Math.abs(projectOn(exL.centre, m.px[i], m.py[i]).d);
       let i = m.N - 1;
-      while (i > 0 && dl(i, exL.centre) < 0.5) i--;
+      while (i > 0 && dl(i) < 0.5) i--;
       m.mergeS = Math.min(m.N - 1, i + 3);
+      // exit-region position of slip vehicles = arc length along the exit lane polyline (same scale as other movements' s - exitS)
+      m.exRef = exL.centre;
       let r = 0;
-      while (r < m.N - 1 && (m.px[r] * toArm.u[0] + m.py[r] * toArm.u[1]) < (toArm.stopDist || 12)) r++;
-      m.tBase = r; m.axU = toArm.u; m.axD = toArm.stopDist || 12;
+      while (r < m.N - 1 && projectOn(exL.centre, m.px[r], m.py[r]).s < 0) r++;
+      m.tBase = r;
     }
     m.divS = 0;
     if (m.freeLeft) {
       const c0 = arm?.entry?.[0]?.centre;
       if (c0) {
-        const dx = c0[1][0] - c0[0][0], dy = c0[1][1] - c0[0][1], l = Math.hypot(dx, dy) || 1;
         let i = 0;
-        while (i < m.N - 1 && Math.abs((m.px[i] - c0[0][0]) * dy - (m.py[i] - c0[0][1]) * dx) / l < 2.0) i++;
+        while (i < m.N - 1 && Math.abs(projectOn(c0, m.px[i], m.py[i]).d) < 2.0) i++;
         m.divS = i;
       }
+    }
+    // longitudinal coordinate along the arm axis for the lane-discipline model (monotone, extended past the stop line)
+    m.uAt = null;
+    const ai0 = armInfo.get(m.from);
+    if (ai0) {
+      const n = Math.min(m.N, Math.ceil(m.stopS) + 6);
+      m.uAt = new Float64Array(n);
+      let prev = -1e9; // projectLocal (not geom's): it extends past the stop line, where u must keep growing
+      for (let i = 0; i < n; i++) { prev = Math.max(prev + 0.05, projectLocal(ai0.ref, m.px[i], m.py[i]).s); m.uAt[i] = prev; }
     }
     movs.push(m); movByKey.set(m.key, m);
   });
@@ -295,6 +390,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   let demand = demandScale, twOverride = twShare;
   const vehicles = [];
   const entryLists = new Map(), exitLists = new Map();
+  const exitByArm = new Map(); // region-2 vehicles per destination arm (chaos mode world-space leader search)
+  const apprLists = new Map(); // per approach: chaos-mode region-0 vehicles, front first (by u)
+  const CH = { G: 45, SCAN: 62, DT: 0.5 };
+  const chaosOn = () => disc < 1;
+  const isChaos = (v) => disc < 1 && !v.gradeSeparated;
   let boxList = [];
   let slipVeh = [];
   let spawned = 0, exited = 0, dropped = 0;
@@ -337,9 +437,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       m, li: laneInfo, dyn: d, v0: T.vmax * arr.svf, maxJit, jit, jitT: jit, small,
       xKey: laneInfo.exitKey, eKey: laneInfo.key, granted: false, stopLine: false, region: 0, tpos: 0, idx: 0, tArr: arr.t, t0: time,
       stoppedT: 0, jam: false, acc: 0, tmp: null,
+      c: 0, cT: 0, u: 0, lo: 0, hi: 0, idx2: 0, creep: false, nextDec: time + (arr.u3 * 0.5), chaosCap: 1e9, denyT: 0, blockedT: 0, stuckT: 0,
     };
   }
 
+  function uOf(m, s) {
+    const a = m.uAt, last = a.length - 1;
+    if (s <= 0) return a[0] + s;
+    if (s >= last) return a[last] + (s - last);
+    const i = s | 0;
+    return a[i] + (a[i + 1] - a[i]) * (s - i);
+  }
   const tmpPt = { x: 0, y: 0, angle: 0 };
   function place(v) {
     const m = v.m;
@@ -350,6 +458,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     v.x = tmpPt.x - Math.sin(tmpPt.angle) * off;
     v.y = tmpPt.y + Math.cos(tmpPt.angle) * off;
     v.angle = tmpPt.angle;
+  }
+
+  function spawnClear(v) {
+    const al = apprLists.get(v.from);
+    if (!al) return true;
+    for (let k = al.length - 1, n = 0; k >= 0 && n < 8; k--, n++) {
+      const o = al[k];
+      if (Math.abs(o.x - v.x) > 8 || Math.abs(o.y - v.y) > 8) continue;
+      if (rectsOverlap(v.x, v.y, v.angle, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, -0.12)) return false;
+    }
+    return true;
   }
 
   /* ---- spawning ---- */
@@ -373,7 +492,18 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       for (const li of m.lanes) {
         const list = entryLists.get(li.key);  // slip vehicles spawn into the kerbside lane list
         let room = 1e9, lead = null;
-        if (list) {
+        if (disc < 1 && !m.gradeSep && m.uAt) {
+          const al = apprLists.get(m.from);
+          if (al) {
+            const su = uOf(m, T.length), hw = T.width / 2, c = li.c;
+            for (let k = al.length - 1, n = 0; k >= 0 && n < 14; k--, n++) {
+              const o = al[k];
+              if (o.hi + 0.25 <= c - hw || o.lo - 0.25 >= c + hw) continue;
+              const g = o.u - o.length - su;
+              if (g < room) { room = g; lead = o; }
+            }
+          }
+        } else if (list) {
           for (let k = list.length - 1, c = 0; k >= 0 && c < 6; k--, c++) {
             const o = list[k];
             const g = o.s - o.length - T.length;
@@ -385,16 +515,43 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (!bestLane) continue;
       const v0 = Math.min(0.85 * T.vmax * arr.svf, bestLead ? bestLead.v + Math.max(0, bestRoom - 2) * 0.6 : 99);
       if (bestRoom < 2.5 + 0.9 * v0 * 0.5 + (bestLead ? 0 : -99)) continue;
-      m.pending.shift();
       const v = makeVehicle(m, bestLane, arr);
+      place(v);
+      if (!m.gradeSep && !spawnClear(v)) {
+        v.jit = v.jitT = 0; place(v);
+        if (!spawnClear(v)) { nextId--; continue; }
+      }
+      m.pending.shift();
       v.v = Math.max(0, v0);
       v.t0 = time;
       place(v);
       vehicles.push(v);
       listFor(entryLists, bestLane.key).push(v);
+      if (!m.gradeSep && m.uAt) {
+        v.u = uOf(m, v.s); v.c = v.li.c + v.jit; v.cT = v.li.c + v.jitT;
+        v.lo = Math.min(v.c, v.cT) - v.width / 2; v.hi = Math.max(v.c, v.cT) + v.width / 2;
+        const al = listFor(apprLists, m.from); v.idx2 = al.length; al.push(v);
+      }
       v.region = 0; v.tpos = v.s;
       spawned++;
     }
+  }
+
+  /** Chaos mode: past the stop line a vehicle belongs to the lane it is physically in (its exit lane follows from that). */
+  function reassignLane(v) {
+    v.reassigned = true;
+    const ai = armInfo.get(v.from);
+    if (!ai) return;
+    const c = v.li.c + v.jit;
+    let k = 0, bd = Infinity;
+    ai.cl.forEach((cc, i) => { const d = Math.abs(c - cc); if (d < bd) { bd = d; k = i; } });
+    if (k === v.li.lane) return;
+    const li = v.m.laneAt(k);
+    if (!li) return;
+    const m = v.m;
+    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : 1;
+    const offNow = v.li.off * (1 - w) + v.li.exitOff * w + v.jit; // keep the vehicle exactly where it is
+    v.li = li; v.lane = k; v.jit = offNow - (li.off * (1 - w) + li.exitOff * w); v.jitT = v.jit;
   }
 
   /* ---- bookkeeping lists ---- */
@@ -407,9 +564,25 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const m = v.m;
       v.m.byVeh.push(v);
       if (m.freeLeft) slipVeh.push(v);
-      if (v.s < m.stopS) { v.region = 0; v.tpos = v.s; v.eKey = m.freeLeft && v.s >= m.divS ? `${m.from}|fl` : v.li.key; listFor(entryLists, v.eKey).push(v); }
+      v.creep = v.small && disc < 0.3 && !m.gradeSep && !m.freeLeft;
+      if (disc < 1 && v.s >= m.stopS && !v.reassigned && !m.gradeSep && !m.freeLeft) reassignLane(v);
+      if (v.s < m.stopS || (v.creep && !v.granted && v.s < m.stopS + 1.6)) { v.region = 0; v.tpos = v.s; v.eKey = m.freeLeft && v.s >= m.divS ? `${m.from}|fl` : v.li.key; listFor(entryLists, v.eKey).push(v); }
       else if (v.s < m.exitS) { v.region = 1; v.tpos = v.s; if (!m.gradeSep) boxList.push(v); }
-      else { v.region = 2; v.tpos = m.axU ? (v.x + Math.cos(v.angle) * v.length / 2) * m.axU[0] + (v.y + Math.sin(v.angle) * v.length / 2) * m.axU[1] - m.axD : v.s - m.tBase; v.xKey = m.freeLeft && v.s < m.mergeS ? v.li.slipKey : v.li.exitKey; listFor(exitLists, v.xKey).push(v); }
+      else { v.region = 2; v.tpos = m.exRef ? projectOn(m.exRef, v.x + Math.cos(v.angle) * v.length / 2, v.y + Math.sin(v.angle) * v.length / 2).s : v.s - m.tBase; v.xKey = m.freeLeft && v.s < m.mergeS ? v.li.slipKey : v.li.exitKey; listFor(exitLists, v.xKey).push(v); }
+    }
+    for (const l of apprLists.values()) l.length = 0;
+    for (const l of exitByArm.values()) l.length = 0;
+    for (const v of vehicles) if (v.region === 2 && !v.gradeSeparated) listFor(exitByArm, v.m.to).push(v);
+    {
+      for (const v of vehicles) {
+        if (v.gradeSeparated || v.eKey.endsWith("|fl") || !v.m.uAt) continue;
+        if (v.region === 2 || (v.region === 1 && (ctrl.type === "roundabout" || v.s - v.length > v.m.stopS + 2 || v.s > v.m.stopS + 16))) continue; // still-in-the-box tails count as upstream
+        v.u = uOf(v.m, v.s); v.c = v.li.c + v.jit; v.cT = disc < 1 ? v.li.c + v.jitT : v.c;
+        const hw = v.width / 2;
+        v.lo = Math.min(v.c, v.cT) - hw; v.hi = Math.max(v.c, v.cT) + hw;
+        listFor(apprLists, v.from).push(v);
+      }
+      for (const l of apprLists.values()) { l.sort((a, b) => b.u - a.u); for (let i = 0; i < l.length; i++) l[i].idx2 = i; }
     }
     const cmp = (a, b) => b.tpos - a.tpos;
     for (const l of entryLists.values()) { l.sort(cmp); for (let i = 0; i < l.length; i++) l[i].idx = i; }
@@ -419,6 +592,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   /* ---- leader search ---- */
   let Lgap = 0, Lv = 0, Lo = null;
   const overlapLat = (a, b) => Math.abs(a.jit - b.jit) < (a.width + b.width) / 2 + 0.05;
+  /** Nearest vehicle ahead whose (reserved) lateral extent overlaps v's, in the approach list; sets Lgap/Lv/Lo. */
+  function scanAppr(v) {
+    const al = apprLists.get(v.from);
+    for (let k = v.idx2 - 1; k >= 0; k--) {
+      const o = al[k];
+      if (o.u - v.u > CH.SCAN + 12) break;
+      if (o.hi + 0.1 <= v.lo || o.lo - 0.1 >= v.hi) continue;
+      const g = o.u - o.length - v.u;
+      if (g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+    }
+  }
 
   function scanList(list, v, base) {
     // list sorted front-first; vehicles before v.idx are ahead
@@ -430,11 +614,92 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       break;
     }
   }
+  /** Rectangle of v after it has advanced to path position s2 (current lateral offset kept). */
+  const PR = { x: 0, y: 0, a: 0 };
+  function predict(v, s2, out) {
+    const m = v.m;
+    sampleAt(m, s2 - v.length / 2, tmpPt);
+    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (s2 - m.stopS) / (m.exitS - m.stopS))) : (s2 >= m.exitS ? 1 : 0);
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit;
+    out.x = tmpPt.x - Math.sin(tmpPt.angle) * off; out.y = tmpPt.y + Math.cos(tmpPt.angle) * off; out.a = tmpPt.angle;
+  }
+  const PO = { x: 0, y: 0, a: 0 };
+  /** Near and inside the junction box: if v and another vehicle would touch within the next ~1.5 s, the one behind yields. */
+  function tunnelLeader(v) {
+    if ((disc < 1 ? v.stuckT : v.stoppedT) > 8 && v.region === 1) return; // deadlock breaker
+    const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+    eachNear(v, (o) => {
+      if (o === v || o.gradeSeparated || o.m === v.m || o.m.freeLeft || v.m.freeLeft || (o.region === 0 && v.region === 0)) return;
+      const dx = o.x - v.x, dy = o.y - v.y;
+      if (Math.abs(dx) > 14 || Math.abs(dy) > 14) return;
+      let hx = ch + Math.cos(o.angle), hy = sh + Math.sin(o.angle);
+      const hl = Math.hypot(hx, hy);
+      if (hl < 0.6) return; // opposing / crossing at a large angle: the reservation rule handles it
+      hx /= hl; hy /= hl;
+      const along = dx * hx + dy * hy;
+      if (!(along > 0.4 || (along > -0.4 && v.id > o.id))) return; // v yields to vehicles ahead of it (ties by id), so the relation is acyclic
+      for (let k = 0; k < 4; k++) {
+        const t = k * 0.5;
+        if (k === 0) { PR.x = v.x; PR.y = v.y; PR.a = v.angle; PO.x = o.x; PO.y = o.y; PO.a = o.angle; }
+        else { predict(v, v.s + Math.max(v.v, 1.0) * t, PR); predict(o, o.s + o.v * t, PO); }
+        if (rectsOverlap(PR.x, PR.y, PR.a, v.length, v.width, PO.x, PO.y, PO.a, o.length, o.width, -0.1)) {
+          const g = Math.max(0.05, along - (v.length + o.length) / 2);
+          if (g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+          return;
+        }
+      }
+    });
+  }
+  /** Chaos mode, past the stop line: nearest vehicle ahead (own heading) whose rectangle overlaps v's lane-wide strip. */
+  function worldLeader(v) {
+    const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+    const test = (o) => {
+      if (o === v || o.gradeSeparated || o.m.freeLeft) return;
+      const dx = o.x - v.x, dy = o.y - v.y;
+      if (Math.abs(dx) > 40 || Math.abs(dy) > 40) return;
+      const along = dx * ch + dy * sh;
+      if (along <= 0.2 || along > 40) return;
+      if (Math.cos(angDelta(o.angle, v.angle)) < 0.6) return;
+      const lat = Math.abs(-dx * sh + dy * ch);
+      if (lat >= (v.width + o.width) / 2 + 0.1) return;
+      const g = along - (v.length + o.length) / 2;
+      if (g < -0.3) return; // already side by side: never let overlapping vehicles block each other
+      if (g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+    };
+    const ex = exitByArm.get(v.m.to);
+    if (ex) for (const o of ex) test(o);
+    if (v.region === 1) for (const o of boxList) if (o.m !== v.m) test(o);
+  }
+  /** A vehicle swinging round a turn at the stop line must not sweep its tail into slow vehicles beside/behind it. */
+  function swingYield(v) {
+    const m = v.m;
+    if ((m.turn !== "left" && m.turn !== "right") || v.stoppedT > 6) return;
+    const sIn = v.s - m.stopS;
+    if (sIn < -4 || sIn > v.length + 6) return;
+    eachNear(v, (o) => {
+      if (o === v || o.gradeSeparated || o.m === m || o.m.freeLeft || o.v > 1.5) return;
+      const dx = o.x - v.x, dy = o.y - v.y;
+      if (Math.abs(dx) > 14 || Math.abs(dy) > 14) return;
+      const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+      const along = dx * ch + dy * sh;
+      if (along > 0.4 && (disc >= 1 || o.region !== 0)) return; // ahead is handled by the leader rules (except vehicles waiting at the line)
+      for (let k = 0; k < 3; k++) {
+        predict(v, v.s + Math.max(v.v, 1.0) * (0.6 * (k + 1)), PR);
+        if (rectsOverlap(PR.x, PR.y, PR.a, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, -0.1)) {
+          // brake only as hard as needed: treat the intruded vehicle as a stationary obstacle at the swept distance
+          const g = Math.max(0.05, 0.6 * k * Math.max(v.v, 1.0));
+          if (g < Lgap) { Lgap = g; Lv = 0; Lo = o; }
+          return;
+        }
+      }
+    });
+  }
   function findLeader(v) {
     Lgap = 1e9; Lv = 0; Lo = null;
     const m = v.m;
     if (v.region === 0) {
-      scanList(entryLists.get(v.eKey), v, 0);
+      if (!v.gradeSeparated && apprLists.get(v.from) && apprLists.get(v.from)[v.idx2] === v) scanAppr(v);
+      else scanList(entryLists.get(v.eKey), v, 0);
     } else if (v.region === 2) {
       scanList(exitLists.get(v.xKey), v, 0);
     } else {
@@ -459,6 +724,9 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (g0 < Lgap) { Lgap = g0; Lv = o.v; Lo = o; }
       }
     }
+    if (!m.gradeSep && (v.region >= 1 || m.stopS - v.s < 6)) tunnelLeader(v);
+    if (disc < 1 && v.region >= 1 && !m.gradeSep && !m.freeLeft) worldLeader(v);
+    if (!m.gradeSep && !m.freeLeft && (v.region === 1 || (v.region === 0 && m.stopS - v.s < 3))) swingYield(v);
     if (m.gradeSep || v.region === 2) return;
     if (v.region === 0 && m.stopS - v.s > 30 && Lo) return;
     const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
@@ -469,7 +737,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (o.li !== v.li && o.m.exitS > o.m.stopS && Math.abs(o.li.off - v.li.off) > 1.2 && Math.abs(o.li.exitOff - v.li.exitOff) > 1.2) continue;
         if (o.li === v.li || true) {
           if (o.s <= v.s) continue;
-          if (o.li !== v.li && !(Math.abs(o.lateral - v.lateral) < (v.width + o.width) / 2 + 0.2)) continue;
+          if ((o.li !== v.li || disc < 1) && !(Math.abs(o.lateral - v.lateral) < (v.width + o.width) / 2 + 0.2)) continue;
           g = o.s - o.length - v.s;
         }
       } else {
@@ -499,7 +767,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const tOut = tIn + (v.length + 1.5) / Math.max(3, v.v);
       const om = movs[z.o];
       for (const o of om.byVeh) {
-        let committed = o.granted || o.s >= om.stopS;
+        let committed = o.granted || (o.s >= om.stopS && o.region !== 0);
         if (!committed) {
           if (om.rank <= m.rank || o.v < 3 || om.stopS - o.s > 45 || om.sig === "red" || o.stopLine) continue;
           if (om.sig === "amber" && o.v * o.v / (2 * o.dyn.b) < om.stopS - o.s) continue;
@@ -519,7 +787,27 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     return true;
   }
 
+  /** A turning vehicle swings toward its turn side: wait while another movement of its own approach is beside or ahead of it on that side. */
+  function turnSideClear(v) {
+    const turn = v.m.turn;
+    if ((turn !== "left" && turn !== "right") || v.m.freeLeft || v.m.gradeSep) return true;
+    const side = turn === "left" ? 1 : -1;
+    const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+    for (const o of vehicles) {
+      if (o === v || o.from !== v.from || o.m === v.m || o.m.freeLeft || o.gradeSeparated || o.region > 1) continue;
+      const dx = o.x - v.x, dy = o.y - v.y;
+      const along = dx * ch + dy * sh, lat = (-dx * sh + dy * ch) * side;
+      // behind v and in its lane strip (or tied and lower priority): it waits for v, not the other way round
+      if (o.region === 0 && !(o.s > v.s + 0.3 || (o.s >= v.s - 0.3 && o.id < v.id)) && Math.abs(lat) < (v.width + o.width) / 2 + 0.1) continue;
+      if (lat < -0.3 || lat > (v.width + o.width) / 2 + (disc < 1 ? 1.0 : 2.4)) continue;
+      if (along < -(v.length + o.length) / 2 - 0.5 || along > (v.length + o.length) / 2 + 3.5) continue;
+      if (o.region === 1 && o.s > v.s + 8) continue;
+      return false;
+    }
+    return true;
+  }
   const requesters = [];
+  let dtG = 0.1;
   function decideGrants() {
     requesters.length = 0;
     for (const v of vehicles) {
@@ -543,7 +831,18 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       // blocked by an ungranted leader in the same lane?
       const list = entryLists.get(v.eKey);
       let blocked = false;
-      for (let k = v.idx - 1, c = 0; k >= 0 && c < 10; k--, c++) {
+      const al = disc < 1 && !v.gradeSeparated ? apprLists.get(v.from) : null;
+      if (al && al[v.idx2] === v) {
+        let bg = 1e9, bo = null;
+        for (let k = v.idx2 - 1; k >= 0; k--) {
+          const o = al[k];
+          if (o.u - v.u > 20) break;
+          if (o.hi + 0.1 <= v.lo || o.lo - 0.1 >= v.hi) continue;
+          const g = o.u - o.length - v.u;
+          if (g < bg) { bg = g; bo = o; }
+        }
+        if (bo && !bo.granted) blocked = true;
+      } else for (let k = v.idx - 1, c = 0; k >= 0 && c < 10; k--, c++) {
         const o = list[k];
         if (!overlapLat(v, o)) continue;
         if (!o.granted) blocked = true;
@@ -552,6 +851,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (blocked) continue;
       const ex = exitLists.get(v.m.freeLeft ? v.li.slipKey : v.li.exitKey);
       if (ex && ex.length) { const o = ex[ex.length - 1]; if (o.tpos - o.length < 6) continue; }
+      if (v.denyT < 5 && !turnSideClear(v)) { v.denyT += dtG; continue; } // (a wait timeout breaks any mutual waiting)
       if (zonesClear(v)) { v.granted = true; v.stopLine = false; }
     }
   }
@@ -562,7 +862,9 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const vr = v.v / v0;
     let acc = d.a * (1 - vr * vr * vr * vr);
     if (gap < 1e8) {
-      const sStar = d.s0 + Math.max(0, v.v * d.T + (v.v * dv) / (2 * Math.sqrt(d.a * d.b)));
+      // without lane discipline everybody tailgates a little: smaller standstill gap and time headway
+      const k0 = disc < 1 && !v.gradeSeparated ? 0.5 + 0.5 * disc : 1, kT = disc < 1 && !v.gradeSeparated ? 0.8 + 0.2 * disc : 1;
+      const sStar = d.s0 * k0 + Math.max(0, v.v * d.T * kT + (v.v * dv) / (2 * Math.sqrt(d.a * d.b)));
       const g = Math.max(0.1, gap);
       acc -= d.a * (sStar / g) * (sStar / g);
     }
@@ -583,10 +885,152 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       }
       return true;
     };
-    const cands = [o.jit + (v.width + o.width) / 2 + 0.06, o.jit - (v.width + o.width) / 2 - 0.06];
+    const cands = [o.jit + (v.width + o.width) / 2 + 0.16, o.jit - (v.width + o.width) / 2 - 0.16];
     let best = null;
     for (const c of cands) if (clear(c) && (best == null || Math.abs(c - v.jit) < Math.abs(best - v.jit))) best = c;
     if (best != null) v.jitT = best;
+  }
+
+  /* ---- lane discipline: lateral decisions ---- */
+  const cands = new Float64Array(24), nb = [];
+  const cPrefOk = (v, lo, hi) => v.cPref >= lo && v.cPref <= hi;
+  const latRate = (v) => v.small ? 1.5 : v.type === "auto" ? 1.0 : 0.8;
+  /** Pick a target lateral position across the whole inbound carriageway (region 0) for a chaos-mode vehicle. */
+  function decideLateral(v) {
+    const ai = armInfo.get(v.from), al = apprLists.get(v.from);
+    if (!ai || !al || al[v.idx2] !== v) return;
+    const hw = v.width / 2, clr = v.small || v.type === "auto" ? 0.3 : 0.5;
+    if (v.cPref === undefined) v.cPref = v.c + ((v.id * 0.6180339) % 1 * 2 - 1) * (v.type === "car" || v.type === "auto" ? 1.0 : 0.4);
+    const lo = ai.cLo + hw, hi = ai.cHi - hw;
+    const cur = v.c;
+    nb.length = 0;
+    for (let k = v.idx2 - 1; k >= 0 && nb.length < 40; k--) { const o = al[k]; if (o.u - v.u > CH.SCAN) break; nb.push(o); }
+    for (let k = v.idx2 + 1; k < al.length; k++) { const o = al[k]; if (v.u - o.u > 22) break; nb.push(o); }
+    let n = 0;
+    if (hi - lo < 0.3) cands[n++] = (lo + hi) / 2;
+    else { { const nu = Math.max(5, Math.min(9, Math.round((hi - lo) / 0.9) + 1)); for (let i = 0; i < nu; i++) cands[n++] = lo + ((hi - lo) * i) / (nu - 1); }
+      if (!v.small && cPrefOk(v, lo, hi)) cands[n++] = v.cPref; }
+    cands[n++] = Math.max(lo, Math.min(hi, cur));
+    // snug positions tight against the nearest neighbours (this is how bikes find the gaps between cars)
+    let snug = 0;
+    for (let q = 0; q < nb.length && snug < 6 && n < 15; q++) {
+      const o = nb[q];
+      if (o === v || o.u - o.length - v.u > 14 || v.u - v.length - o.u > 4) continue;
+      for (const c3 of [o.hi + clr + hw + 0.02, o.lo - clr - hw - 0.02]) {
+        if (c3 < lo || c3 > hi) continue;
+        let dup = false;
+        for (let k = 0; k < n; k++) if (Math.abs(cands[k] - c3) < 0.12) { dup = true; break; }
+        if (!dup) { cands[n++] = c3; snug++; }
+      }
+    }
+    let capStop = CH.G;
+    if (v.stopLine) capStop = Math.min(CH.G, Math.max(0, v.m.stopS - v.s + (v.creep ? 2.0 : 0)));
+    const pref = v.m.turn === "left" ? ai.kerbSide : v.m.turn === "right" ? -ai.kerbSide : 0;
+    const span = Math.max(0.5, hi - lo);
+    const vsmall = v.small, rateMove = 1.2;
+    let best = -1e9, bestC = cur;
+    for (let ci = 0; ci < n; ci++) {
+      const c2 = cands[ci];
+      const stay = Math.abs(c2 - cur) < 0.04;
+      // newly swept territory only: the vehicles in my own band (leader, follower) are not affected by my moving sideways
+      const sLo = c2 < cur ? c2 - hw : cur + hw, sHi = c2 < cur ? cur - hw : c2 + hw;
+      let gap = capStop, ok = true;
+      for (let q = 0; q < nb.length && ok; q++) {
+        const o = nb[q];
+        if (o === v) continue;
+        const inSweep = !(o.hi + clr <= sLo || o.lo - clr >= sHi);
+        if (!inSweep) continue;
+        const gA = o.u - o.length - v.u, gB = v.u - v.length - o.u;
+        const inFinal = !(o.hi + clr <= c2 - hw || o.lo - clr >= c2 + hw);
+        if (gA >= -0.01 && o.u > v.u) {
+          if (inFinal && gA < gap) gap = gA;
+          if (!stay && gA < v.dyn.s0 + 0.35 * v.v + 0.4) ok = false;
+        } else if (gB >= -0.01) {
+          if (!stay && gB < o.dyn.s0 + 0.5 * o.v + 0.4) ok = false;
+        } else if (!stay) ok = false; // alongside: no room to swing across
+      }
+      if (!ok) continue;
+      let dl = 1e9;
+      for (let k = 0; k < ai.cl.length; k++) dl = Math.min(dl, Math.abs(c2 - ai.cl[k]));
+      let score = gap - rateMove * Math.abs(c2 - cur) - disc * 34 * dl;
+      if (!v.small) score -= (1 - disc) * 3 * Math.abs(c2 - v.cPref);
+      if (pref) score -= disc * 14 * (pref > 0 ? (hi - c2) / span : (c2 - lo) / span);
+      if (score > best + 1e-9) { best = score; bestC = c2; }
+    }
+    v.jitT = bestC - v.li.c;
+    void vsmall;
+  }
+
+  /* ---- world-space neighbour tests (lateral moves must never push a rectangle into another) ---- */
+  function eachNear(v, fn) {
+    if (v.region === 0) {
+      const al = !v.gradeSeparated ? apprLists.get(v.from) : null;
+      if (al && al[v.idx2] === v) {
+        for (let k = v.idx2 - 1; k >= 0 && al[k].u - v.u < 16; k--) fn(al[k]);
+        for (let k = v.idx2 + 1; k < al.length && v.u - al[k].u < 16; k++) fn(al[k]);
+      } else {
+        const l = entryLists.get(v.eKey);
+        if (l) for (let k = Math.max(0, v.idx - 3); k < Math.min(l.length, v.idx + 4); k++) fn(l[k]);
+      }
+      if (v.m.stopS - v.s < 6) for (const o of boxList) fn(o);
+    } else {
+      if (v.region === 2) {
+        const l = exitByArm.get(v.m.to);
+        if (l) for (const o of l) fn(o);
+      } else if (v.s > v.m.exitS - 14 && !v.m.freeLeft) {
+        const l = exitByArm.get(v.m.to);
+        if (l) for (const o of l) fn(o);
+      }
+      for (const o of boxList) fn(o);
+      if (v.region === 1 && disc < 1) for (const [arm, l] of exitByArm) { // long vehicles still clearing the box into other exits
+        if (arm === v.m.to) continue;
+        for (const o of l) if (o.s - o.m.exitS < o.length + 1) fn(o);
+      }
+      if (v.s - v.m.stopS < 10 && !v.gradeSeparated) {
+        const al = apprLists.get(v.from);
+        if (al) for (let k = 0; k < al.length; k++) { const o = al[k]; if (o.m.stopS - o.s < 14) fn(o); }
+      }
+    }
+  }
+  /** May v take lateral offset nj now? (rect test at the shifted position; a move that separates an existing overlap is fine) */
+  function shiftFree(v, nj) {
+    const m = v.m;
+    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj;
+    const nx = v.x + Math.sin(v.angle) * (v.lateral - off), ny = v.y - Math.cos(v.angle) * (v.lateral - off);
+    let free = true;
+    eachNear(v, (o) => {
+      if (o === v || !free || o.gradeSeparated !== v.gradeSeparated) return;
+      if (Math.abs(o.x - nx) > 9 || Math.abs(o.y - ny) > 9) return;
+      if (!rectsOverlap(nx, ny, v.angle, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, -0.12)) return;
+      const dNew = Math.hypot(o.x - nx, o.y - ny), dOld = Math.hypot(o.x - v.x, o.y - v.y);
+      if (dNew < dOld + 1e-6) free = false;
+    });
+    return free;
+  }
+
+  /** Past the stop line a chaos-mode vehicle relaxes its lateral offset toward the lane (tight to its own lane width). */
+  const nearBox = [];
+  function relaxLateral(v, dt) {
+    const lim = latRate(v);
+    const target = Math.max(-v.maxJit, Math.min(v.maxJit, v.jit));
+    const dj = target - v.jit;
+    if (Math.abs(dj) < 1e-4) { v.jitT = v.jit; return; }
+    const nj = v.jit + Math.sign(dj) * Math.min(Math.abs(dj), lim * dt);
+    const free = shiftFree(v, nj);
+    if (free) { v.jit = nj; v.jitT = target; }
+    else v.jitT = v.jit;
+  }
+
+  function steer(dt) {
+    if (disc >= 1) return;
+    for (const v of vehicles) {
+      if (v.gradeSeparated) continue;
+      if (v.region === 0) {
+        if (v.eKey.endsWith("|fl")) { v.jitT = Math.max(-v.maxJit, Math.min(v.maxJit, v.jitT)); continue; }
+        if (time >= v.nextDec) { v.nextDec = time + CH.DT; decideLateral(v); }
+      } else relaxLateral(v, dt);
+    }
   }
 
   function accelerate() {
@@ -594,9 +1038,9 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const m = v.m;
       findLeader(v);
       let gap = Lgap, lv = Lv;
-      if (v.small && Lo && Lgap < 8 && v.v < 5 && v.region !== 1) filterShift(v);
+      if (disc >= 1 && v.small && Lo && Lgap < 8 && v.v < 5 && v.region !== 1) filterShift(v);
       if (v.stopLine && v.region === 0) {
-        const g = m.stopS - v.s;
+        const g = m.stopS - v.s + (v.creep ? 2.0 : 0);
         if (g < gap) { gap = g; lv = 0; }
       }
       const vl = m.vlim[Math.min(m.N - 1, Math.max(0, Math.floor(v.s)))] ;
@@ -608,17 +1052,49 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   function integrate(dt) {
     for (const v of vehicles) {
       const nv = Math.max(0, v.v + v.acc * dt);
+      const os = v.s, ov = v.v, ox = v.x, oy = v.y, oa = v.angle;
       v.s += (v.v + nv) * 0.5 * dt;
       v.v = nv;
       v.stopped = nv < 0.5;
+      if (nv > 1.0 || v.region !== 1) v.stuckT = 0; else v.stuckT += dt;
       if (nv < 0.5) { v.stoppedT += dt; if (v.stoppedT > jamThresh) v.jam = true; }
       else if (nv > 2) { v.stoppedT = 0; v.jam = false; }
-      if (v.jit !== v.jitT) {
-        const dj = v.jitT - v.jit, st = 1.0 * dt;
-        v.jit = Math.abs(dj) <= st ? v.jitT : v.jit + Math.sign(dj) * st;
+      if (v.jit !== v.jitT && !(disc < 1 && !v.gradeSeparated && v.region !== 0)) {
+        const dj = v.jitT - v.jit, st = (disc < 1 && !v.gradeSeparated ? latRate(v) : 1.0) * dt;
+        const nj = Math.abs(dj) <= st ? v.jitT : v.jit + Math.sign(dj) * st;
+        if (v.gradeSeparated || shiftFree(v, nj)) v.jit = nj;
       }
       place(v);
+      // hard non-penetration: a move that would drive v's rectangle into another's is cancelled (v stops)
+      if (!v.gradeSeparated && v.s !== os) {
+        if (v.blockedT < 10 && hitsNeighbour(v, ox, oy, oa)) {
+          v.s = os; v.v = 0; v.blockedT += dt; v.stopped = true; place(v);
+          const o = hitBy;
+          if (o && v.blockedT > 1.2 && o.small && o.region === 0 && !o.gradeSeparated) { // a bike gets out of the way
+            const side = Math.sign(-(v.x - o.x) * Math.sin(o.angle) + (v.y - o.y) * Math.cos(o.angle)) || 1; // v is on o's `side`: move to the other
+            const ai = armInfo.get(o.from);
+            const lim = ai ? Math.max(o.maxJit, (ai.cHi - ai.cLo) / 2) : o.maxJit;
+            const tgt = o.jit - side * 0.45;
+            o.jitT = disc < 1 ? tgt : Math.max(-o.maxJit, Math.min(o.maxJit, tgt));
+            void lim; o.nextDec = time + 1.5;
+          }
+        }
+        else if (v.blockedT > 0) v.blockedT = Math.max(0, v.blockedT - dt);
+      }
     }
+  }
+  let hitBy = null;
+  function hitsNeighbour(v, ox, oy, oa) {
+    let hit = false;
+    hitBy = null;
+    eachNear(v, (o) => {
+      if (hit || o === v || o.gradeSeparated) return;
+      if (Math.abs(o.x - v.x) > 14 || Math.abs(o.y - v.y) > 14) return;
+      if (!rectsOverlap(v.x, v.y, v.angle, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, 0.08)) return;
+      if (rectsOverlap(ox, oy, oa, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, 0.08)) return; // already touching: let it move on
+      hit = true; hitBy = o;
+    });
+    return hit;
   }
 
   function cleanup() {
@@ -645,10 +1121,12 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     step(dt) {
       if (dt > 0.2) dt = 0.2;
       time += dt;
+      dtG = dt;
       updateSignal(time);
       buildLists();
       spawnAll(dt);
       decideGrants();
+      steer(dt);
       accelerate();
       integrate(dt);
       cleanup();
@@ -663,6 +1141,12 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     phaseIndex() { return isSignal ? sigIdx : null; },
     phaseInfo() { return isSignal ? { index: sigIdx, sub: sigSub, remaining: sigRem } : null; },
     setDemandScale(x) { demand = Math.max(0, x); },
+    setLaneDiscipline(x) {
+      const nx = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 1));
+      if (nx >= 1 && disc < 1) for (const v of vehicles) v.jitT = Math.max(-v.maxJit, Math.min(v.maxJit, v.jit)); // pull back into lane
+      disc = nx;
+    },
+    getLaneDiscipline() { return disc; },
     getDemandScale() { return demand; },
     setTwoWheelerShare(f) { twOverride = f == null ? null : Math.max(0, Math.min(0.95, f)); },
     getTwoWheelerShare() {

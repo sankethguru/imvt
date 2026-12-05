@@ -4,14 +4,14 @@
 //   const a = createSimLayer(L, map, { scenario, seed: 1, asphaltOpacity: 0.85 });
 //   const b = createSimLayer(L, mapB, { scenario: other, linkedTo: a });          // shares a's clock: lock-step play/pause/speed
 //   a.setScenario(edited)        // debounced (<= 300 ms) rebuild; the clock, speed and demand settings keep running
-//   a.play(); a.pause(); a.setSpeed(5); a.setDemand(1.2); a.setTwoWheelerShare(0.4); a.stats(); a.onTick(fn); a.destroy();
+//   a.play(); a.pause(); a.setSpeed(5); a.setDemand(1.2); a.setTwoWheelerShare(0.4); a.setLaneDiscipline(0.3) /* per design, live */; a.stats(); a.onTick(fn); a.destroy();
 //
 // Two parts:
 //   createSimCore  - no DOM/Leaflet: scenario -> geometry -> sim on a shared clock, with debounced rebuilds, warm-up and rolling
 //                    queue statistics. This is what the node tests cover.
 //   createSimLayer - the Leaflet canvas layer (custom pane, devicePixelRatio aware, redraws on move/zoom/resize).
 import { buildGeometry } from "./geom.js";
-import { createSim } from "./sim.js";
+import { createSim, laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
 import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar } from "./draw-roads.js";
 
@@ -122,6 +122,15 @@ export function createSimCore(opts = {}) {
     setSpeed(x) { clock.setSpeed(x); },
     setDemand(x) { clock.setDemand(x); },
     setTwoWheelerShare(f) { clock.setTwoWheelerShare(f); },
+    /** Lane discipline 0..1 of THIS layer's scenario (so Design A and B can differ). Live: no rebuild, the clock keeps running. */
+    setLaneDiscipline(x) {
+      const d = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 1));
+      if (scenario) scenario.lane_discipline = d;
+      if (pending) pending.lane_discipline = d;
+      if (sim) sim.setLaneDiscipline(d);
+      handlers.draw();
+    },
+    get laneDiscipline() { const sc = pending || scenario; return sc && sc.lane_discipline != null ? sc.lane_discipline : 1; },
     reset(seed) { clock.reset(seed); },
     /** Advance this layer's sim directly (tests / headless use). */
     advance(seconds, dt = 0.1) { for (let t = 0; t < seconds - 1e-9; t += dt) sim.step(dt); },
@@ -196,12 +205,13 @@ export function createSimLayer(L, map, opts = {}) {
     const tf = currentTransform();
     if (!(tf.scale > 0) || tf.width < 2) return;
     sizeCanvas(tf);
-    const key = [core.geomVersion, tf.scale.toFixed(4), tf.ox.toFixed(1), tf.oy.toFixed(1), tf.width, tf.height, state.asphaltOpacity].join("|");
+    const mark = laneMarkingAlpha(core.laneDiscipline);
+    const key = [core.geomVersion, tf.scale.toFixed(4), tf.ox.toFixed(1), tf.oy.toFixed(1), tf.width, tf.height, state.asphaltOpacity, mark.toFixed(2)].join("|");
     if (key !== state.staticKey || !state.staticCanvas) {
       const off = state.staticCanvas && state.staticCanvas.width === tf.width && state.staticCanvas.height === tf.height ? state.staticCanvas : newCanvas(tf.width, tf.height);
       const sc = off.getContext("2d");
       sc.setTransform(1, 0, 0, 1, 0, 0); sc.clearRect(0, 0, off.width, off.height);
-      drawRoads(sc, geometry, tf, { mode: "map", asphaltOpacity: state.asphaltOpacity, ground: false, createCanvas: newCanvas });
+      drawRoads(sc, geometry, tf, { mode: "map", asphaltOpacity: state.asphaltOpacity, ground: false, createCanvas: newCanvas, laneMarkingAlpha: mark });
       state.staticCanvas = off; state.staticKey = key; state.deckKey = "";
     }
     const cl = roadPalette("map");
@@ -283,6 +293,8 @@ export function createSimLayer(L, map, opts = {}) {
     setSpeed: (x) => core.setSpeed(x),
     setDemand: (x) => core.setDemand(x),
     setTwoWheelerShare: (f) => core.setTwoWheelerShare(f),
+    setLaneDiscipline: (x) => core.setLaneDiscipline(x),
+    get laneDiscipline() { return core.laneDiscipline; },
     reset: (seed) => core.reset(seed),
     stats: () => core.stats(),
     onTick: (fn) => core.onTick(fn),
