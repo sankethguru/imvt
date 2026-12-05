@@ -58,6 +58,8 @@ class Approach(BaseModel):
     lane_width_m: float = Field(default=3.5, ge=2.5, le=5.0)
     free_left: bool = Field(default=False, description="Left turn bypasses the signal via a slip lane")
     exit_only: bool = False
+    median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
+    length_m: float = Field(default=120, ge=40, le=400, description="Drawn/simulated arm length")
 
 
 class Movement(BaseModel):
@@ -66,6 +68,7 @@ class Movement(BaseModel):
     volume_vph: float = Field(default=0, ge=0)
     allowed: bool = True
     grade_separated: bool = Field(default=False, description="Carried by flyover/underpass, bypasses junction")
+    volume_source: Literal["estimated", "counted"] = "estimated"
 
 
 class MovementRef(BaseModel):
