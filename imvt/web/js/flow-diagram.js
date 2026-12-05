@@ -1,6 +1,7 @@
 // Engineering-style traffic flow diagram (SVG), in the manner of an Indian traffic-study sheet.
 // layoutFlowDiagram() is pure (no DOM) and testable in Node; renderFlowDiagram() draws it with createElementNS.
 import { losColor } from "./logic.js";
+import { destinations } from "./destinations.js";
 
 const DEFAULT_PCU = { two_wheeler: 0.5, auto: 1.2, car: 1.0, bus: 2.2, truck: 2.2, bicycle: 0.4 };
 const DEFAULT_MIX = { two_wheeler: 0.55, car: 0.25, auto: 0.10, bus: 0.04, truck: 0.03, bicycle: 0.03 };
@@ -118,10 +119,18 @@ export function layoutFlowDiagram(scenario, results = null, opts = {}) {
     const from = byId.get(m.from_approach);
     if (!from || from.exit_only || from.lanes === 0) continue;
     const rm = resMov.get(`${m.from_approach}|${m.turn}`);
-    let to = rm?.to_approach && byId.has(rm.to_approach) ? rm.to_approach : findDest(scenario, from, m.turn);
-    if (!to) continue;
-    const veh = Math.max(0, Number(m.volume_vph) || 0);
-    moves.push({ m, from, to, turn: m.turn, veh, pcu: veh * mp, rm });
+    // one ribbon per destination road share (split carriageways / parallel roads); results' shares win when present
+    let dests;
+    if (rm?.split && Object.keys(rm.split).length > 1 && Object.keys(rm.split).every((k) => byId.has(k))) {
+      dests = Object.entries(rm.split).map(([to, share]) => ({ to, share }));
+    } else if (rm?.to_approach && byId.has(rm.to_approach)) dests = [{ to: rm.to_approach, share: 1 }];
+    else dests = destinations(scenario, m.from_approach, m.turn);
+    if (!dests.length) { const to = findDest(scenario, from, m.turn); if (!to) continue; dests = [{ to, share: 1 }]; }
+    const veh0 = Math.max(0, Number(m.volume_vph) || 0);
+    for (const { to, share } of dests) {
+      const veh = veh0 * share;
+      moves.push({ m, from, to, turn: m.turn, veh, pcu: veh * mp, rm, share });
+    }
   }
   const maxPcu = Math.max(1, ...moves.map((x) => x.pcu));
   const baseWidth = (pcu) => (pcu <= 0 ? 0 : Math.min(maxW, Math.max(MIN_W, (maxW * pcu) / maxPcu)));
@@ -178,7 +187,7 @@ export function layoutFlowDiagram(scenario, results = null, opts = {}) {
     const los = x.rm?.los || null;
     ribbons.push({
       key: `${x.from.id}|${x.turn}`, from: x.from.id, to: x.to, turn: x.turn,
-      pcu: x.pcu, veh: x.veh, width: r1(w), d, arrow, arrowFill: null,
+      pcu: x.pcu, veh: x.veh, share: x.share ?? 1, width: r1(w), d, arrow, arrowFill: null,
       los, color: los ? losColor(los) : GREY,
       dashed: !!x.m.grade_separated, freeLeft,
       freeLabel: null,

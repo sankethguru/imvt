@@ -13,7 +13,10 @@
 // Palettes: mode "dark" | "light" (opaque ground, for the stand-alone sim view) and "map" (no ground, dark asphalt that
 // reads over OSM / satellite / user images). Medians come from geometry.arms[].median (polygon) as built by geom.js.
 import { VEHICLE_TYPES } from "./sim.js";
-import { armLine, armPoint } from "./geom.js";
+import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel } from "./geom.js";
+import { underpassShapes } from "./underpass.js";
+import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
+import { deckSpines } from "./deck.js";
 
 export const ARM_LEN = 120;
 export const SIGNAL_COLOURS = { green: "#22d36b", amber: "#ffb020", red: "#ff4040" };
@@ -26,7 +29,7 @@ export function roadPalette(mode = "dark") {
       dark: false, ground: "#e9edf3", asphalt: "#b4bcc8", kerb: "#6c7684", lane: "rgba(255,255,255,.95)", edge: "rgba(255,255,255,.6)",
       median: "#d49a00", stop: "#ffffff", zebra: "rgba(255,255,255,.55)", island: "#b6d3b0", islandEdge: "#6f8f68",
       text: "#1c2430", muted: "#667085", hudBg: "rgba(255,255,255,.82)", vehStroke: "rgba(15,23,42,.6)", shadow: "rgba(15,23,42,.25)",
-      asphaltSvc: "#c4cbd6", deck: "#d8dde5", deckEdge: "#7c8696", head: "#1f2937", headOff: "#3b4350", helmet: "#111827",
+      cut: "#7f8996", wall: "#2a313b", wallEdge: "rgba(255,255,255,.55)", portal: "#1a1f27", hidden: "rgba(30,41,59,.6)", asphaltSvc: "#c4cbd6", deck: "#d8dde5", deckEdge: "#7c8696", head: "#1f2937", headOff: "#3b4350", helmet: "#111827",
     };
   }
   if (mode === "map") {
@@ -34,14 +37,14 @@ export function roadPalette(mode = "dark") {
       dark: true, ground: null, asphalt: "#30353c", kerb: "#d9dee5", lane: "rgba(240,243,247,.85)", edge: "rgba(240,243,247,.55)",
       median: "#f2c230", stop: "rgba(250,251,252,.97)", zebra: "rgba(240,243,247,.4)", island: "#4f7a56", islandEdge: "#d9dee5",
       text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.6)", shadow: "rgba(0,0,0,.4)",
-      asphaltSvc: "#454c56", deck: "#aab3bf", deckEdge: "#3f4650", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
+      cut: "#1a1e23", wall: "#050607", wallEdge: "rgba(240,243,247,.5)", portal: "#030304", hidden: "rgba(240,243,247,.5)", asphaltSvc: "#454c56", deck: "#aab3bf", deckEdge: "#3f4650", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
     };
   }
   return {
     dark: true, ground: "#141a22", asphalt: "#2a2e35", kerb: "#555c66", lane: "rgba(226,230,236,.8)", edge: "rgba(226,230,236,.35)",
     median: "#e6b422", stop: "rgba(245,247,250,.95)", zebra: "rgba(235,238,244,.28)", island: "#26402f", islandEdge: "#4c6b56",
     text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.55)", shadow: "rgba(0,0,0,.35)",
-    asphaltSvc: "#3b414a", deck: "#8e96a3", deckEdge: "#4d5560", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
+    cut: "#12151a", wall: "#040506", wallEdge: "rgba(226,230,236,.45)", portal: "#020203", hidden: "rgba(226,230,236,.45)", asphaltSvc: "#3b414a", deck: "#8e96a3", deckEdge: "#4d5560", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
   };
 }
 
@@ -132,17 +135,17 @@ export function drawAsphalt(c, geometry, cl) {
   const ordered = [...geometry.arms.filter((x) => x.role === "service"), ...geometry.arms.filter((x) => x.role !== "service")];
   for (const a of ordered) {
     c.fillStyle = a.role === "service" ? (cl.asphaltSvc || cl.asphalt) : cl.asphalt;
-    const far = armFar(a), k = a.kerbOffset;
+    const far = armFar(a), k = a.kerbPlus, km = a.kerbMinus;
     if (rb) { // slightly flared entry/exit towards the ring
       const s0 = a.stopDist || 12, s1 = Math.max(2, rb.rOuter - 2), fl = 2.2;
       c.beginPath();
       c.moveTo(a.u[0] * s1 + a.p[0] * (k + fl), a.u[1] * s1 + a.p[1] * (k + fl));
       c.lineTo(a.u[0] * s0 + a.p[0] * k, a.u[1] * s0 + a.p[1] * k);
-      c.lineTo(a.u[0] * s0 - a.p[0] * k, a.u[1] * s0 - a.p[1] * k);
-      c.lineTo(a.u[0] * s1 - a.p[0] * (k + fl), a.u[1] * s1 - a.p[1] * (k + fl));
+      c.lineTo(a.u[0] * s0 - a.p[0] * km, a.u[1] * s0 - a.p[1] * km);
+      c.lineTo(a.u[0] * s1 - a.p[0] * (km + fl), a.u[1] * s1 - a.p[1] * (km + fl));
       c.closePath(); c.fill();
     }
-    const right = armLine(a, 0, far, k), left = armLine(a, 0, far, -k);
+    const right = armLine(a, 0, far, k), left = armLine(a, 0, far, -km);
     tracePoly(c, [...right, ...left.reverse()]); c.fill();
   }
   c.fillStyle = cl.asphalt;
@@ -254,10 +257,8 @@ export function drawMarkings(c, geometry, cl) {
   // kerbs along arms
   c.strokeStyle = cl.kerb; c.lineWidth = 0.45; c.lineCap = "butt";
   for (const a of geometry.arms) {
-    const far = armFar(a), k = a.kerbOffset, s0 = a.stopDist || 12;
-    for (const sg of [1, -1]) {
-      strokePath(c, armLine(a, s0, far, sg * k));
-    }
+    const far = armFar(a), s0 = a.stopDist || 12;
+    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) strokePath(c, armLine(a, s0, far, sg * k));
   }
   // corner kerb arcs: short polygon pieces (mouth segments are long, corner samples are short)
   if (!rb) {
@@ -275,18 +276,19 @@ export function drawMarkings(c, geometry, cl) {
   // lane markings, centre line, stop lines, zebra
   for (const a of geometry.arms) {
     const s0 = a.stopDist || 12, far = armFar(a);
-    if (!a.median) { // painted double centre line
+    if (!a.median && a.oneWay === "both") { // painted double centre line (a one-way carriageway has none)
       c.strokeStyle = cl.median; c.lineWidth = 0.14; c.setLineDash([]);
       for (const sg of [1, -1]) strokePath(c, armLine(a, s0, far, 0.3 * sg));
     }
     c.strokeStyle = cl.lane; c.lineWidth = 0.13; c.setLineDash([3, 4.5]);
-    for (let i = 0; i + 1 < a.entry.length; i++) strokePath(c, armLine(a, s0, far, a.mh + (a.entry.length - i - 1) * a.laneWidth).reverse());
-    for (let i = 0; i + 1 < a.exit.length; i++) strokePath(c, armLine(a, s0, far, -(a.mh + (a.exit.length - i - 1) * a.laneWidth)));
+    for (const o of laneSeparators(a, "entry")) strokePath(c, armLine(a, s0, far, o).reverse());
+    for (const o of laneSeparators(a, "exit")) strokePath(c, armLine(a, s0, far, o));
     c.setLineDash([]);
     c.strokeStyle = cl.edge; c.lineWidth = 0.12;
-    for (const sg of [1, -1]) {
-      strokePath(c, armLine(a, s0, far, (a.kerbOffset - 0.3) * sg));
+    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) {
+      strokePath(c, armLine(a, s0, far, (k - 0.3) * sg));
     }
+    drawChevrons(c, a, cl);
     if (rb) {
       const r0 = rb.rOuter + 0.8, r1 = s0 + 9;
       c.fillStyle = cl.island; c.strokeStyle = cl.islandEdge; c.lineWidth = 0.2;
@@ -312,8 +314,7 @@ export function drawMarkings(c, geometry, cl) {
       c.strokeStyle = cl.stop; c.lineWidth = 0.4; c.setLineDash([]);
       for (const e of a.entry) if (!overFlyLane(geometry, a, e.index)) lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.fillStyle = cl.zebra;
-      const k = a.kerbOffset;
-      for (let x = -k + 0.5; x < k - 0.4; x += 1.1) {
+      for (let x = -a.kerbMinus + 0.5; x < a.kerbPlus - 0.4; x += 1.1) {
         if (a.median && Math.abs(x + 0.3) < (a.medianW || 0) / 2 + 0.2) continue;
         const cx = a.off[0] + a.p[0] * (x + 0.3) + a.u[0] * (s0 - 3), cy = a.off[1] + a.p[1] * (x + 0.3) + a.u[1] * (s0 - 3);
         c.save(); c.translate(cx, cy); c.rotate(Math.atan2(a.u[1], a.u[0]));
@@ -321,6 +322,114 @@ export function drawMarkings(c, geometry, cl) {
       }
     }
   }
+}
+
+/** White direction chevrons down a one-way road (every ~25 m, one per lane). */
+export function drawChevrons(c, a, cl) {
+  const list = oneWayChevrons(a);
+  if (!list.length) return;
+  c.save();
+  c.strokeStyle = cl.lane; c.lineWidth = 0.4; c.lineJoin = "miter"; c.lineCap = "butt"; c.setLineDash([]);
+  const k = 1.4;
+  for (const q of list) {
+    const ca = Math.cos(q.angle), sa = Math.sin(q.angle);
+    for (const shape of CHEVRON_SHAPES) {
+      c.beginPath();
+      shape.forEach(([x, y], i) => { const X = q.x + (x * ca - y * sa) * k, Y = q.y + (x * sa + y * ca) * k; i ? c.lineTo(X, Y) : c.moveTo(X, Y); });
+      c.stroke();
+    }
+  }
+  c.restore();
+}
+
+/* ------------------------------------ underpass: cuttings, portals, tunnel ------------------------------------ */
+const underMoves = (geometry) => geometry.movements.filter((m) => m.gradeSep === "underpass" && m.allowed && m.tunnel && m.path && m.path.length > 1);
+export const hasUnderpass = (geometry) => underMoves(geometry).length > 0;
+
+/** Offset a polyline sideways by `h` (+ = left of travel), with an optional per-vertex half width function. */
+function sideOf(pts, h) {
+  const n = pts.length;
+  return pts.map((p, i) => {
+    const q = pts[Math.min(n - 1, i + 1)], r = pts[Math.max(0, i - 1)];
+    const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
+    const hh = typeof h === "function" ? h(i / Math.max(1, n - 1)) : h;
+    return [p[0] - (ty / l) * hh, p[1] + (tx / l) * hh];
+  });
+}
+
+/**
+ * Underpass drawing (above the asphalt and its markings, below vehicles): on each side of the junction the through lanes sink into a cutting
+ * (darker asphalt, retaining-wall edges with hatch ticks, deepening towards the portal), ending at a portal bar on the junction box edge; under the
+ * junction the tunnel is only a dashed outline (it is below the at-grade surface).
+ */
+export function drawUnderpass(c, geometry, cl) {
+  const list = underMoves(geometry);
+  if (!list.length) return false;
+  c.save();
+  c.lineJoin = "round"; c.lineCap = "butt";
+  for (const m of list) {
+    const parts = underpassShapes(m);
+    if (!parts) continue;
+    // tunnel under the junction: dashed outline of the hidden carriageway
+    const T = parts.tunnel;
+    if (T.pts.length > 1) {
+      const L = sideOf(T.pts, T.half), R = sideOf(T.pts, -T.half);
+      c.fillStyle = cl.hidden; c.globalAlpha = 0.16; tracePoly(c, [...L, ...R.slice().reverse()]); c.fill(); c.globalAlpha = 1;
+      c.strokeStyle = cl.hidden; c.lineWidth = 0.2; c.setLineDash([1.4, 1.1]);
+      strokePath(c, L); strokePath(c, R);
+      c.setLineDash([]);
+    }
+    for (const cut of parts.cuttings) {
+      const pts = cut.pts;
+      if (pts.length < 3) continue;
+      // direction of the pts: the "in" cutting runs from ramp start to the portal, the "out" cutting from the portal outwards; depth grows towards the portal
+      const depthAt = (i) => { const t = i / (pts.length - 1); return cut.side === "in" ? t : 1 - t; };
+      const half = cut.half;
+      // floor: slices of darker asphalt
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const d = depthAt(i + 0.5);
+        const seg = pts.slice(i, i + 2);
+        const w0 = half + 0.15 + 0.35 * d;
+        const Ls = sideOf(seg, w0), Rs = sideOf(seg, -w0);
+        c.fillStyle = cl.cut; c.globalAlpha = 0.1 + 0.8 * d;
+        tracePoly(c, [...Ls, ...Rs.slice().reverse()]); c.fill();
+      }
+      c.globalAlpha = 1;
+      // lane dashes on the cutting floor
+      const nl = Math.max(1, Math.round((half * 2) / 3.5));
+      c.strokeStyle = cl.lane; c.lineWidth = 0.12; c.setLineDash([2.5, 4]); c.globalAlpha = 0.6;
+      for (let k = 1; k < nl; k++) strokePath(c, sideOf(pts, -half + (k * 2 * half) / nl));
+      c.setLineDash([]); c.globalAlpha = 1;
+      // retaining walls: thick dark lines that thicken with depth, plus hatch ticks on the outside
+      for (const sg of [1, -1]) {
+        for (let i = 0; i + 1 < pts.length; i++) {
+          const d = depthAt(i + 0.5);
+          const off = (half + 0.3 + 0.35 * d) * sg;
+          const a = sideOf(pts.slice(i, i + 2), off);
+          c.strokeStyle = cl.wallEdge; c.lineWidth = 0.14; c.globalAlpha = 0.25 + 0.75 * d;
+          const e = sideOf(pts.slice(i, i + 2), off + sg * (0.4 + 0.5 * d)); strokePath(c, e);
+          c.strokeStyle = cl.wall; c.lineWidth = 0.15 + 0.7 * d; c.globalAlpha = 0.35 + 0.65 * d; strokePath(c, a);
+        }
+        c.globalAlpha = 1;
+        c.strokeStyle = cl.wall; c.lineWidth = 0.16;
+        for (let i = 2; i < pts.length - 1; i += 3) {
+          const d = depthAt(i);
+          const a = sideOf(pts.slice(i - 1, i + 2), (half + 0.45 + 0.35 * d) * sg)[1], b = sideOf(pts.slice(i - 1, i + 2), (half + 0.45 + 0.35 * d + 0.5 + 0.9 * d) * sg)[1];
+          lineXY(c, a, b);
+        }
+      }
+      // portal: a thick bar across the carriageway at the junction box edge
+      const [p0, p1] = cut.portal;
+      const dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy) || 1, ex = (dx / l) * 0.6, ey = (dy / l) * 0.6;
+      c.strokeStyle = cl.portal; c.lineWidth = 1.0; c.lineCap = "square";
+      lineXY(c, [p0[0] - ex, p0[1] - ey], [p1[0] + ex, p1[1] + ey]);
+      c.strokeStyle = cl.wallEdge; c.lineWidth = 0.14; c.lineCap = "butt";
+      const nxp = -dy / l * 0.75 * (cut.side === "in" ? -1 : 1), nyp = dx / l * 0.75 * (cut.side === "in" ? -1 : 1);
+      lineXY(c, [p0[0] + nxp, p0[1] + nyp], [p1[0] + nxp, p1[1] + nyp]);
+    }
+  }
+  c.restore();
+  return true;
 }
 
 function defaultScratch(w, h) {
@@ -357,6 +466,8 @@ export function drawRoads(ctx, geometry, tf, opts = {}) {
   applyTransform(ctx, tf);
   if (!drawn) { ctx.globalAlpha = op; drawAsphalt(ctx, geometry, cl); ctx.globalAlpha = 1; }
   drawMarkings(ctx, geometry, opts.laneMarkingAlpha != null && opts.laneMarkingAlpha < 1 ? { ...cl, lane: fadeColour(cl.lane, opts.laneMarkingAlpha) } : cl);
+  drawUnderpass(ctx, geometry, cl);
+  activeGeometry = geometry;
   if (opts.fadeEnds !== undefined ? opts.fadeEnds : !cl.ground) fadeArmEnds(ctx, geometry, opts.fadeLength || 36);
   ctx.restore();
 }
@@ -369,6 +480,8 @@ function fadeColour(col, k) {
   if (h) { const n = parseInt(h[1], 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${k.toFixed(3)})`; }
   return col;
 }
+
+let activeGeometry = null;   // last geometry drawn by drawRoads: lets drawVehicles find underpass tunnels when its caller does not pass one
 
 /** Fade each arm's far end to transparent so roads blend into the map instead of stopping abruptly (needs a transparent canvas). */
 export function fadeArmEnds(c, geometry, fadeLen = 36) {
@@ -392,27 +505,23 @@ export function fadeArmEnds(c, geometry, fadeLen = 36) {
 }
 
 /* ------------------------------------ flyover decks ------------------------------------ */
-export function hasDecks(geometry) { return geometry.movements.some((m) => m.gradeSeparated && m.allowed && m.path && m.path.length > 1); }
+const isDeck = (m) => m.gradeSeparated && m.gradeSep !== "underpass" && m.allowed && m.path && m.path.length > 1;
+export function hasDecks(geometry) { return geometry.movements.some(isDeck); }
 
 export function drawDeck(ctx, geometry, tf, opts = {}) {
-  const decks = geometry.movements.filter((m) => m.gradeSeparated && m.allowed && m.path && m.path.length > 1);
+  const decks = deckSpines(geometry);
   if (!decks.length) return false;
   const cl = opts.palette || roadPalette(opts.mode || "dark");
   const c = ctx;
   c.save(); applyTransform(c, tf);
   const RAMP = 26;
-  for (const m of decks) {
-    const pts = [], cum = [];
-    let acc = 0;
-    for (let i = 0; i < m.path.length; i++) {
-      if (i) acc += Math.hypot(m.path[i][0] - m.path[i - 1][0], m.path[i][1] - m.path[i - 1][1]);
-      if (acc >= m.stopS - 46 && acc <= m.exitS + 46) { pts.push(m.path[i]); cum.push(acc); }
-    }
+  for (const d of decks) {
+    const pts = d.spine, cum = [0];
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
     if (pts.length < 3) continue;
-    const full = 3.5 * Math.max(1, m.lanes.length) + 0.6;
-    const total = cum[cum.length - 1] - cum[0];
-    // half width: a narrow ramp mouth widening to the full deck, so the deck reads as rising out of the road
-    const half = (i) => { const t = Math.min(cum[i] - cum[0], cum[cum.length - 1] - cum[i]); return (full / 2) * (0.55 + 0.45 * Math.min(1, t / Math.min(RAMP, total / 2))); };
+    const total = cum[cum.length - 1];
+    // half width: a narrow ramp mouth (inside the median zone) widening to the full deck, so the deck reads as rising out of the road
+    const half = (i) => { const t = Math.min(cum[i], total - cum[i]); return d.half * (0.4 + 0.6 * Math.min(1, t / Math.min(RAMP, total / 2))); };
     const side = (sg, grow) => pts.map((p, i) => {
       const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
       const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
@@ -422,15 +531,14 @@ export function drawDeck(ctx, geometry, tf, opts = {}) {
     const ribbon = (grow, dx = 0, dy = 0) => [...side(1, grow), ...side(-1, grow).reverse()].map((p) => [p[0] + dx, p[1] + dy]);
     c.lineJoin = "round";
     c.fillStyle = "rgba(0,0,0,.34)"; tracePoly(c, ribbon(0.5, 1.6, -1.6)); c.fill();
-    c.fillStyle = cl.deck; tracePoly(c, ribbon(0)); c.fill();
+    c.globalAlpha = 0.92; c.fillStyle = cl.deck; tracePoly(c, ribbon(0)); c.fill(); c.globalAlpha = 1;
     c.strokeStyle = cl.deckEdge; c.lineWidth = 0.4;
     for (const sg of [1, -1]) strokePath(c, side(sg, 0));
     c.strokeStyle = "rgba(255,255,255,.55)"; c.lineWidth = 0.12; c.setLineDash([3, 4]); strokePath(c, pts); c.setLineDash([]);
-    // lane dashes on the deck
-    if (m.lanes.length > 1) {
+    if (d.lanes > 1) { // lane dashes of each direction
       c.strokeStyle = "rgba(255,255,255,.4)"; c.lineWidth = 0.1; c.setLineDash([2, 4]);
-      for (let k = 1; k < m.lanes.length; k++) {
-        const o = (k - m.lanes.length / 2) * 3.5;
+      for (let k = 1; k < d.lanes; k++) for (const sg of [1, -1]) {
+        const o = k * d.laneWidth * sg;
         strokePath(c, pts.map((p, i) => {
           const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
           const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
@@ -541,18 +649,43 @@ export function drawVehicle(c, v, cl, px = 0.1) {
   c.restore();
 }
 
+/** Opacity of a vehicle inside an underpass tunnel (it is under the at-grade layer). */
+export const TUNNEL_ALPHA = 0.45;
+
+const moveIndex = new WeakMap();
+function movesByKey(geometry) {
+  let m = moveIndex.get(geometry);
+  if (!m) { m = new Map(geometry.movements.map((x) => [x.key, x])); moveIndex.set(geometry, m); }
+  return m;
+}
+
 /**
- * Draw vehicles (two-wheelers last so they show over cars). opts: { gradeSeparated: true|false|undefined (filter), palette|mode }.
- * Applies the transform itself.
+ * Draw vehicles (two-wheelers last so they show over cars). opts: { gradeSeparated: true|false|undefined (filter), palette|mode, geometry }.
+ * Applies the transform itself. Vehicles on an underpass movement belong to the at-grade pass (`gradeSeparated: false`, i.e. they are drawn before,
+ * so under, any flyover deck and the at-grade traffic) and are drawn at ~45% opacity while inside the tunnel. `geometry` (geom.js) tells which
+ * movements are underpasses; when omitted the geometry last drawn by drawRoads is used.
  */
 export function drawVehicles(ctx, vehicles, tf, opts = {}) {
   const cl = opts.palette || roadPalette(opts.mode || "dark");
   const px = (tf.dpr || 1) / tf.scale;
   const want = opts.gradeSeparated;
+  const geo = opts.geometry || activeGeometry;
+  const idx = geo && hasUnderpass(geo) ? movesByKey(geo) : null;
+  const under = (v) => { if (!idx || !v.gradeSeparated) return null; const m = idx.get(v.movement); return m && m.gradeSep === "underpass" ? m : null; };
   ctx.save(); applyTransform(ctx, tf);
-  const ok = (v) => want === undefined || !!v.gradeSeparated === want;
-  for (const v of vehicles) if (ok(v) && v.type !== "two_wheeler" && v.type !== "bicycle") drawVehicle(ctx, v, cl, px);
-  for (const v of vehicles) if (ok(v) && (v.type === "two_wheeler" || v.type === "bicycle")) drawVehicle(ctx, v, cl, px);
+  const ok = (v) => want === undefined || (under(v) ? want === false : !!v.gradeSeparated === want);
+  const small = (v) => v.type === "two_wheeler" || v.type === "bicycle";
+  const pass = (list) => {
+    for (const v of list) if (!small(v)) drawOne(v);
+    for (const v of list) if (small(v)) drawOne(v);
+  };
+  const drawOne = (v) => {
+    const m = under(v);
+    if (m && inTunnel(m, v.s)) { ctx.globalAlpha = TUNNEL_ALPHA; drawVehicle(ctx, v, cl, px); ctx.globalAlpha = 1; }
+    else drawVehicle(ctx, v, cl, px);
+  };
+  const sel = vehicles.filter(ok);
+  if (idx) { pass(sel.filter((v) => under(v))); pass(sel.filter((v) => !under(v))); } else pass(sel);
   ctx.restore();
 }
 

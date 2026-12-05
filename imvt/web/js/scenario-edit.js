@@ -3,6 +3,7 @@
 // detect a rejected edit with `next === prev`.
 import { cloneScenario, compassLabel, unservedMovements, moveKey } from "./logic.js";
 import { destination, buildGeometry, armPoint } from "./geom.js";
+import { gradeSepOf } from "./destinations.js";
 import { bearingOfXY, snapAngle, toLatLon, toXY } from "./geo.js";
 
 export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 400] };
@@ -134,7 +135,7 @@ export function addArm(scenario, bearing, opts = {}) {
     lanes: opts.lanes ?? DEFAULT_ARM.lanes, exit_lanes: opts.exit_lanes ?? DEFAULT_ARM.exit_lanes,
     lane_width_m: DEFAULT_ARM.lane_width_m, free_left: false, exit_only: false, median_m: 0,
     length_m: clamp(Math.round(opts.length_m ?? DEFAULT_ARM.length_m), ...LIMITS.length), shape: [],
-    attach_offset_m: [0, 0], role: "main", service_of: null, flyover: false,
+    attach_offset_m: [0, 0], role: "main", service_of: null, flyover: false, grade_sep: "none",
   });
   return finish(s);
 }
@@ -210,7 +211,7 @@ export function setLanes(scenario, id, which, n) {
     const old = cur;
     a.lanes = v;
     a.exit_only = v === 0;
-    if (v === 0) { s.movements = s.movements.filter((m) => m.from_approach !== id); }
+    if (v === 0) { s.movements = s.movements.filter((m) => m.from_approach !== id); a.flyover = false; a.grade_sep = "none"; }
     else if (old > 0) {
       // keep estimated volumes proportional to the number of lanes
       for (const m of s.movements) if (m.from_approach === id && m.volume_source === "estimated") m.volume_vph = Math.round((m.volume_vph * v) / old);
@@ -257,6 +258,7 @@ export function setOneWay(scenario, id, mode) {
     a.lanes = 0;
     a.exit_only = true;
     a.median_m = 0;
+    a.flyover = false; a.grade_sep = "none";   // nothing leaves this road towards the junction, so no through lanes to lift or sink
     s.movements = s.movements.filter((m) => m.from_approach !== id);
   }
   return finish(s);
@@ -522,21 +524,43 @@ function applyFlyoverRules(s, id) {
   }
 }
 
-/** Turn a main road's flyover / underpass on or off (service roads keep running beside it). */
-export function setFlyover(scenario, id, on) {
+export const GRADE_SEP_MODES = ["none", "flyover", "underpass"];
+
+/** "none" | "flyover" | "underpass" of a road (old data carries only `flyover: true`, which is a flyover). */
+export const getGradeSep = (arm) => gradeSepOf(arm);
+
+/**
+ * Grade separation of a main road's through lanes: "none" (at grade), "flyover" or "underpass". Sets `grade_sep`, keeps the `flyover` alias and the
+ * through movement's `grade_separated` in sync, and bans the at-grade left/right turns when service roads carry them.
+ * Service roads and exit-only roads cannot be grade separated (the same scenario is returned).
+ */
+export function setGradeSep(scenario, id, mode) {
   const arm = armOf(scenario, id);
-  if (!arm || isService(arm) || !!arm.flyover === !!on) return scenario;
+  if (!arm || isService(arm) || !GRADE_SEP_MODES.includes(mode) || gradeSepOf(arm) === mode) return scenario;
+  if (mode !== "none" && (arm.exit_only || arm.lanes === 0)) return scenario;
   const s = cloneScenario(scenario);
-  armOf(s, id).flyover = !!on;
+  const a = armOf(s, id);
+  a.grade_sep = mode;
+  a.flyover = mode !== "none";
   applyFlyoverRules(s, id);
   return finish(s);
+}
+
+/** Turn a main road's flyover on or off (kept for older callers: on = "flyover", or the current mode when already grade separated). Service roads keep running beside it. */
+export function setFlyover(scenario, id, on) {
+  const arm = armOf(scenario, id);
+  if (!arm) return scenario;
+  const cur = gradeSepOf(arm);
+  return setGradeSep(scenario, id, on ? (cur === "none" ? "flyover" : cur) : "none");
 }
 
 /** Lateral distance from a main road's axis to the axis of a service road beside it (kerb to kerb gap = SERVICE_GAP_M). */
 export function serviceLateral(main, lanes = 1, laneWidth = main.lane_width_m || DEFAULT_ARM.lane_width_m) {
   const w = main.lane_width_m || DEFAULT_ARM.lane_width_m;
   const half = (a, n, lw) => Math.max(MEDIAN_HALF_M, (a.median_m || 0) / 2) + Math.max(n, 1) * lw;
-  const mainHalf = half(main, Math.max(main.exit_only ? 0 : main.lanes, main.exit_lanes), w);
+  const nMax = Math.max(main.exit_only ? 0 : main.lanes, main.exit_lanes);
+  const oneWay = main.exit_only || main.lanes === 0 || main.exit_lanes === 0;
+  const mainHalf = oneWay ? (nMax * w) / 2 : half(main, nMax, w);   // a one-way road is one carriageway centred on its axis
   const svcHalf = Math.max(MEDIAN_HALF_M, 0) + Math.max(lanes, 1) * laneWidth;
   return round1(mainHalf + SERVICE_GAP_M + svcHalf);
 }
@@ -580,7 +604,7 @@ export function addServiceRoad(scenario, mainId, side = "both") {
     s.approaches.push({
       id, name: main.name ? `${main.name} service road`.slice(0, 80) : "", bearing_deg: main.bearing_deg,
       lanes: 1, exit_lanes: 1, lane_width_m: main.lane_width_m || DEFAULT_ARM.lane_width_m, free_left: false, exit_only: false, median_m: 0,
-      length_m: main.length_m, shape, attach_offset_m: [round1(mo[0] + dx), round1(mo[1] + dy)], role: "service", service_of: mainId, flyover: false,
+      length_m: main.length_m, shape, attach_offset_m: [round1(mo[0] + dx), round1(mo[1] + dy)], role: "service", service_of: mainId, flyover: false, grade_sep: "none",
     });
   }
   applyFlyoverRules(s, mainId);

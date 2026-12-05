@@ -25,4 +25,4 @@ CONTRIBUTING.md
 install.sh
 Dockerfile
 docker-compose.yml
-docker-compose.sumo.yml
+docker-compose.slim.yml

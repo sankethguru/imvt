@@ -54,6 +54,23 @@ with `git push --no-verify`, but expect CI to run the same checks.
 4. Describe what changed and why, and note any modelling assumption you added or changed.
 5. A maintainer reviews. CI must be green before merge.
 
+## Releasing
+
+Releases are automatic. The version lives in `imvt/__init__.py` and every version has a section in
+[CHANGELOG.md](CHANGELOG.md).
+
+```sh
+bash scripts/bump-version.sh minor     # or major / patch
+```
+
+The script bumps `__version__` and adds a dated `## [X.Y.Z]` heading under `## [Unreleased]`, then prints the next steps.
+Describe the changes under that heading (Added, Changed, Fixed) and commit both files together.
+
+When the commit reaches `main` and CI passes, the `Release` workflow tags `vX.Y.Z` (annotated) and publishes a GitHub Release
+titled `IMVT vX.Y.Z`. The release notes are that version's CHANGELOG section, or the commit subjects since the previous tag if
+the section is missing. If the tag already exists nothing happens, so re-running is safe. CI fails when `__version__` and the
+newest CHANGELOG entry disagree (`bash scripts/check-version.sh` runs the same check).
+
 ## Licence
 
 By contributing you agree that your contributions are licensed under the MIT licence in

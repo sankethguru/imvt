@@ -107,6 +107,7 @@ class _Mov:
     queue: float = 0.0
     los: str = "A"
     extra: dict = field(default_factory=dict)
+    dests: list[tuple[str, float]] = field(default_factory=list)  # every destination road with its share
 
 
 def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
@@ -117,7 +118,8 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
     for m in scenario.movements:
         if not m.allowed:
             continue
-        dest = geometry.destination(scenario, m.from_approach, m.turn)
+        dests = geometry.destinations(scenario, m.from_approach, m.turn)
+        dest = dests[0][0] if dests else None
         if dest is None:
             warnings.append(f"movement {m.from_approach}:{m.turn} has no destination arm; skipped")
             continue
@@ -139,6 +141,7 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
                 kind=kind,
                 f_turn=TURN_FACTORS[m.turn],
                 sat=SAT_FLOW_PER_M * a.lane_width_m,
+                dests=dests,
             )
         )
     # lane sharing among at-grade movements of each approach
@@ -299,9 +302,11 @@ def evaluate(scenario: Scenario) -> Results:
         for mv in main:
             e = mv.from_id
             v_c = sum(
-                o.v_pcu
+                o.v_pcu * share
                 for o in main
-                if o.from_id != e and geometry.passes_in_front_of(scenario, o.from_id, o.to_id, e)
+                if o.from_id != e
+                for to_id, share in o.dests
+                if geometry.passes_in_front_of(scenario, o.from_id, to_id, e)
             )
             n = min(mv.approach.lanes, circ_lanes, RB_MAX_ENTRY_LANES)
             if n <= 0:
@@ -345,6 +350,7 @@ def evaluate(scenario: Scenario) -> Results:
                 from_approach=mv.from_id,
                 turn=mv.turn,
                 to_approach=mv.to_id,
+                split=_split_report(mv),
                 volume_vph=mv.v_veh,
                 volume_pcu=mv.v_pcu,
                 capacity_pcu=_finite(mv.c, 1e9),
@@ -400,6 +406,11 @@ def evaluate(scenario: Scenario) -> Results:
         signal_timing=timing,
         warnings=warnings,
     )
+
+
+def _split_report(mv: _Mov) -> dict[str, float] | None:
+    """Destination shares for a movement that reaches several parallel roads, else None."""
+    return {t: s for t, s in mv.dests} if len(mv.dests) > 1 else None
 
 
 def _finish_unsignalized(main: list[_Mov], totals: dict[str, float], t_h: float) -> None:

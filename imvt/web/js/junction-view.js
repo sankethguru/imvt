@@ -1,5 +1,8 @@
 // Lane-level junction drawing (SVG). All geometry comes from geom.js; no innerHTML is used.
-import { buildGeometry, pointAt, ARM_LENGTH, MEDIAN_HALF, armPoint, armLine } from "./geom.js";
+import { buildGeometry, pointAt, ARM_LENGTH, MEDIAN_HALF, armPoint, armLine, pathLength, entryOffset, laneSeparators } from "./geom.js";
+import { underpassShapes } from "./underpass.js";
+import { deckSpines } from "./deck.js";
+import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { losColor } from "./logic.js";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -94,9 +97,9 @@ export function renderJunction(container, scenario, opts = {}) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     const grow = (pt) => { minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]); minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]); };
     for (const a of arms) {
-      grow(onArm(a, a.stopDist + vl(a), a.kerbOffset + 2));
-      grow(onArm(a, a.stopDist + vl(a), -a.kerbOffset - 2));
-      if (a.curved) for (const sg of [1, -1]) for (const q of armLine(a, a.stopDist, a.stopDist + vl(a), sg * (a.kerbOffset + 2))) grow(q);
+      grow(onArm(a, a.stopDist + vl(a), a.kerbPlus + 2));
+      grow(onArm(a, a.stopDist + vl(a), -a.kerbMinus - 2));
+      if (a.curved) for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) for (const q of armLine(a, a.stopDist, a.stopDist + vl(a), sg * (k + 2))) grow(q);
     }
     for (const p of geom.junction.polygon) grow(p);
     if (!arms.length) { minX = minY = -30; maxX = maxY = 30; }
@@ -121,7 +124,7 @@ export function renderJunction(container, scenario, opts = {}) {
     const gKerb = el("g", { class: "jv-kerb" }), gAsph = el("g", { class: "jv-asphalt" });
     const armPoly = (a) => {
       const end = Math.min(a.stopDist + vl(a) + 8, a.stopDist + a.length);
-      return [...armLine(a, 0, end, -a.kerbOffset), ...armLine(a, 0, end, a.kerbOffset).reverse()];
+      return [...armLine(a, 0, end, -a.kerbMinus), ...armLine(a, 0, end, a.kerbPlus).reverse()];
     };
     const shapes = [];
     for (const a of arms) shapes.push(dPath(armPoly(a), true));
@@ -154,7 +157,7 @@ export function renderJunction(container, scenario, opts = {}) {
       if (!corner) continue;
       const B = pointAt(a.freeLeft.path, 0);
       const pts = [];
-      const kerbI = a.kerbOffset, D = a.stopDist;
+      const kerbI = a.kerbPlus, D = a.stopDist;
       pts.push(onArm(a, D + 40, kerbI), onArm(a, corner.T1[0] * a.u[0] + corner.T1[1] * a.u[1], kerbI));
       const steps = 14;
       for (let i = 0; i <= steps; i++) {
@@ -162,7 +165,7 @@ export function renderJunction(container, scenario, opts = {}) {
         pts.push([u * u * corner.T1[0] + 2 * u * t * corner.Q[0] + t * t * corner.T2[0], u * u * corner.T1[1] + 2 * u * t * corner.Q[1] + t * t * corner.T2[1]]);
       }
       const aj = arms.find((x) => x.id === corner.to);
-      if (aj) pts.push(onArm(aj, aj.stopDist + 40, -aj.kerbOffset));
+      if (aj) pts.push(onArm(aj, aj.stopDist + 40, -aj.kerbMinus));
       // outer edge: inner side of the slip lane
       const slip = a.freeLeft.path;
       const inner = [];
@@ -216,7 +219,7 @@ export function renderJunction(container, scenario, opts = {}) {
       const lat = (sv.off[0] - main.off[0]) * main.p[0] + (sv.off[1] - main.off[1]) * main.p[1];
       const sg = lat >= 0 ? 1 : -1;
       const s0 = Math.max(main.stopDist, sv.stopDist), s1 = Math.min(s0 + vl(main) + 8, main.stopDist + main.length);
-      const A = armLine(main, s0, s1, sg * main.kerbOffset), B = armLine(sv, s0, Math.min(s1, sv.stopDist + sv.length), -sg * sv.kerbOffset);
+      const A = armLine(main, s0, s1, sg * (sg > 0 ? main.kerbPlus : main.kerbMinus)), B = armLine(sv, s0, Math.min(s1, sv.stopDist + sv.length), -sg * (sg > 0 ? sv.kerbMinus : sv.kerbPlus));
       gIsl.append(el("path", { d: dPath([...A, ...B.slice().reverse()], true), class: "jv-island-shape", "stroke-width": 0.5 }));
     }
     root.append(gIsl);
@@ -238,13 +241,13 @@ export function renderJunction(container, scenario, opts = {}) {
         for (const [ln, los] of worst) {
           const lane = a.entry[ln];
           if (!lane) continue;
-          const oc = a.mh + (a.nEntry - ln - 0.5) * a.laneWidth, hw = a.laneWidth / 2;
+          const oc = entryOffset(a, ln), hw = a.laneWidth / 2;
           const quad = [...armLine(a, a.stopDist, a.stopDist + 28, oc - hw), ...armLine(a, a.stopDist, a.stopDist + 28, oc + hw).reverse()];
           gT.append(el("path", { d: dPath(quad, true), fill: losColor(los), "fill-opacity": 0.42 }));
         }
         const al = losByArm.get(a.id);
         if (al && a.nEntry > 0) {
-          const c = onArm(a, a.stopDist + 25, a.kerbOffset + 3.6);
+          const c = onArm(a, a.stopDist + 25, a.kerbPlus + 3.6);
           gT.append(el("circle", { cx: r2(c[0]), cy: r2(-c[1]), r: 2.6, fill: losColor(al), stroke: "#fff", "stroke-width": 0.35 }),
             el("text", { x: r2(c[0]), y: r2(-c[1] + 1.35), "text-anchor": "middle", "font-size": 3.6, "font-weight": 700, fill: "#fff", class: "jv-los-letter", text: al }));
         }
@@ -258,22 +261,85 @@ export function renderJunction(container, scenario, opts = {}) {
       const D = a.stopDist, end = D + vl(a) + 8;
       const m = a.mh != null ? a.mh : MEDIAN_HALF, w = a.laneWidth;
       // centre double line
-      if (a.median) {
+      if (a.oneWay !== "both") {
+        // a one-way carriageway has no centre line or median
+      } else if (a.median) {
         // kerbed median: white edge lines sit beside the island instead of a double centre line
         for (const sgn of [-1, 1]) gM.append(el("path", { d: armD(a, D + 0.2, end, sgn * m), class: "jv-white", "stroke-width": 0.2, opacity: 0.8 }));
       } else {
         for (const sgn of [-1, 1]) gM.append(el("path", { d: armD(a, D + 0.2, end, sgn * m), class: "jv-yellow", "stroke-width": 0.22 }));
       }
+      void w;
       // lane separators
-      for (let k = 1; k < a.nEntry; k++) gM.append(el("path", { d: armD(a, D + 5, end, m + k * w), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
-      for (let k = 1; k < a.nExit; k++) gM.append(el("path", { d: armD(a, D + 5, end, -(m + k * w)), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      for (const o of laneSeparators(a, "entry")) gM.append(el("path", { d: armD(a, D + 5, end, o), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      for (const o of laneSeparators(a, "exit")) gM.append(el("path", { d: armD(a, D + 5, end, o), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
       // edge lines
-      if (a.nEntry) gM.append(el("path", { d: armD(a, D + 0.2, end, m + a.nEntry * w), class: "jv-white", "stroke-width": 0.25 }));
-      if (a.nExit) gM.append(el("path", { d: armD(a, D + 0.2, end, -(m + a.nExit * w)), class: "jv-white", "stroke-width": 0.25 }));
+      if (a.nEntry || a.oneWay === "both") gM.append(el("path", { d: armD(a, D + 0.2, end, a.kerbPlus - (a.oneWay === "both" ? 0 : 0.3)), class: "jv-white", "stroke-width": 0.25 }));
+      if (a.nExit || a.oneWay === "both") gM.append(el("path", { d: armD(a, D + 0.2, end, -(a.kerbMinus - (a.oneWay === "both" ? 0 : 0.3))), class: "jv-white", "stroke-width": 0.25 }));
+      // direction chevrons on one-way roads
+      for (const q of oneWayChevrons(a, { farS: end })) {
+        const g = el("g", { transform: `translate(${r2(q.x)} ${r2(-q.y)}) rotate(${r2(-(q.angle * 180) / Math.PI)}) scale(1.5)`, class: "jv-chevron" });
+        for (const sh of CHEVRON_SHAPES) g.append(el("path", { d: dPath(sh.map(([x, y]) => [x, -y])), class: "jv-white", "stroke-width": 0.28, "stroke-linejoin": "miter", fill: "none", opacity: 0.95 }));
+        gM.append(g);
+      }
       // zebra
-      gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbOffset + 0.4), onArm(a, D + 2.7, a.kerbOffset - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
+      gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbMinus + 0.4), onArm(a, D + 2.7, a.kerbPlus - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
     }
     root.append(gM);
+
+    // underpass: cuttings on each side, portals at the junction box, the tunnel as a dashed outline under the junction
+    const unders = movements.filter((m) => m.allowed && m.gradeSep === "underpass" && m.tunnel);
+    if (unders.length) {
+      const gU = el("g", { class: "jv-underpass", fill: "none", "stroke-linejoin": "round" });
+      const side = (pts, h) => pts.map((p, i) => {
+        const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
+        const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
+        return [p[0] - (ty / l) * h, p[1] + (tx / l) * h];
+      });
+      for (const m of unders) {
+        const parts = underpassShapes(m);
+        if (!parts) continue;
+        const T = parts.tunnel;
+        if (T.pts.length > 1) {
+          const L = side(T.pts, T.half), R = side(T.pts, -T.half);
+          gU.append(el("path", { d: dPath([...L, ...R.slice().reverse()], true), fill: "#000", "fill-opacity": 0.2, stroke: "none" }));
+          gU.append(el("path", { d: dPath(L), stroke: "#e8eef0", "stroke-opacity": 0.7, "stroke-width": 0.25, "stroke-dasharray": "1.4 1.1" }));
+          gU.append(el("path", { d: dPath(R), stroke: "#e8eef0", "stroke-opacity": 0.7, "stroke-width": 0.25, "stroke-dasharray": "1.4 1.1" }));
+        }
+        for (const cut of parts.cuttings) {
+          const pts = cut.pts.filter((_, i) => i % 2 === 0 || i === cut.pts.length - 1);
+          if (pts.length < 3) continue;
+          const depth = (i) => { const t = i / (pts.length - 1); return cut.side === "in" ? t : 1 - t; };
+          for (let i = 0; i + 1 < pts.length; i++) {
+            const d = depth(i + 0.5), seg = pts.slice(i, i + 2), w0 = cut.half + 0.15 + 0.35 * d;
+            gU.append(el("path", { d: dPath([...side(seg, w0), ...side(seg, -w0).reverse()], true), fill: "#12161a", "fill-opacity": r2(0.1 + 0.78 * d), stroke: "none" }));
+          }
+          for (const sg of [1, -1]) {
+            for (let i = 0; i + 1 < pts.length; i++) {
+              const d = depth(i + 0.5), seg = pts.slice(i, i + 2), off = (cut.half + 0.3 + 0.35 * d) * sg;
+              gU.append(el("path", { d: dPath(side(seg, off + sg * (0.4 + 0.5 * d))), stroke: "#e8eef0", "stroke-opacity": r2(0.25 + 0.5 * d), "stroke-width": 0.14 }));
+              gU.append(el("path", { d: dPath(side(seg, off)), stroke: "#030405", "stroke-opacity": r2(0.35 + 0.65 * d), "stroke-width": r2(0.15 + 0.7 * d) }));
+            }
+            for (let i = 2; i < pts.length - 1; i += 2) {
+              const d = depth(i), seg = pts.slice(i - 1, i + 2);
+              const a1 = side(seg, (cut.half + 0.45 + 0.35 * d) * sg)[1], b1 = side(seg, (cut.half + 0.95 + 1.25 * d) * sg)[1];
+              gU.append(el("path", { d: `M${P(a1)} L${P(b1)}`, stroke: "#030405", "stroke-width": 0.16, "stroke-opacity": 0.9 }));
+            }
+          }
+          const [p0, p1] = cut.portal;
+          const dx = p1[0] - p0[0], dy = p1[1] - p0[1], l = Math.hypot(dx, dy) || 1;
+          gU.append(el("path", { d: lineD([p0[0] - (dx / l) * 0.6, p0[1] - (dy / l) * 0.6], [p1[0] + (dx / l) * 0.6, p1[1] + (dy / l) * 0.6]), stroke: "#020203", "stroke-width": 1.1, "stroke-linecap": "square" }));
+        }
+        const mid = pointAt(m.path, m.tunnel[0] - m.ramp[0] * 0.3); // nearer the portal, clear of the arm badge
+        let deg = -(mid.angle * 180) / Math.PI;
+        if (deg > 90) deg -= 180; else if (deg < -90) deg += 180;
+        gU.append(el("g", { transform: `translate(${r2(mid.x)} ${r2(-mid.y)}) rotate(${r2(deg)})` },
+          el("rect", { x: -7.6, y: -1.9, width: 15.2, height: 3.8, rx: 1.9, class: "jv-deck-pill", fill: "#0d1013", stroke: "none" }),
+          el("text", { x: 0, y: 1.0, "text-anchor": "middle", "font-size": 2.7, "font-weight": 700, class: "jv-deck-label", fill: "#fff", text: "UNDERPASS" })));
+        if (highlight.has(m.key)) gU.append(el("path", { d: dPath(T.pts), stroke: "#ffd400", "stroke-width": 0.9, fill: "none" }));
+      }
+      root.append(gU);
+    }
 
     // roundabout circulatory markings
     if (rb) {
@@ -333,7 +399,7 @@ export function renderJunction(container, scenario, opts = {}) {
       }
       const hx = -a.u[0], hy = -a.u[1];
       a.entry.forEach((lane, i) => {
-        const c = onArm(a, a.stopDist + 9.5, (a.mh != null ? a.mh : MEDIAN_HALF) + (a.nEntry - i - 0.5) * a.laneWidth);
+        const c = onArm(a, a.stopDist + 9.5, entryOffset(a, i));
         for (const k of kinds[i]) {
           gA.append(el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(hx, hy))}) scale(1.25)`, color: "var(--jv-mark)" }, arrowGlyph(k)));
         }
@@ -377,33 +443,28 @@ export function renderJunction(container, scenario, opts = {}) {
     for (const m of live) drawPath(m);
     root.append(gP);
 
-    // flyover decks (above everything at grade)
-    const flyovers = movements.filter((m) => m.allowed && m.gradeSeparated);
-    if (flyovers.length) {
+    // flyover decks (above everything at grade): centred on the road's centre line / median, carrying the inner lanes of both directions
+    const decks = deckSpines(geom);
+    if (decks.length) {
       const gF = el("g", { class: "jv-flyover" });
-      for (const m of flyovers) {
-        const s0 = Math.max(0, m.stopS - 44), s1 = Math.min(m.length, m.exitS + 44);
-        const pts = [];
-        for (let s = s0; s < s1; s += 2) { const q = pointAt(m.path, s); pts.push([q.x, q.y]); }
-        const q = pointAt(m.path, s1); pts.push([q.x, q.y]);
-        const ramp = 22 / (s1 - s0);
-        const hw = (t) => 0.6 + 1.7 * Math.min(1, t / ramp, (1 - t) / ramp);
+      for (const d of decks) {
+        const pts = d.spine.filter((_, i) => i % 2 === 0 || i === d.spine.length - 1);
+        const n = pts.length;
+        const ramp = Math.min(0.5, 22 / Math.max(1, pathLength(pts)));
+        const hw = (t) => d.half * (0.4 + 0.6 * Math.min(1, t / ramp, (1 - t) / ramp));
         const poly = ribbon(pts, hw);
         const shadow = poly.map(([x, y]) => [x + 2.2, y - 2.4]);
         gF.append(el("path", { d: dPath(shadow, true), class: "jv-shadow", filter: `url(#${id}-blur)` }));
-        gF.append(el("path", { d: dPath(poly, true), class: "jv-deck" }));
+        gF.append(el("path", { d: dPath(poly, true), class: "jv-deck", "fill-opacity": 0.92 }));
         gF.append(el("path", { d: dPath(pts), class: "jv-deck-centre", fill: "none", "stroke-width": 0.22, "stroke-dasharray": "2.5 3" }));
-        const mid = pointAt(m.path, m.stopS - 16);
+        const mid = pointAt(pts, Math.max(0, pathLength(pts) / 2 - 24));
         let deg = -(mid.angle * 180) / Math.PI;
         if (deg > 90) deg -= 180; else if (deg < -90) deg += 180;
         gF.append(el("g", { transform: `translate(${r2(mid.x)} ${r2(-mid.y)}) rotate(${r2(deg)})` },
           el("rect", { x: -7.2, y: -1.9, width: 14.4, height: 3.8, rx: 1.9, class: "jv-deck-pill" }),
           el("text", { x: 0, y: 1.0, "text-anchor": "middle", "font-size": 2.7, "font-weight": 700, class: "jv-deck-label", text: "FLYOVER" })));
-        for (const sc of [s0, s1]) {
-          const e = pointAt(m.path, sc);
-          gF.append(el("circle", { cx: r2(e.x), cy: r2(-e.y), r: 1.1, class: "jv-deck-cap" }));
-        }
-        if (highlight.has(m.key)) gF.append(el("path", { d: dPath(pts), stroke: "#ffd400", "stroke-width": 0.9, fill: "none" }));
+        for (const e of [pts[0], pts[n - 1]]) gF.append(el("circle", { cx: r2(e[0]), cy: r2(-e[1]), r: 1.1, class: "jv-deck-cap" }));
+        if (d.mvKeys.some((k) => highlight.has(k))) gF.append(el("path", { d: dPath(pts), stroke: "#ffd400", "stroke-width": 0.9, fill: "none" }));
       }
       root.append(gF);
     }
@@ -416,7 +477,7 @@ export function renderJunction(container, scenario, opts = {}) {
         let state1 = "none";
         if (phase) state1 = st.includes("green") ? "green" : "red";
         const s = Math.max(a.stopDist + 6, a.kerbClear + 1.5);
-        const off = a.kerbOffset + 2.6 + (a.freeLeft ? 2 : 0);
+        const off = a.kerbPlus + 2.6 + (a.freeLeft ? 2 : 0);
         const c = onArm(a, s, off);
         const g = el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(-a.u[0], -a.u[1]))})` });
         g.append(el("rect", { x: -1.5, y: -4.2, width: 3, height: 8.4, rx: 1.1, class: "jv-head" }));

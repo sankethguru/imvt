@@ -3,7 +3,9 @@ services:
     build:
       context: .
       args:
-        WITH_SUMO: "false"
+        # SUMO microsimulator included by default. For a much smaller analytic-only image use
+        # docker-compose.slim.yml, or set this to "false".
+        WITH_SUMO: "${WITH_SUMO:-true}"
     image: imvt:latest
     ports:
       - "8080:8080"

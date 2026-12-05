@@ -237,10 +237,10 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     ctx.drawImage(layer, 0, 0);
     drawSignalsShared(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (heat) drawHeatShared(ctx, sim.vehicles, tf);
-    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false });
+    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry });
     if (deckLayer === null) deckLayer = buildDeckLayer() || false;
     if (deckLayer) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(deckLayer, 0, 0); }
-    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true });
+    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry });
     drawHud(ctx, cl);
     const now = performance.now();
     if (force === true || !clock.playing || now - lastFrameDraw > 100) { lastFrameDraw = now; updateMetrics(); }

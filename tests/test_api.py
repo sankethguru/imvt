@@ -1,5 +1,7 @@
 """HTTP API tests. Network and engine calls are monkeypatched."""
 
+import subprocess
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -122,6 +124,7 @@ def test_health_ok(client, monkeypatch):
         "status": "ok",
         "version": __version__,
         "sumo": False,
+        "sumo_version": None,
         "imagery_url": api.DEFAULT_IMAGERY_URL,
     }
 
@@ -150,7 +153,44 @@ def test_health_imagery_url_empty_env_uses_default(client, monkeypatch):
 
 def test_health_reports_sumo_available(client, monkeypatch):
     _fake_sumo(monkeypatch, True)
-    assert client.get("/api/health").json()["sumo"] is True
+    monkeypatch.setattr(api, "sumo_version", lambda: "1.18.0")
+    body = client.get("/api/health").json()
+    assert body["sumo"] is True
+    assert body["sumo_version"] == "1.18.0"
+
+
+def test_health_sumo_version_null_when_missing(client, monkeypatch):
+    _fake_sumo(monkeypatch, False)
+    assert client.get("/api/health").json()["sumo_version"] is None
+
+
+def test_sumo_version_parses_and_caches(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Eclipse SUMO sumo Version 1.18.0\n Build features: ...\n")
+
+    _fake_sumo(monkeypatch, True)
+    monkeypatch.setattr(sumo, "_find_binary", lambda name: "/fake/sumo")
+    monkeypatch.setattr(api.subprocess, "run", fake_run)
+    api._read_sumo_version.cache_clear()
+    assert api.sumo_version() == "1.18.0"
+    assert api.sumo_version() == "1.18.0"
+    assert len(calls) == 1
+    api._read_sumo_version.cache_clear()
+
+
+def test_sumo_version_none_when_binary_fails(monkeypatch):
+    def boom(cmd, **kwargs):
+        raise OSError("nope")
+
+    _fake_sumo(monkeypatch, True)
+    monkeypatch.setattr(sumo, "_find_binary", lambda name: "/fake/sumo")
+    monkeypatch.setattr(api.subprocess, "run", boom)
+    api._read_sumo_version.cache_clear()
+    assert api.sumo_version() is None
+    api._read_sumo_version.cache_clear()
 
 
 # --- locate ---------------------------------------------------------------------------

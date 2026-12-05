@@ -8,6 +8,15 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    name: Version matches changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check __version__ against the newest CHANGELOG entry
+        run: bash scripts/check-version.sh
+
   test:
     name: Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -38,22 +47,36 @@ jobs:
         run: bash scripts/run-tests.sh
 
   docker:
-    name: Docker image smoke test
+    name: Docker image smoke test (with SUMO)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
+      # The default build includes SUMO (WITH_SUMO defaults to true).
       - name: Build image
         run: docker build -t imvt:ci .
 
       - name: Start container
         run: docker run -d --name imvt-ci -p 127.0.0.1:8080:8080 imvt:ci
 
-      - name: Check /api/health
+      - name: Check /api/health reports SUMO
         run: |
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/api/health; then
-              echo
+          for _ in $(seq 1 30); do
+            if health=$(curl -fsS http://127.0.0.1:8080/api/health); then
+              echo "$health"
+              python3 - "$health" <<'PY'
+          import json
+          import sys
+
+          health = json.loads(sys.argv[1])
+          if health.get("status") != "ok":
+              sys.exit("status is not ok")
+          if health.get("sumo") is not True:
+              sys.exit("SUMO is not available in the default image")
+          if not health.get("sumo_version"):
+              sys.exit("sumo_version is null in the default image")
+          print("SUMO version:", health["sumo_version"])
+          PY
               exit 0
             fi
             sleep 2

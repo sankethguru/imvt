@@ -12,6 +12,7 @@ import {
   joinMovementResults, moveKey, findMovement,
 } from "./logic.js";
 import { renderJunction } from "./junction-view.js";
+import { splitGroupsFor, splitSummary, setSplit as setMovementSplit, rebalance, pruneSplits } from "./split.js";
 import { createSimCore, createSimLayer } from "./sim-layer.js";
 import { designHeadline, formatClock } from "./headline.js";
 
@@ -150,6 +151,7 @@ function markStale() {
  * autosave, sim rebuild (debounced in the sim core), junction preview, estimated-volume badge, stale banner.
  */
 function commit(key, sc, { table = false, rerender = false } = {}) {
+  if (sc) pruneSplits(sc);   // a split may not name a road that was deleted
   state.scenarios[key] = sc;
   if (ws.cores[key]) ws.cores[key].setScenario(sc);
   if (sc && Number.isFinite(sc.lat) && Number.isFinite(sc.lon)) {
@@ -165,6 +167,7 @@ function commit(key, sc, { table = false, rerender = false } = {}) {
     }
   }
   save(); updateButtons(); updateBadge(); markStale();
+  renderSplitPanel();
   if (key === state.active) {
     updatePreview();
     if (rerender && advancedOpen()) renderEditor();
@@ -447,10 +450,70 @@ function mountEditor(pane) {
       {
         L, toolbarPosition: "left-rail", cardParent: $("road-dock"),
         // one docked panel: selecting a road on one map clears the other map's selection
-        onSelect: (id) => { if (id) for (const p of ["baseline", "proposed"]) if (p !== pane && ws.editors[p] && ws.editors[p].select) { try { ws.editors[p].select(null); } catch { /* ignore */ } } },
+        onSelect: (id) => {
+          splitSel = id ? { pane, id } : (splitSel && splitSel.pane === pane ? null : splitSel);
+          renderSplitPanel();
+          if (id) for (const p of ["baseline", "proposed"]) if (p !== pane && ws.editors[p] && ws.editors[p].select) { try { ws.editors[p].select(null); } catch { /* ignore */ } }
+        },
       },
     );
   } catch (e) { console.warn("map editor unavailable", e); }
+}
+
+/* ---------- Traffic split (road panel, under the docked card) ---------- */
+let splitSel = null;   // { pane, id }: the selected road
+let splitBusy = false; // true while a slider is being dragged (the panel is updated in place)
+function roadLabel(sc, id) {
+  const a = (sc.approaches || []).find((x) => x.id === id);
+  return a && a.name ? `${id} (${a.name})` : id;
+}
+function setSplitFor(key, from, turn, shares) {
+  const sc = cloneScenario(state.scenarios[key]);
+  setMovementSplit(sc, from, turn, shares);
+  splitBusy = true;
+  try { commit(key, sc, { rerender: true }); } finally { splitBusy = false; }
+}
+function renderSplitPanel() {
+  if (splitBusy) return;
+  let box = $("road-split");
+  if (!box) {
+    box = h("section", { id: "road-split", className: "road-split", "aria-label": "Traffic split", hidden: true });
+    $("road-dock").append(box);
+  }
+  const key = splitSel ? designFor(splitSel.pane) : null;
+  const sc = key ? state.scenarios[key] : null;
+  const groups = sc && (sc.approaches || []).some((a) => a.id === splitSel.id) ? splitGroupsFor(sc, splitSel.id) : [];
+  if (!groups.length) { box.hidden = true; box.replaceChildren(); return; }
+  box.hidden = false;
+  const rows = groups.map((g) => {
+    const label = `${TURN_LABELS[g.turn]} turns from ${g.from}`;
+    const shares = new Map(g.dests.map((d) => [d.to, d.share]));
+    const text = h("span", { className: "split-text" });
+    const sliders = new Map();
+    const refresh = () => {
+      text.textContent = g.cands.map((id) => `${id} ${Math.round((shares.get(id) || 0) * 100)}%`).join(" · ");
+      for (const [id, r] of sliders) r.value = Math.round((shares.get(id) || 0) * 100);
+    };
+    const auto = h("button", { type: "button", className: "split-auto", text: "Auto", title: "Share by exit lanes", disabled: g.auto });
+    auto.addEventListener("click", () => { setSplitFor(key, g.from, g.turn, null); renderSplitPanel(); });
+    const ctl = h("div", { className: "split-sliders" });
+    for (const id of g.cands) {
+      const r = h("input", { type: "range", min: 0, max: 100, step: 1, "aria-label": `${label} to ${roadLabel(sc, id)}, percent` });
+      sliders.set(id, r);
+      r.addEventListener("input", () => {
+        const cur = g.cands.map((to) => ({ to, share: shares.get(to) || 0 }));
+        const next = rebalance(cur, id, Number(r.value));
+        for (const [to, w] of Object.entries(next)) shares.set(to, w / 100);
+        refresh();
+        auto.disabled = false;
+        setSplitFor(key, g.from, g.turn, next);
+      });
+      ctl.append(h("label", { className: "split-row" }, h("span", { className: "split-road", text: roadLabel(sc, id) }), r));
+    }
+    refresh();
+    return h("div", { className: "split-group" }, h("div", { className: "split-head" }, h("strong", { text: label }), auto), text, ctl);
+  });
+  box.replaceChildren(h("h3", { text: "Traffic split" }), h("p", { className: "hint", text: "These roads run side by side, so each turn can use any of them. Drag to choose the shares; Auto shares by exit lanes." }), ...rows);
 }
 
 function onMapEdit(key, sc) {
@@ -1011,6 +1074,30 @@ function sourceBadge(estimated) {
   return h("span", { className: "src-badge " + (estimated ? "est" : "cnt"), text: estimated ? "estimated" : "counted" });
 }
 
+/** Advanced table: percentage per parallel destination road ("-" when the turn has only one road to go to). */
+function splitCell(s, from, turn, label) {
+  const info = splitSummary(s, from, turn);
+  if (!info) return "-";
+  const shares = new Map(info.dests.map((d) => [d.to, d.share]));
+  const wrap = h("span", { className: "split-inputs" });
+  const auto = h("button", { type: "button", className: "split-auto", text: "Auto", title: "Share by exit lanes", disabled: info.auto });
+  const inputs = new Map();
+  for (const id of info.cands) {
+    const inp = h("input", { type: "number", min: 0, max: 100, step: 1, value: Math.round((shares.get(id) || 0) * 100), "aria-label": `${label} to ${id}, percent` });
+    inputs.set(id, inp);
+    inp.addEventListener("change", () => {
+      const cur = info.cands.map((to) => ({ to, share: shares.get(to) || 0 }));
+      const next = rebalance(cur, id, Number(inp.value));
+      for (const [to, w] of Object.entries(next)) { shares.set(to, w / 100); inputs.get(to).value = Math.round(w); }
+      setMovementSplit(s, from, turn, next); auto.disabled = false; touch();
+    });
+    wrap.append(h("label", { className: "split-in" }, h("span", { text: id }), inp));
+  }
+  auto.addEventListener("click", () => { setMovementSplit(s, from, turn, null); touch(); renderEditor(); });
+  wrap.append(auto);
+  return wrap;
+}
+
 function movementSection(s) {
   const body = h("tbody");
   for (const r of buildMovementTable(s)) {
@@ -1030,6 +1117,7 @@ function movementSection(s) {
       h("td", { className: "src" }, r.allowed ? sourceBadge(est) : ""),
       h("td", {}, checkbox(`Allowed, ${label}`, r.allowed, (v) => { upsertMovement(s, r.from_approach, r.turn, v ? { allowed: true } : { allowed: false, volume_vph: 0 }); pruneAndFixPhases(s); touch(); renderEditor(); })),
       h("td", {}, checkbox(`Flyover or underpass, ${label}`, r.grade_separated, (v) => { upsertMovement(s, r.from_approach, r.turn, { grade_separated: v }); touch(); renderEditor(); })),
+      h("td", { className: "split-cell" }, r.allowed ? splitCell(s, r.from_approach, r.turn, label) : "-"),
     );
     body.append(tr);
   }
@@ -1037,7 +1125,7 @@ function movementSection(s) {
     h("h3", { id: "volumes", tabindex: "-1", text: "Movements (veh/h)" }),
     h("p", { className: "hint", text: "Enter counted volumes from your survey: rows marked estimated are typical values for the road class. Un-tick Allowed to ban a turn. Flyover movements bypass the junction." }),
     h("div", { className: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ...["From", "Turn", "Volume (veh/h)", "Source", "Allowed", "Flyover"].map((t) => h("th", { scope: "col", text: t })))),
+      h("thead", {}, h("tr", {}, ...["From", "Turn", "Volume (veh/h)", "Source", "Allowed", "Flyover", "Split (%)"].map((t) => h("th", { scope: "col", text: t })))),
       body)));
 }
 
@@ -1568,8 +1656,12 @@ async function init() {
     if (hz.version) $("version").textContent = `v${hz.version}`;
     ws.imageryUrl = hz.imagery_url ?? null;
     const opt = $("engine").querySelector("option[value=sumo]");
-    if (hz.sumo) { opt.disabled = false; opt.textContent = "SUMO microsimulation"; }
-    else if (state.engine === "sumo") state.engine = "analytic";
+    if (hz.sumo) { opt.disabled = false; opt.textContent = "SUMO microsimulation"; opt.title = ""; $("engine").title = ""; }
+    else {
+      const why = "SUMO isn't installed in this build — use the default Docker image or install.sh without --no-sumo";
+      opt.title = why; $("engine").title = why;
+      if (state.engine === "sumo") state.engine = "analytic";
+    }
   }
   $("engine").value = state.engine;
   initMap();

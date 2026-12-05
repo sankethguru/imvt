@@ -1,6 +1,8 @@
 // Interactive road editor on a Leaflet map, plus background layers and the "My image" overlay.
 // Everything goes through setScenario(newScenario) (immutable updates from scenario-edit.js).
-import { buildGeometry, armLine, armPoint, projectOnPolyline } from "./geom.js";
+import { buildGeometry, armLine, armPoint, projectOnPolyline, laneSeparators } from "./geom.js";
+import { underpassShapes } from "./underpass.js";
+import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint } from "./geo.js";
 import * as E from "./scenario-edit.js";
 import { cloneScenario, compassLabel } from "./logic.js";
@@ -124,7 +126,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const lat = (x) => (x.off[0] - main.off[0]) * main.p[0] + (x.off[1] - main.off[1]) * main.p[1];
     return [...grp].sort((x, y) => lat(x) - lat(y)).indexOf(a);
   }
-  const roadPoly = (a, s0, s1, k) => [...armLine(a, s0, s1, -k), ...armLine(a, s0, s1, k).reverse()];
+  const roadPoly = (a, s0, s1, grow = 0) => [...armLine(a, s0, s1, -(a.kerbMinus + grow)), ...armLine(a, s0, s1, a.kerbPlus + grow).reverse()];
 
   /* ---------- history / commit ---------- */
   function after() { render(); syncCard(); updateToolbar(); if (opts.onChange) opts.onChange(scenario()); }
@@ -152,23 +154,30 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const fill = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, stroke: false, fillColor: "#3b4650", fillOpacity: 0.42 };
     gRoads.addLayer(L.polygon(geom.junction.polygon.map((p) => ll(o, p)), fill));
     for (const a of geom.arms) {
-      const far = a.stopDist + a.length, k = a.kerbOffset;
+      const far = a.stopDist + a.length;
       const isSvc = a.role === "service";
-      gRoads.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far, k).map((p) => ll(o, p)), isSvc ? { ...fill, fillColor: "#6b7683", fillOpacity: 0.5 } : fill));
+      gRoads.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far).map((p) => ll(o, p)), isSvc ? { ...fill, fillColor: "#6b7683", fillOpacity: 0.5 } : fill));
       if (isSvc) { // raised separator strip between the main road and this service road
         const main = geom.arms.find((x) => x.id === a.serviceOf);
         if (main) {
           const sg = ((a.off[0] - main.off[0]) * main.p[0] + (a.off[1] - main.off[1]) * main.p[1]) >= 0 ? 1 : -1;
           const s0 = Math.max(main.stopDist, a.stopDist), s1 = Math.min(far, main.stopDist + main.length);
-          const strip = [...sideLine(main, s0, s1, sg * main.kerbOffset), ...sideLine(a, s0, s1, -sg * a.kerbOffset).reverse()];
+          const strip = [...sideLine(main, s0, s1, sg * (sg > 0 ? main.kerbPlus : main.kerbMinus)), ...sideLine(a, s0, s1, -sg * (sg > 0 ? a.kerbMinus : a.kerbPlus)).reverse()];
           gRoads.addLayer(L.polygon(strip.map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#d7eccf", weight: 1, fillColor: "#7fb87a", fillOpacity: 0.9 }));
         }
       }
       const edge = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1.6, opacity: 0.85 };
-      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, k).map((p) => ll(o, p)), edge));
-      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, -k).map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, a.kerbPlus).map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, -a.kerbMinus).map((p) => ll(o, p)), edge));
       const mh = a.mh;
-      if (a.median) {
+      if (a.oneWay !== "both") {
+        // one-way road: one carriageway centred on the road line, no centre line; chevrons show the direction of travel
+        const chev = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 2, opacity: 0.95, lineJoin: "miter", lineCap: "butt" };
+        for (const q of oneWayChevrons(a, { spacing: 30 })) {
+          const ca = Math.cos(q.angle), sa = Math.sin(q.angle), k = 2.2;
+          for (const sh of CHEVRON_SHAPES) gRoads.addLayer(L.polyline(sh.map(([x, y]) => ll(o, [q.x + (x * ca - y * sa) * k, q.y + (x * sa + y * ca) * k])), chev));
+        }
+      } else if (a.median) {
         gRoads.addLayer(L.polygon(a.median.map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#d7eccf", weight: 1.2, fillColor: "#7fb87a", fillOpacity: 0.95 }));
       } else {
         const c = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#f2c94c", weight: 1.4, opacity: 0.95 };
@@ -176,8 +185,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 1, far, -mh).map((p) => ll(o, p)), c));
       }
       const dash = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1, opacity: 0.7, dashArray: "6 8" };
-      for (let i = 1; i < a.nEntry; i++) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, mh + i * a.laneWidth).map((p) => ll(o, p)), dash));
-      for (let i = 1; i < a.nExit; i++) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, -(mh + i * a.laneWidth)).map((p) => ll(o, p)), dash));
+      for (const off of [...laneSeparators(a, "entry"), ...laneSeparators(a, "exit")]) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, off).map((p) => ll(o, p)), dash));
       // arm id chip
       const rank = groupRank(a);
       const chipAt = onArm(a, Math.max(a.stopDist + 16, far - 26 - rank * 20), 0);
@@ -186,7 +194,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       gRoads.addLayer(L.marker(ll(o, chipAt), { interactive: false, keyboard: false, pane: "imvt-sel", icon: L.divIcon({ className: "ime-chip-wrap", html: `<span class="ime-chip${a.id === selected ? " sel" : ""}">${esc(label)}</span>`, iconSize: [0, 0] }) }));
       // hit areas: accurate polygon + a >= 44 px wide invisible stroke so thin roads are tappable
       const hitOpts = { renderer: hitRenderer, pane: "imvt-hit", bubblingMouseEvents: false, className: "ime-hit" };
-      const poly = L.polygon(roadPoly(a, a.stopDist - 3, far, k + 1).map((p) => ll(o, p)), { ...hitOpts, stroke: false, fill: true, fillOpacity: 0 });
+      const poly = L.polygon(roadPoly(a, a.stopDist - 3, far, 1).map((p) => ll(o, p)), { ...hitOpts, stroke: false, fill: true, fillOpacity: 0 });
       const line = L.polyline(sideLine(a, a.stopDist + 2, far, 0).map((p) => ll(o, p)), { ...hitOpts, weight: 44, opacity: 0, lineCap: "butt" });
       for (const lyr of [poly, line]) {
         lyr.on("click", (ev) => { L.DomEvent.stopPropagation(ev); if (tool === "select") select(a.id); });
@@ -196,9 +204,21 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       }
       if (a.id === selected) {
         const accent = "#2f81f7";
-        gSel.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far, k).map((p) => ll(o, p)),
+        gSel.addLayer(L.polygon(roadPoly(a, a.stopDist - 0.5, far).map((p) => ll(o, p)),
           { renderer: selRenderer, pane: "imvt-sel", interactive: false, color: accent, weight: 3, opacity: 1, fillColor: accent, fillOpacity: 0.16 }));
       }
+    }
+    for (const m of geom.movements) { // underpass: dark cuttings each side of the junction and the tunnel as a dashed outline
+      const u = m.allowed ? underpassShapes(m) : null;
+      if (!u) continue;
+      const sidePts = (pts, hw) => [...pts.map((q, i) => { const n = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)], tx = n[0] - r[0], ty = n[1] - r[1], l = Math.hypot(tx, ty) || 1; return [q[0] - (ty / l) * hw, q[1] + (tx / l) * hw]; }),
+        ...pts.map((q, i) => { const n = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)], tx = n[0] - r[0], ty = n[1] - r[1], l = Math.hypot(tx, ty) || 1; return [q[0] + (ty / l) * hw, q[1] - (tx / l) * hw]; }).reverse()];
+      for (const c of u.cuttings) {
+        if (c.pts.length < 3) continue;
+        gRoads.addLayer(L.polygon(sidePts(c.pts, c.half).map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#10151a", weight: 2.4, fillColor: "#10151a", fillOpacity: 0.7 }));
+        gRoads.addLayer(L.polyline(c.portal.map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#05070a", weight: 5, opacity: 1, lineCap: "square" }));
+      }
+      if (u.tunnel.pts.length > 2) gRoads.addLayer(L.polygon(sidePts(u.tunnel.pts, u.tunnel.half).map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1.2, opacity: 0.8, dashArray: "4 4", fillColor: "#000", fillOpacity: 0.15 }));
     }
     if (rb) gRoads.addLayer(L.circle(ll(o, [0, 0]), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, radius: rb.rInner, color: "#d7eccf", weight: 1.2, fillColor: "#7fb87a", fillOpacity: 0.95 }));
     placeHandles();
@@ -696,8 +716,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.length = h("input", { type: "number", min: 40, max: 400, step: 10, class: "ime-num", "aria-label": "Road length in metres",
       onchange: () => commit(E.setLength(scenario(), selected, Number(ui.length.value))) });
     ui.note = h("div", { class: "ime-note", hidden: true });
-    ui.flyover = h("input", { type: "checkbox", role: "switch", "aria-label": "Flyover or underpass", onchange: () => commit(E.setFlyover(scenario(), selected, ui.flyover.checked)) });
-    ui.flyRow = h("label", { class: "ime-row ime-switch" }, h("span", { class: "ime-lbl", text: "Flyover / underpass" }), ui.flyover);
+    ui.flyRow = seg("grade", "Through lanes", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]],
+      (v) => commit(E.setGradeSep(scenario(), selected, v), "Only a road that traffic enters from can go over or under the junction."));
+    ui.flyRow.classList.add("ime-grade");
     ui.svcBtns = [["left", "Left"], ["right", "Right"], ["both", "Both"]].map(([v, t]) => h("button", { type: "button", class: "ime-seg", "data-val": v, title: `Add a service road on the ${v === "both" ? "left and right" : v}`,
       onclick: () => commit(E.addServiceRoad(scenario(), selected, v), scenario().approaches.length >= E.MAX_ROADS ? `A junction can have up to ${E.MAX_ROADS} roads.` : "There is already a service road on that side.") , text: t }));
     ui.svcRow = h("div", { class: "ime-row col ime-svc" }, h("span", { class: "ime-lbl", text: "Add service road ▾" }), h("div", { class: "ime-segs", role: "group", "aria-label": "Add service road" }, ui.svcBtns));
@@ -792,14 +813,16 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.note.hidden = !est; ui.note.textContent = est ? "Volumes on this road are estimates (450 veh/h per lane). Enter counts in the table for real numbers." : "";
     const isSvc = a.role === "service";
     const svcs = E.serviceRoadsOf(scenario(), a.id);
-    ui.flyover.checked = !!a.flyover; ui.flyRow.hidden = isSvc;
+    const gsep = E.getGradeSep(a);
+    for (const b of ui.grade) { b.setAttribute("aria-pressed", String(b.dataset.val === gsep)); b.disabled = b.dataset.val !== "none" && nIn === 0; }
+    ui.flyRow.hidden = isSvc;
     ui.svcRow.hidden = isSvc;
     const full = scenario().approaches.length >= E.MAX_ROADS;
     for (const b of ui.svcBtns) b.disabled = full;
     ui.followRow.hidden = isSvc || !svcs.length; ui.follow.checked = followServices;
     ui.svcNote.hidden = !(isSvc || svcs.length);
-    ui.svcNote.textContent = isSvc ? `Service road beside ${a.service_of}. It carries the turns that the flyover road cannot make at grade.`
-      : `${svcs.length} service road${svcs.length === 1 ? "" : "s"}: ${svcs.map((x) => x.id).join(", ")}.${a.flyover ? " Left and right turns use them." : ""}`;
+    ui.svcNote.textContent = isSvc ? `Service road beside ${a.service_of}. It carries the turns that the flyover or underpass road cannot make at grade.`
+      : `${svcs.length} service road${svcs.length === 1 ? "" : "s"}: ${svcs.map((x) => x.id).join(", ")}.${E.getGradeSep(a) !== "none" ? " Left and right turns use them." : ""}`;
     const off = a.attach_offset_m || [0, 0];
     ui.joinRow.hidden = !(off[0] || off[1]);
     ui.joinText.textContent = `${off[0].toFixed(1)} E, ${off[1].toFixed(1)} N m`;

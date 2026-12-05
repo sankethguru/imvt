@@ -1,0 +1,91 @@
+name: Release
+
+# After CI passes on a push to main, tag the version in imvt/__init__.py and publish a GitHub Release.
+# Safe to re-run: existing tags and releases are left alone.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag and publish
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main')
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Create missing tags and releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # publish VERSION SHA LATEST(true|false): tag SHA as vVERSION and publish a release, skipping what exists.
+          publish() {
+            local version=$1 sha=$2 latest=$3 tag="v$1" notes prev
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+              echo "tag $tag already exists; leaving it alone"
+            else
+              echo "creating annotated tag $tag at $sha"
+              git tag -a "$tag" "$sha" -m "IMVT v$version"
+              git push origin "refs/tags/$tag"
+            fi
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "release $tag already exists; skipping"
+              return 0
+            fi
+            notes=$(mktemp)
+            if ! bash scripts/changelog-section.sh "$version" >"$notes" 2>/dev/null; then
+              prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
+              {
+                echo "Changes since ${prev:-the start of the project}:"
+                echo
+                git log --format='- %s' "${prev:+$prev..}$tag"
+              } >"$notes"
+            fi
+            gh release create "$tag" --verify-tag --title "IMVT v$version" --notes-file "$notes" --latest="$latest"
+            rm -f -- "$notes"
+          }
+
+          # One-off backfill for the first releases: the commit that introduced each version string.
+          # It is idempotent. Delete this loop once every release exists.
+          for minor in 1 2 3 4 5; do
+            version="0.$minor.0"
+            sha=$(git log --reverse --format=%H -S"__version__ = \"$version\"" -- imvt/__init__.py | sed -n '1p')
+            if [[ -z $sha ]]; then
+              echo "::warning::no commit found for $version; skipping backfill"
+              continue
+            fi
+            publish "$version" "$sha" false
+          done
+
+          # The version this commit declares.
+          current=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' imvt/__init__.py | head -n 1)
+          if [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::cannot read __version__ from imvt/__init__.py"
+            exit 1
+          fi
+          publish "$current" "$RELEASE_SHA" true

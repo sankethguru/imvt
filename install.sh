@@ -2,8 +2,9 @@
 # IMVT installer for Linux.
 #
 # Creates a Python virtualenv under the install prefix, installs this checkout
-# into it with pip, links the `imvt` command onto PATH, and optionally installs
-# SUMO and a systemd service. Run with --help for options.
+# into it with pip, links the `imvt` command onto PATH, installs the SUMO traffic
+# simulator when it can (skip with --no-sumo) and optionally a systemd service.
+# Run with --help for options.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -45,9 +46,10 @@ Options:
                       ~/.local/share/imvt otherwise)
   --bin-dir DIR       directory for the `imvt` link (default: /usr/local/bin
                       as root, ~/.local/bin otherwise)
-  --with-sumo         also install the SUMO traffic simulator. Installed
-                      automatically as root (apt, dnf or pacman); otherwise a
-                      command to run is printed.
+  --no-sumo           do not install the SUMO traffic simulator. By default it is
+                      installed with apt, dnf or pacman when run as root or when
+                      sudo works; otherwise the command to run is printed.
+  --with-sumo         install SUMO (this is the default; kept for old scripts)
   --service           install and start a systemd unit: a system unit as root,
                       a user unit otherwise
   --listen HOST:PORT  address the service listens on (default: 127.0.0.1:8080)
@@ -75,7 +77,7 @@ fi
 PREFIX=$DEFAULT_PREFIX
 BIN_DIR=$DEFAULT_BIN
 LISTEN=127.0.0.1:8080
-WITH_SUMO=0
+WITH_SUMO=1
 SERVICE=0
 DESKTOP=0
 UNINSTALL=0
@@ -93,6 +95,10 @@ while (($#)); do
       ;;
     --with-sumo)
       WITH_SUMO=1
+      shift
+      ;;
+    --no-sumo)
+      WITH_SUMO=0
       shift
       ;;
     --service)
@@ -151,14 +157,26 @@ install_sumo() {
     return 0
   fi
 
+  local -a runner=()
   if ((IS_ROOT)); then
-    info "installing SUMO"
-    if ((${#refresh[@]})); then
-      "${refresh[@]}"
-    fi
-    "${cmd[@]}" || warn "SUMO installation failed; IMVT will run with the analytic engine only"
+    :
+  elif command -v sudo >/dev/null 2>&1 && { sudo -n true 2>/dev/null || [[ -t 0 ]]; }; then
+    runner=(sudo)
+    info "using sudo to install SUMO (you may be asked for your password)"
   else
-    warn "SUMO is not installed. As root, run: sudo ${cmd[*]}"
+    warn "SUMO was not installed: this needs root and sudo is not usable here."
+    warn "IMVT still works with the analytic engine. To add SUMO later, run: sudo ${cmd[*]}"
+    return 0
+  fi
+
+  info "installing SUMO"
+  if ((${#refresh[@]})); then
+    "${runner[@]}" "${refresh[@]}" || warn "package index refresh failed; trying the install anyway"
+  fi
+  if "${runner[@]}" "${cmd[@]}"; then
+    command -v sumo >/dev/null 2>&1 || warn "SUMO packages installed but 'sumo' is not on PATH; set SUMO_HOME"
+  else
+    warn "SUMO installation failed; IMVT will run with the analytic engine only. Retry: sudo ${cmd[*]}"
   fi
 }
 
@@ -360,7 +378,7 @@ next_steps() {
   if command -v sumo >/dev/null 2>&1; then
     printf '  SUMO: found\n'
   else
-    printf '  SUMO: not installed (optional; re-run with --with-sumo)\n'
+    printf '  SUMO: not installed (optional; re-run without --no-sumo, or install the sumo package)\n'
   fi
   if ((SERVICE)); then
     if ((IS_ROOT)); then

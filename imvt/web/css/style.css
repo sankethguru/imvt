@@ -498,3 +498,18 @@ details.how { margin-top: 12px; }
 }
 @media (min-width: 701px) { .zoomj-ctl { display: none; } }
 @media (prefers-reduced-motion: no-preference) { button { transition: border-color .15s, background .15s; } }
+
+/* Traffic split (road panel, below the docked road card) */
+.road-split { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 304px; }
+.road-split[hidden] { display: none; }
+.road-split h3 { margin: 0 0 4px; font-size: 14px; }
+.split-group { margin: 10px 0; }
+.split-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.split-text { display: block; font-size: 12px; color: var(--muted, #5a6872); margin: 2px 0 4px; }
+.split-row { display: grid; grid-template-columns: 90px 1fr; align-items: center; gap: 8px; font-size: 12px; }
+.split-row input[type=range] { width: 100%; }
+.split-auto { font-size: 11px; padding: 2px 8px; }
+@media (max-width: 1023px) { .road-split { display: none; } }
+.split-cell .split-inputs { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.split-in { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
+.split-in input { width: 52px; }

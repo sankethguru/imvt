@@ -2,10 +2,10 @@
 #
 # IMVT container image.
 #
-#   docker build -t imvt .                                   # analytic engine only
-#   docker build --build-arg WITH_SUMO=true -t imvt:sumo .   # adds the SUMO microsimulator
+#   docker build -t imvt .                                    # default: includes the SUMO microsimulator
+#   docker build --build-arg WITH_SUMO=false -t imvt:slim .   # slim: analytic engine only (much smaller)
 
-ARG WITH_SUMO=false
+ARG WITH_SUMO=true
 ARG PYTHON_IMAGE=python:3.12-slim
 
 # ---- build: produce a wheel from the source tree --------------------------------

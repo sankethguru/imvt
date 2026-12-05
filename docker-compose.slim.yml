@@ -1,0 +1,12 @@
+# Override file that builds the slim image without the SUMO microsimulator (analytic engine only).
+# The default docker-compose.yml includes SUMO; use this when image size matters more.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.slim.yml up -d --build
+#
+# In Portainer, keep docker-compose.yml and add the environment variable WITH_SUMO=false to the stack.
+services:
+  imvt:
+    build:
+      args:
+        WITH_SUMO: "false"
+    image: imvt:slim

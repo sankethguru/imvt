@@ -14,12 +14,22 @@ It is built for Indian mixed traffic and left-hand driving.
 - Pull the junction geometry from OpenStreetMap (arms, bearings, lanes, one-way streets).
 - Edit lanes, exit lanes, free-left slip lanes, allowed and banned turns, flyovers and vehicle mix.
 - Model signals with fixed or Webster-optimised timing, and roundabouts and uncontrolled junctions.
-- Analytic engine based on HCM and IRC methods, with an optional SUMO microsimulation.
+- Analytic engine based on HCM and IRC methods, plus the SUMO microsimulation (included in the Docker image and installed by `install.sh` by default).
 - Baseline versus proposed comparison with deltas, per-movement LOS and a plain-English summary.
 - Web UI, JSON import and export, a REST API and a command-line tool.
 - **Visuals** (v0.2): a lane-level junction view with a signal-phase stepper, an engineering flow diagram
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
+
+## What's new in v0.6
+
+- **One-way roads and underpasses**: an entry-only or exit-only road is drawn as one carriageway with direction arrows, and each
+  road can be at grade, a flyover or an underpass.
+- **Parallel roads**: turning traffic can be split over parallel destination roads, such as the two carriageways of a
+  split road.
+- **SUMO by default**: the Docker image and `install.sh` include it. `/api/health` reports `sumo_version`.
+- **Automatic releases**: every version that passes CI on `main` gets a tag and a GitHub Release. See the
+  [CHANGELOG](CHANGELOG.md) for every version.
 
 ## What's new in v0.5
 
@@ -74,6 +84,8 @@ cd imvt
 
 ### Docker
 
+The default image includes the SUMO microsimulator:
+
 ```sh
 docker build -t imvt .
 docker run --rm -p 8080:8080 imvt
@@ -85,20 +97,34 @@ Or with Compose:
 docker compose up -d --build
 ```
 
-To include the SUMO microsimulator:
+For a much smaller image with the analytic engine only (no SUMO):
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.sumo.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.slim.yml up -d --build
+# or: docker build --build-arg WITH_SUMO=false -t imvt:slim .
 ```
 
-Open http://localhost:8080.
+Open http://localhost:8080. The image with SUMO is roughly 1 GB (the slim image is a few hundred MB), so the first build
+takes a few minutes. Check `http://localhost:8080/api/health`: `sumo_version` is null when SUMO is missing.
+
+### Portainer
+
+1. In Portainer choose **Stacks > Add stack > Repository**.
+2. Repository URL `https://github.com/sankethguru/imvt`, reference `refs/heads/main`, compose path `docker-compose.yml`.
+3. Press **Deploy the stack**. The stack builds the image from the repository, includes SUMO and keeps the map cache in the
+   `imvt-cache` volume. Nothing else is needed.
+4. For the slim image, add the environment variable `WITH_SUMO` with value `false` under **Environment variables**
+   before deploying.
+
+Pull and redeploy the stack to move to a newer version. Releases are listed on the
+[GitHub releases page](https://github.com/sankethguru/imvt/releases).
 
 ### Linux installer
 
 ```sh
 ./install.sh                     # into ~/.local/share/imvt, linked as ~/.local/bin/imvt
 sudo ./install.sh --service      # as root: /opt/imvt plus a systemd service on 127.0.0.1:8080
-./install.sh --with-sumo         # optional: also installs SUMO (as root it does so automatically)
+./install.sh --no-sumo           # skip installing SUMO (it is installed by default via apt, dnf or pacman, using sudo if needed)
 ./install.sh --desktop           # optional: adds an application launcher and icons
 ```
 
@@ -221,7 +247,7 @@ pip install playwright && playwright install chromium
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the test gate, the pre-push hook and the pull request flow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the test gate, the pre-push hook, the pull request flow and how releases are cut.
 
 ## Licence
 

@@ -161,8 +161,8 @@ def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[st
             if has_r:
                 taken.add(0)
         through_lanes = [i for i in range(n) if i not in taken] or list(range(n))
-        for m in group:
-            e = appr[m.to_id].exit_lanes
+        for m, to_id in [(mv, d) for mv in group for d, _sh in mv.dests]:
+            e = appr[to_id].exit_lanes
             if m.turn == "left":
                 lanes = [n - 1]
                 tl = lambda _l, e=e: e - 1  # noqa: E731
@@ -177,7 +177,7 @@ def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[st
                 tl = lambda ln, e=e: min(ln, e - 1)  # noqa: E731
             for lane in lanes:
                 links.append(
-                    _Link(m.from_id, m.turn, m.to_id, lane, tl(lane), len(links), m.kind == "free")
+                    _Link(m.from_id, m.turn, to_id, lane, tl(lane), len(links), m.kind == "free")
                 )
     return keep, links, warnings
 
@@ -297,15 +297,17 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     for idx, m in enumerate(keep):
         if m.v_veh <= 0:
             continue
-        for cls, frac in mix.items():
-            if frac <= 0:
-                continue
-            ET.SubElement(
-                routes, "flow", {"from": f"in_{m.from_id}", "to": f"out_{m.to_id}"},
-                id=f"m{idx}_{cls}", type=cls,
-                begin="0", end=str(sim_seconds), vehsPerHour=f"{m.v_veh * frac:.6f}",
-                departLane="best", departSpeed="max",
-            )
+        for k, (to_id, share) in enumerate(m.dests):
+            for cls, frac in mix.items():
+                if frac <= 0 or share <= 0:
+                    continue
+                # one flow per (movement, destination road, class); ids m<idx>d<k>_<class>
+                ET.SubElement(
+                    routes, "flow", {"from": f"in_{m.from_id}", "to": f"out_{to_id}"},
+                    id=f"m{idx}d{k}_{cls}", type=cls,
+                    begin="0", end=str(sim_seconds), vehsPerHour=f"{m.v_veh * frac * share:.6f}",
+                    departLane="best", departSpeed="max",
+                )
     _write(routes, rou)
 
     # ---- config ----
@@ -396,7 +398,7 @@ def _parse_tripinfo(path: Path) -> dict[int, tuple[int, float]]:
         vid = el.get("id", "")
         flow = vid.rsplit(".", 1)[0]  # m<idx>_<cls>
         try:
-            idx = int(flow.split("_", 1)[0][1:])
+            idx = int(flow.split("_", 1)[0][1:].split("d", 1)[0])
         except ValueError:
             el.clear()
             continue
@@ -446,8 +448,8 @@ def _assemble(
         lane_share = max(m.lane_share, 1.0) if m.kind == "main" else 1.0
         queue = cap(m.v_pcu * delay / 3600.0 * analytic.QUEUE_M_PER_VEH / lane_share, 1e6)
         results.append(MovementResult(
-            from_approach=m.from_id, turn=m.turn, to_approach=m.to_id, volume_vph=m.v_veh,
-            volume_pcu=m.v_pcu, capacity_pcu=cap(capacity, 1e9), v_c=vc, delay_s=delay,
+            from_approach=m.from_id, turn=m.turn, to_approach=m.to_id, split=analytic._split_report(m),
+            volume_vph=m.v_veh, volume_pcu=m.v_pcu, capacity_pcu=cap(capacity, 1e9), v_c=vc, delay_s=delay,
             queue_m=queue, los=los,
         ))
         rows.append((m, delay, vc))
@@ -457,8 +459,8 @@ def _assemble(
         x = m.v_pcu / c
         delay = analytic.GS_DELAY_S if m.v_veh > 0 else 0.0
         results.append(MovementResult(
-            from_approach=m.from_id, turn=m.turn, to_approach=m.to_id, volume_vph=m.v_veh,
-            volume_pcu=m.v_pcu, capacity_pcu=c, v_c=cap(x, analytic.VC_CAP), delay_s=delay,
+            from_approach=m.from_id, turn=m.turn, to_approach=m.to_id, split=analytic._split_report(m),
+            volume_vph=m.v_veh, volume_pcu=m.v_pcu, capacity_pcu=c, v_c=cap(x, analytic.VC_CAP), delay_s=delay,
             queue_m=0.0, los=analytic._los(delay, x, analytic.LOS_SIGNAL), grade_separated=True,
         ))
         rows.append((m, delay, x))

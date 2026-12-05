@@ -121,7 +121,7 @@ test("roundabout, slip lane and flyover are drawn", () => {
   assert.equal(hasDecks(gDeck), true); assert.equal(hasDecks(buildGeometry(junction())), false);
   const dk = fakeCtx();
   assert.equal(drawDeck(dk.ctx, gDeck, tfFor(), { mode: "dark" }), true);
-  assert.ok(dk.count("stroke") >= 4, "shadow, deck, parapets, centre dashes");
+  assert.ok(dk.count("stroke") >= 3, "parapets and centre dashes");
   assert.equal(drawDeck(fakeCtx().ctx, buildGeometry(junction()), tfFor()), false);
 });
 

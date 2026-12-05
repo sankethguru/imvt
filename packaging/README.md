@@ -7,6 +7,8 @@ Files in this directory are used by `install.sh` and can also be installed by ha
 | `imvt.service` | systemd unit template. `install.sh --service` fills in the paths and listen address. |
 | `imvt.desktop` | Desktop launcher that opens the web UI at http://127.0.0.1:8080/ with `xdg-open`. |
 
+`install.sh` also installs the SUMO microsimulator by default (apt, dnf or pacman, with sudo when not root). Pass `--no-sumo` to skip it.
+
 ## systemd service
 
 ```sh

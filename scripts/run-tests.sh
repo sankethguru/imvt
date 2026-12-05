@@ -133,7 +133,7 @@ docker_smoke() {
 # shellcheck disable=SC2329  # invoked via trap or run_step
 install_smoke() {
   local prefix="$TMP_DIR/prefix" bin="$TMP_DIR/bin"
-  bash "$REPO_ROOT/install.sh" --prefix "$prefix" --bin-dir "$bin" || return 1
+  bash "$REPO_ROOT/install.sh" --no-sumo --prefix "$prefix" --bin-dir "$bin" || return 1
   "$bin/imvt" version
 }
 

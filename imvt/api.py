@@ -7,10 +7,12 @@ referenced as module attributes (``osm.fetch_osm``, ``engine_pkg.evaluate``,
 
 import os
 import re
+import subprocess
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +30,26 @@ from imvt.models import Comparison, LatLon, Results, Scenario
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 JUNCTION_CACHE_TTL_S = 600.0
+_SUMO_VERSION_RE = re.compile(r"Version\s+(\S+)", re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def _read_sumo_version(binary: str) -> str | None:
+    """Run ``<binary> --version`` once and pull out the version number (cached per process)."""
+    try:
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _SUMO_VERSION_RE.search(proc.stdout or "")
+    return match.group(1) if match else None
+
+
+def sumo_version() -> str | None:
+    """SUMO version string, or None when SUMO is not installed or its version cannot be read."""
+    if not sumo.is_available():
+        return None
+    binary = sumo._find_binary("sumo")
+    return _read_sumo_version(binary) if binary else None
 JUNCTION_CACHE_MAX_ENTRIES = 256
 DEFAULT_IMAGERY_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TEMPLATE_ARMS = (3, 4, 5)
@@ -174,6 +196,7 @@ def create_app() -> FastAPI:
             "status": "ok",
             "version": __version__,
             "sumo": bool(sumo.is_available()),
+            "sumo_version": sumo_version(),
             "imagery_url": imagery_url_from_env(),
         }
 

@@ -22,6 +22,10 @@ MAX_TARGET_GAP_DEG = 60.0
 # (a main road and its service roads); the one whose joining point is closest to the origin's wins.
 PARALLEL_TIE_DEG = 2.0
 
+# Roads whose bearing is within this many degrees of the best-matching road are parallel destinations
+# (split carriageways, separate parallel roads): a movement's traffic is shared across them.
+PARALLEL_SPLIT_DEG = 12.0
+
 
 def angular_difference(a: float, b: float) -> float:
     """Smallest absolute angle between two bearings, in [0, 180]."""
@@ -125,6 +129,90 @@ def destination(scenario: Scenario, from_id: str, turn: Turn) -> str | None:
             services.sort(key=lambda t: (_q(t[0]), t[1]))
             return services[0][2].id
     return best.id
+
+
+def _service_for_flyover(scenario: Scenario, origin: Approach, main: Approach) -> Approach | None:
+    """The service road of a flyover main road that takes an at-grade turn from ``origin`` (nearest its side)."""
+    ob = math.radians(origin.bearing_deg)
+    ux, uy = math.sin(ob), math.cos(ob)
+    services = [
+        (-(a.attach_offset_m[0] * ux + a.attach_offset_m[1] * uy), idx, a)
+        for idx, a in enumerate(scenario.approaches)
+        if a.role == "service" and a.service_of == main.id and a.id != origin.id and a.exit_lanes > 0
+    ]
+    if not services:
+        return None
+    services.sort(key=lambda t: (_q(t[0]), t[1]))
+    return services[0][2]
+
+
+def destinations(scenario: Scenario, from_id: str, turn: Turn) -> list[tuple[str, float]]:
+    """Every road a movement's traffic reaches, with its share (shares sum to 1, largest first).
+
+    Candidates are the roads whose bearing is within ``PARALLEL_SPLIT_DEG`` of the best-matching road
+    (and within ``MAX_TARGET_GAP_DEG`` of the target), with exit lanes, excluding the origin. This
+    covers split carriageways (two one-way roads) and separate parallel roads. The flyover rule still
+    holds: a flyover road's through movement only considers main roads, and a flyover main road that
+    has service roads is replaced by the one service road that ``destination`` would pick.
+
+    Shares come from ``Movement.split`` when set (restricted to the candidates, unknown or zero
+    entries ignored, normalised); otherwise they are proportional to ``exit_lanes``. Ties keep the
+    ``destination`` road first, then list order.
+
+    Returns:
+        ``[(to_id, share), ...]``; empty when the movement has no destination.
+
+    Raises:
+        ValueError: If ``from_id`` is not an approach of the scenario.
+    """
+    origin = _approach(scenario, from_id)
+    if turn == "u_turn":
+        return [(from_id, 1.0)] if origin.exit_lanes > 0 else []
+    primary = destination(scenario, from_id, turn)
+    if primary is None:
+        return []
+    target = (origin.bearing_deg + _TURN_OFFSET[turn]) % 360.0
+    over = turn == "through" and origin.flyover
+    cands: list[tuple[float, int, Approach]] = []
+    for idx, arm in enumerate(scenario.approaches):
+        if arm.id == from_id or arm.exit_lanes == 0:
+            continue
+        if over and arm.role != "main":
+            continue
+        cands.append((angular_difference(arm.bearing_deg, target), idx, arm))
+    best = min(cands, key=lambda c: (_q(c[0], 1e9), c[1]))[2]
+    group = [
+        c for c in cands
+        if c[0] <= MAX_TARGET_GAP_DEG and angular_difference(c[2].bearing_deg, best.bearing_deg) <= PARALLEL_SPLIT_DEG
+    ]
+    arms = [c[2] for c in group]
+    if not over:
+        # a flyover main road with service roads hands its at-grade turns to one service road
+        for main in [a for a in arms if a.role == "main" and a.flyover]:
+            svc = _service_for_flyover(scenario, origin, main)
+            if svc is None:
+                continue
+            family = {main.id} | {a.id for a in scenario.approaches if a.role == "service" and a.service_of == main.id}
+            if primary in family:
+                svc = _approach(scenario, primary)  # `destination` already chose the member
+            arms = [a for a in arms if a.id not in family]
+            arms.append(svc)
+    if not any(a.id == primary for a in arms):
+        arms.append(_approach(scenario, primary))
+    order = {a.id: i for i, a in enumerate(scenario.approaches)}
+    arms.sort(key=lambda a: order[a.id])
+    split = next(
+        (m.split for m in scenario.movements if m.from_approach == from_id and m.turn == turn and m.split), None
+    )
+    weights = {a.id: float(a.exit_lanes) for a in arms}
+    if split:
+        chosen = {k: float(v) for k, v in split.items() if k in weights and v > 0}
+        if chosen:
+            weights = chosen
+    total = sum(weights.values())
+    out = [(a.id, weights[a.id] / total) for a in arms if a.id in weights]
+    out.sort(key=lambda t: (-_q(t[1], 1e9), t[0] != primary))
+    return out
 
 
 def clockwise_order(scenario: Scenario) -> list[str]:

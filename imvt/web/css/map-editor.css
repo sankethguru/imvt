@@ -175,3 +175,7 @@
 .ime-confirm[hidden] { display: none; }
 .ime-confirm-text { font-size: 13px; margin-bottom: 6px; }
 .ime-seg.ime-danger { background: var(--ime-bad); border-color: var(--ime-bad); color: #fff; }
+
+/* ---- v0.6: through-lane grade separation (At grade / Flyover / Underpass) ---- */
+.ime-grade .ime-segs { flex-wrap: nowrap; }
+.ime-grade .ime-seg { flex: 1 1 0; min-width: 0; padding: 0 4px; white-space: nowrap; font-size: .92em; }

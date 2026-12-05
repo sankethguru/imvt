@@ -187,21 +187,33 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   }
 
   const movs = [];
-  const movByKey = new Map();
-  geometry.movements.forEach((g) => {
-    if (!g.allowed || !g.path || g.path.length < 2) return;
+  const movByKey = new Map();     // first (largest-share) path of each movement
+  const movsByKey = new Map();    // every path (destination) of each movement
+  const groups = [];              // one arrival process per movement; each arrival picks a destination path by share
+  geometry.movements.forEach((gm) => {
+    if (!gm.allowed) return;
+    // one sim movement per destination path (split carriageways / parallel roads); older geometry has a single `path`
+    const paths = gm.paths && gm.paths.length ? gm.paths : [{ to: gm.to, share: 1, path: gm.path, stopS: gm.stopS, exitS: gm.exitS }];
+    const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [] };
+    grp.nextE = -Math.log(1 - grp.rng());
+    const shareSum = paths.reduce((a, p) => a + (p.path && p.path.length >= 2 ? p.share ?? 1 : 0), 0) || 1;
+    for (const gp of paths) {
+    if (!gp.path || gp.path.length < 2) continue;
+    const g = { ...gm, to: gp.to, path: gp.path, stopS: gp.stopS, exitS: gp.exitS };
+    g.exitLane = gp.exitLane ?? gm.exitLane;
     const rs = resample(g.path);
     const arm = armById.get(g.from), toArm = armById.get(g.to);
     const m = {
-      idx: movs.length, key: g.key, from: g.from, to: g.to, turn: g.turn, gradeSep: !!g.gradeSeparated, freeLeft: !!g.freeLeft,
+      idx: movs.length, key: g.key, pathKey: `${g.key}>${g.to}`, from: g.from, to: g.to, turn: g.turn, gradeSep: !!g.gradeSeparated, freeLeft: !!g.freeLeft,
+      share: (gp.share ?? 1) / shareSum, grp,
       px: rs.px, py: rs.py, ph: rs.ph, N: rs.N, L: rs.L,
       stopS: Math.min(rs.L, Math.max(0, g.stopS ?? 0)), exitS: Math.min(rs.L, Math.max(0, g.exitS ?? rs.L)),
       rank: ctrl.type === "roundabout" ? 0 : (RANK[g.turn] ?? 1),
-      vol: volByKey.get(g.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(g.key)) >>> 0),
-      acc: 0, nextE: 0, pending: [], phases: [], sig: "none", zones: [], lanes: [],
+      vol: grp.vol * ((gp.share ?? 1) / shareSum),
+      pending: [], phases: [], sig: "none", zones: [], lanes: [],
       exitKey: null, vlim: null, byVeh: [],
     };
-    m.nextE = -Math.log(1 - m.rng());
+    grp.subs.push(m);
     // curvature-limited speed profile (backward pass gives anticipatory braking)
     const vc = new Float64Array(m.N);
     for (let i = 0; i < m.N; i++) {
@@ -276,7 +288,13 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let prev = -1e9; // projectLocal (not geom's): it extends past the stop line, where u must keep growing
       for (let i = 0; i < n; i++) { prev = Math.max(prev + 0.05, projectLocal(ai0.ref, m.px[i], m.py[i]).s); m.uAt[i] = prev; }
     }
-    movs.push(m); movByKey.set(m.key, m);
+    movs.push(m); if (!movByKey.has(m.key)) movByKey.set(m.key, m);
+    if (!movsByKey.has(m.key)) movsByKey.set(m.key, []);
+    movsByKey.get(m.key).push(m);
+    }
+    let c = 0;
+    for (const m of grp.subs) { c += m.share; grp.cum.push(c); }
+    if (grp.subs.length) groups.push(grp);
   });
 
   /* ---- conflict zones from path proximity inside the box ---- */
@@ -308,9 +326,12 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (A === B || B.gradeSep || A.from === B.from) continue;
         if (A.freeLeft || B.freeLeft) {
           // prefer the geometry module's own conflict points for slip-lane merges
-          const c = (geometry.conflicts || []).find((q) => (q.a === A.key && q.b === B.key) || (q.a === B.key && q.b === A.key));
+          const c = (geometry.conflicts || []).find((q) => {
+            const qa = q.pa || q.a, qb = q.pb || q.b;
+            return (qa === A.pathKey && qb === B.pathKey) || (qa === B.pathKey && qb === A.pathKey);
+          });
           if (c) {
-            const mine = c.a === A.key;
+            const mine = (c.pa || c.a) === A.pathKey;
             A.zones.push({ o: B.idx, sMe: mine ? c.sA : c.sB, sOther: mine ? c.sB : c.sA, type: c.kind === "crossing" ? "cross" : "merge" });
             continue;
           }
@@ -359,8 +380,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const cycle = greens.reduce((a, g) => a + g + amber + allRed, 0);
   phases.forEach((p, pi) => {
     for (const r of p.movements || []) {
-      const m = movByKey.get(`${r.from_approach}:${r.turn}`);
-      if (m && !m.phases.includes(pi)) m.phases.push(pi);
+      for (const m of movsByKey.get(`${r.from_approach}:${r.turn}`) || []) if (!m.phases.includes(pi)) m.phases.push(pi);
     }
   });
   let sigIdx = isSignal ? 0 : -1, sigSub = "green", sigRem = 0;
@@ -473,17 +493,23 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
 
   /* ---- spawning ---- */
   function spawnAll(dt) {
-    for (const m of movs) {
-      // arrivals (work accumulator so demand slider reacts immediately)
-      if (m.vol > 0) {
-        m.acc += (m.vol * demand / 3600) * dt;
-        while (m.acc >= m.nextE) {
-          m.acc -= m.nextE; m.nextE = -Math.log(1 - m.rng());
-          const type = sampleType(m.rng());
-          const arr = { t: time, type, svf: Math.max(0.8, Math.min(1.2, 1 + (m.rng() + m.rng() + m.rng() - 1.5) * 0.25)), u1: m.rng(), u3: m.rng() };
-          if (m.pending.length < 40) m.pending.push(arr); else dropped++;
+    // arrivals per movement (work accumulator so demand slider reacts immediately); a split movement draws its destination by share
+    for (const grp of groups) {
+      if (grp.vol <= 0) continue;
+      grp.acc += (grp.vol * demand / 3600) * dt;
+      while (grp.acc >= grp.nextE) {
+        grp.acc -= grp.nextE; grp.nextE = -Math.log(1 - grp.rng());
+        const type = sampleType(grp.rng());
+        const arr = { t: time, type, svf: Math.max(0.8, Math.min(1.2, 1 + (grp.rng() + grp.rng() + grp.rng() - 1.5) * 0.25)), u1: grp.rng(), u3: grp.rng() };
+        let m = grp.subs[0];
+        if (grp.subs.length > 1) {
+          const u = grp.rng();
+          m = grp.subs[Math.max(0, grp.cum.findIndex((c) => u < c))] || grp.subs[grp.subs.length - 1];
         }
+        if (m.pending.length < 40) m.pending.push(arr); else dropped++;
       }
+    }
+    for (const m of movs) {
       if (!m.pending.length) continue;
       const arr = m.pending[0];
       const T = VEHICLE_TYPES[arr.type];
@@ -1116,7 +1142,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const sim = {
     get time() { return time; },
     vehicles,
-    movements: movs.map((m) => ({ key: m.key, from: m.from, to: m.to, turn: m.turn, zones: m.zones.length })),
+    movements: movs.map((m) => ({ key: m.key, pathKey: m.pathKey, share: m.share, from: m.from, to: m.to, turn: m.turn, zones: m.zones.length })),
     cycle_s: isSignal ? cycle : null,
     step(dt) {
       if (dt > 0.2) dt = 0.2;

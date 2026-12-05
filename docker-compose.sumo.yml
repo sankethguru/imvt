@@ -1,9 +1,0 @@
-# Override file that builds the image with the SUMO microsimulator included.
-#
-#   docker compose -f docker-compose.yml -f docker-compose.sumo.yml up -d --build
-services:
-  imvt:
-    build:
-      args:
-        WITH_SUMO: "true"
-    image: imvt:sumo
