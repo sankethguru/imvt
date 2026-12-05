@@ -67,8 +67,20 @@ class Approach(BaseModel):
     role: Literal["main", "service"] = "main"
     service_of: str | None = Field(default=None, description="For a service road: id of the main road it runs beside")
     flyover: bool = Field(
-        default=False, description="Main road's through traffic is grade-separated (flyover or underpass)"
+        default=False,
+        description="Through traffic is grade-separated (flyover or underpass). Kept in sync with grade_sep.",
     )
+    grade_sep: Literal["none", "flyover", "underpass"] = Field(
+        default="none", description="How this main road's through traffic crosses the junction"
+    )
+
+    @model_validator(mode="after")
+    def _sync_grade_sep(self) -> Approach:
+        # older files only carry `flyover`; newer ones carry `grade_sep` (authoritative when not "none")
+        if self.grade_sep == "none" and self.flyover:
+            self.grade_sep = "flyover"
+        self.flyover = self.grade_sep != "none"
+        return self
     shape: list[tuple[float, float]] = Field(
         default_factory=list,
         max_length=20,
@@ -87,6 +99,13 @@ class Movement(BaseModel):
     allowed: bool = True
     grade_separated: bool = Field(default=False, description="Carried by flyover/underpass, bypasses junction")
     volume_source: Literal["estimated", "counted"] = "estimated"
+    split: dict[str, float] | None = Field(
+        default=None,
+        description=(
+            "Optional shares of this movement's traffic across parallel destination roads (approach id -> weight). "
+            "None = automatic: parallel destinations share in proportion to their exit lanes."
+        ),
+    )
 
 
 class MovementRef(BaseModel):
@@ -147,6 +166,13 @@ class Scenario(BaseModel):
             if key in seen:
                 raise ValueError(f"duplicate movement {key}")
             seen.add(key)
+        for m in self.movements:
+            if m.split is not None:
+                bad = [k for k in m.split if k not in idset]
+                if bad:
+                    raise ValueError(f"movement {m.from_approach}:{m.turn} splits to unknown roads {bad}")
+                if any(v < 0 for v in m.split.values()) or (m.split and sum(m.split.values()) <= 0):
+                    raise ValueError(f"movement {m.from_approach}:{m.turn} split weights must be >= 0 and not all 0")
         for p in self.control.phases:
             for r in p.movements:
                 if r.from_approach not in idset:
@@ -179,6 +205,7 @@ class MovementResult(BaseModel):
     from_approach: str
     turn: Turn
     to_approach: str | None = None
+    split: dict[str, float] | None = Field(default=None, description="Destination shares used (sum 1) when split")
     volume_vph: float
     volume_pcu: float
     capacity_pcu: float
