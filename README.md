@@ -17,6 +17,24 @@ It is built for Indian mixed traffic and left-hand driving.
 - Analytic engine based on HCM and IRC methods, with an optional SUMO microsimulation.
 - Baseline versus proposed comparison with deltas, per-movement LOS and a plain-English summary.
 - Web UI, JSON import and export, a REST API and a command-line tool.
+- **Visuals** (v0.2): a lane-level junction view with a signal-phase stepper, an engineering flow diagram
+  (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
+  simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
+
+## Screenshots
+
+**Flow diagram**: an engineering flow sheet generated from the scenario and results.
+
+![Flow diagram](docs/img/flow-diagram.png)
+
+**Junction view**: lanes tinted by level of service. Here the proposed design adds a flyover.
+
+![Junction view](docs/img/junction-view.png)
+
+**Live simulation**: the same random traffic through both designs. Queues build at red lights and
+jammed vehicles turn red. Sliders set demand and the two-wheeler share live.
+
+![Live simulation](docs/img/live-simulation.png)
 
 ## Quick start
 
@@ -112,7 +130,10 @@ width-based saturation flow and Webster timing. Every assumption, formula and de
 - IMVT is a planning-level tool. It gives relative comparisons between designs and is not a substitute for a traffic impact study.
 - Results depend on real counts. Default volumes are placeholders and should be replaced with surveyed turning counts.
 - OpenStreetMap data quality varies. Lane counts, one-way tags and missing arms are common, so check the geometry first.
-- Mixed traffic is approximated with PCU factors. Lane discipline, two-wheeler filtering and informal crossings are not modelled explicitly.
+- Mixed traffic is approximated with PCU factors in the analytic engine. Lane discipline and informal crossings are not modelled explicitly.
+- The live simulation is a visual, plausibility-level model (IDM car-following, gap reservation at conflicts, two-wheeler
+  lateral offsets). There are no lane changes or pedestrians yet, and free-left slips are drawn with a generous radius. Use the
+  analytic or SUMO engine for numbers.
 
 ## Roadmap
 

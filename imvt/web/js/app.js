@@ -7,6 +7,8 @@ import {
   losClass, formatDelta, losDelta, destinationPoint, parseLatLon, normalizeImport,
   joinMovementResults, moveKey, findMovement,
 } from "./logic.js";
+import { renderJunction } from "./junction-view.js";
+import { buildGeometry } from "./geom.js";
 
 const STORE_KEY = "imvt.state.v1";
 const ARM_LENGTH_M = 80;
@@ -17,6 +19,8 @@ const state = {
   pin: null,
   engine: "analytic",
   comparison: null,
+  stale: false,
+  compared: null, // cleaned scenario copies that produced `comparison`
 };
 
 const $ = (id) => document.getElementById(id);
@@ -72,7 +76,13 @@ function load() {
 }
 
 const cur = () => state.scenarios[state.active];
-function touch() { state.comparison = null; save(); updateButtons(); }
+function touch() { save(); updateButtons(); updatePreview(); markStale(); }
+function markStale() {
+  if (!state.comparison) return;
+  state.stale = true;
+  const b = $("stale-banner");
+  if (b) b.hidden = false;
+}
 
 /* ---------- map ---------- */
 let map = null, pinMarker = null, armLayer = null;
@@ -125,6 +135,7 @@ function drawArms() {
 /* ---------- scenario loading ---------- */
 function installScenario(sc, { pinFromScenario = true } = {}) {
   sc.movements = sc.movements || [];
+  state.comparison = null; state.stale = false;
   state.scenarios.baseline = sc;
   const p = cloneScenario(sc);
   p.name = "Proposed";
@@ -216,8 +227,70 @@ function renderEditor() {
       field("Junction name", textInput("Junction name", s.junction_name, (v) => { s.junction_name = v; save(); })),
       field("Analysis period (h)", numField("Analysis period in hours", s.analysis_period_h ?? 0.25, (v) => { s.analysis_period_h = v; touch(); }, { min: 0.05, max: 2, step: 0.05 })),
     ),
-    approachSection(s), movementSection(s), controlSection(s), mixSection(s),
+    previewSection(s), approachSection(s), movementSection(s), controlSection(s), mixSection(s),
   );
+}
+
+/* ---------- live junction preview + phase stepper ---------- */
+const preview = { host: null, view: null, scenario: null, phase: 0, stepper: null };
+
+/** Phase stepper: returns { el, index, refresh }. Index null = "all movements" when allowNull. */
+function makeStepper(getScenario, { initial = 0, allowNull = false, onChange }) {
+  let idx = initial;
+  const label = h("span", { className: "stepper-label", "aria-live": "polite" });
+  const prev = h("button", { type: "button", className: "small", "aria-label": "Previous phase", text: "\u25C0\uFE0E" });
+  const next = h("button", { type: "button", className: "small", "aria-label": "Next phase", text: "\u25B6\uFE0E" });
+  const el = h("div", { className: "stepper", role: "group", "aria-label": "Signal phase" }, prev, label, next);
+  const phases = () => { const c = getScenario()?.control; return c && c.type === "signal" ? c.phases || [] : []; };
+  function refresh() {
+    const n = phases().length;
+    el.hidden = n === 0;
+    if (idx != null && idx >= n) idx = n ? n - 1 : null;
+    if (idx == null && !allowNull && n) idx = 0;
+    label.textContent = idx == null ? "All movements" : `Phase ${idx + 1}/${n}${phases()[idx].name ? ": " + phases()[idx].name : ""}`;
+  }
+  function move(dir) {
+    const n = phases().length;
+    if (!n) return;
+    const seq = allowNull ? [null, ...Array.from({ length: n }, (_, i) => i)] : Array.from({ length: n }, (_, i) => i);
+    const at = Math.max(0, seq.indexOf(idx));
+    idx = seq[(at + dir + seq.length) % seq.length];
+    refresh();
+    onChange(idx);
+  }
+  prev.addEventListener("click", () => move(-1));
+  next.addEventListener("click", () => move(1));
+  refresh();
+  return { el, get index() { return idx; }, refresh };
+}
+
+function previewSection(s) {
+  const host = h("div", { className: "jv-host", id: "junction-preview" });
+  preview.host = host; preview.view = null; preview.scenario = s;
+  preview.stepper = makeStepper(() => cur(), { initial: preview.phase, onChange: (i) => { preview.phase = i; updatePreview(); } });
+  queueMicrotask(updatePreview);
+  return h("section", { className: "preview" },
+    h("div", { className: "preview-head" }, h("h3", { text: "Junction preview" }), preview.stepper.el),
+    host,
+    h("p", { className: "legend-line" },
+      h("span", {}, h("i", { style: "background:#7cc6ff" }), "Left"),
+      h("span", {}, h("i", { style: "background:#ffffff;border:1px solid #8aa" }), "Through"),
+      h("span", {}, h("i", { style: "background:#ffcf70" }), "Right"),
+      h("span", {}, h("i", { style: "background:#2bb673" }), "Green in selected phase")));
+}
+
+function updatePreview() {
+  const s = cur();
+  if (!preview.host || !preview.host.isConnected || !s) return;
+  try {
+    preview.stepper.refresh();
+    const phaseIndex = preview.stepper.index;
+    if (preview.view && preview.scenario === s) preview.view.update({ phaseIndex });
+    else { preview.view = renderJunction(preview.host, s, { phaseIndex }); preview.scenario = s; }
+  } catch (e) {
+    preview.view = null;
+    preview.host.textContent = `Junction preview unavailable: ${e.message}`;
+  }
 }
 
 function approachSection(s) {
@@ -226,7 +299,7 @@ function approachSection(s) {
     body.append(h("tr", {},
       h("th", { scope: "row", text: a.id }),
       h("td", { text: `${compassLabel(a.bearing_deg)} (${Math.round(a.bearing_deg)}°)` }),
-      h("td", {}, textInput(`Name of approach ${a.id}`, a.name, (v) => { a.name = v; save(); })),
+      h("td", {}, textInput(`Name of approach ${a.id}`, a.name, (v) => { a.name = v; save(); updatePreview(); })),
       h("td", {}, numField(`Entry lanes, approach ${a.id}`, a.lanes, (v) => { a.lanes = Math.round(v); touch(); }, { min: 0, max: 8, step: 1 })),
       h("td", {}, numField(`Exit lanes, approach ${a.id}`, a.exit_lanes, (v) => { a.exit_lanes = Math.round(v); touch(); }, { min: 0, max: 8, step: 1 })),
       h("td", {}, numField(`Lane width in metres, approach ${a.id}`, a.lane_width_m, (v) => { a.lane_width_m = v; touch(); }, { min: 2.5, max: 5, step: 0.1 })),
@@ -357,7 +430,8 @@ async function onCompare() {
   const ok = await guarded("Evaluating both scenarios...", async () => {
     const clean = (sc) => { const c = cloneScenario(sc); for (const m of c.movements) if (!m.allowed) m.volume_vph = 0; return c; };
     const cmp = await api.compare(clean(baseline), clean(proposed), state.engine);
-    state.comparison = cmp;
+    state.comparison = cmp; state.stale = false;
+    state.compared = { baseline: clean(baseline), proposed: clean(proposed) };
     renderResults();
     setStatus("Comparison complete.", "ok");
     $("results").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -381,6 +455,7 @@ const f1 = (n) => (Number.isFinite(n) ? n.toFixed(1) : "n/a");
 function renderResults() {
   const box = $("results");
   const cmp = state.comparison;
+  destroySims();
   box.replaceChildren();
   if (!cmp) { box.hidden = true; return; }
   box.hidden = false;
@@ -391,6 +466,7 @@ function renderResults() {
   const dThr = p.throughput_vph - b.throughput_vph;
 
   box.append(h("h2", { text: "Results: baseline vs proposed" }),
+    h("div", { id: "stale-banner", className: "problem", role: "status", hidden: !state.stale, text: "Inputs changed \u2014 re-run Compare to update these results." }),
     h("p", { className: "summary-sentence", text: cmp.summary }),
     h("div", { className: "cards" },
       metricCard("Average delay", `${f1(b.avg_delay_s)} s`, `${f1(p.avg_delay_s)} s`, formatDelta(dDelay, { unit: "s", pct: cmp.delta_avg_delay_pct }), dirOf(dDelay)),
@@ -400,14 +476,132 @@ function renderResults() {
       metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`, `${Math.round(p.throughput_vph)} veh/h`, formatDelta(dThr, { digits: 0, unit: "veh/h", higherIsBetter: true }), dirOf(dThr)),
     ));
 
-  box.append(h("h3", { text: "Average delay per approach (s)" }), delayChart(b, p));
-  box.append(h("h3", { text: "Per-movement results" }), movementTable(b, p));
-
+  const summary = h("div", { className: "rpanel", role: "tabpanel", id: "rpanel-summary", "aria-labelledby": "rtab-summary" });
+  summary.append(h("h3", { text: "Average delay per approach (s)" }), delayChart(b, p));
+  summary.append(h("h3", { text: "Per-movement results" }), movementTable(b, p));
   const warns = [...(b.warnings || []).map((w) => `Baseline: ${w}`), ...(p.warnings || []).map((w) => `Proposed: ${w}`)];
   if (warns.length) {
-    box.append(h("h3", { text: "Warnings" }), h("ul", { className: "warnings" }, warns.map((w) => h("li", { text: w }))));
+    summary.append(h("h3", { text: "Warnings" }), h("ul", { className: "warnings" }, warns.map((w) => h("li", { text: w }))));
   }
-  box.append(h("p", { className: "hint", text: `Engine: ${b.engine}. Planning-level estimate; verify with real counts and a site visit.` }));
+  summary.append(h("p", { className: "hint", text: `Engine: ${b.engine}. Planning-level estimate; verify with real counts and a site visit.` }));
+
+  const panels = { summary };
+  for (const [key, label] of RESULT_TABS.slice(1)) {
+    panels[key] = h("div", { className: "rpanel", role: "tabpanel", id: `rpanel-${key}`, "aria-labelledby": `rtab-${key}`, hidden: true },
+      h("p", { className: "hint", text: `Loading ${label.toLowerCase()}...` }));
+  }
+  const tabBtns = RESULT_TABS.map(([key, label]) => h("button", {
+    type: "button", role: "tab", id: `rtab-${key}`, "data-rtab": key, "aria-controls": `rpanel-${key}`,
+    "aria-selected": key === "summary" ? "true" : "false", tabindex: key === "summary" ? "0" : "-1", text: label,
+  }));
+  const list = h("div", { className: "rtabs", role: "tablist", "aria-label": "Result views" }, ...tabBtns);
+  const built = new Set(["summary"]);
+  const select = (key) => {
+    tabBtns.forEach((t) => { const on = t.dataset.rtab === key; t.setAttribute("aria-selected", on ? "true" : "false"); t.tabIndex = on ? 0 : -1; });
+    for (const [k, el] of Object.entries(panels)) el.hidden = k !== key;
+    resultTab = key;
+    if (key !== "sim") pauseSims();
+    if (!built.has(key)) {
+      built.add(key);
+      const build = { flow: buildFlowPanel, junction: buildJunctionPanel, sim: buildSimPanel }[key];
+      build(panels[key]).catch((e) => { panels[key].replaceChildren(h("p", { className: "unavailable", text: `This view could not be drawn: ${e.message}` })); });
+    } else if (key === "sim") resumeSims();
+  };
+  tabBtns.forEach((t, i) => {
+    t.addEventListener("click", () => select(t.dataset.rtab));
+    t.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        const n = tabBtns[(i + (e.key === "ArrowRight" ? 1 : tabBtns.length - 1)) % tabBtns.length];
+        select(n.dataset.rtab); n.focus();
+      }
+    });
+  });
+  box.append(list, ...Object.values(panels));
+  resultTab = "summary";
+}
+
+/* ---------- result views: flow diagram, junction, live simulation ---------- */
+const RESULT_TABS = [["summary", "Summary"], ["flow", "Flow diagram"], ["junction", "Junction"], ["sim", "Live simulation"]];
+let resultTab = "summary";
+let simViews = [];
+let simPlaying = false;
+
+function unavailable(what, err) {
+  return h("p", { className: "unavailable", role: "status", text: `${what} is not available in this build${err ? ` (${err.message || err})` : ""}.` });
+}
+function pairGrid(...cols) { return h("div", { className: "pair-grid" }, ...cols.map(([title, node]) => h("div", { className: "pair-col" }, h("h4", { text: title }), node))); }
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = h("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+const sides = () => {
+  const cmp = state.comparison, sc = state.compared;
+  return [["Baseline", sc.baseline, cmp.baseline, "baseline"], ["Proposed", sc.proposed, cmp.proposed, "proposed"]];
+};
+
+async function buildFlowPanel(panel) {
+  let mod;
+  try { mod = await import("./flow-diagram.js"); } catch (e) { panel.replaceChildren(unavailable("The flow diagram", e)); return; }
+  const cols = [];
+  const actions = h("div", { className: "tab-actions" });
+  for (const [label, sc, res, key] of sides()) {
+    const host = h("div", { className: "fd-host", "data-diagram": key });
+    const fd = mod.renderFlowDiagram(host, sc, res, { title: label });
+    cols.push([label, host]);
+    actions.append(
+      h("button", { type: "button", className: "small", text: `Export ${label} SVG`, onclick: () => download(new Blob([fd.toSVGString()], { type: "image/svg+xml" }), `imvt-flow-${key}.svg`) }),
+      h("button", { type: "button", className: "small", text: `Export ${label} PNG`, onclick: async () => {
+        try { download(await fd.toPNGBlob(2), `imvt-flow-${key}.png`); } catch (e) { setStatus(`PNG export failed: ${e.message}`, "error"); }
+      } }));
+  }
+  panel.replaceChildren(h("p", { className: "hint", text: "Engineering flow sheet: PCU per movement, V/C and LOS per approach." }), actions, pairGrid(...cols));
+}
+
+async function buildJunctionPanel(panel) {
+  const cols = [];
+  for (const [label, sc, res] of sides()) {
+    const host = h("div", { className: "jv-host", "data-junction": label.toLowerCase() });
+    const view = renderJunction(host, sc, { phaseIndex: null, results: res });
+    const stepper = makeStepper(() => sc, { initial: null, allowNull: true, onChange: (i) => view.update({ phaseIndex: i }) });
+    cols.push([label, h("div", {}, stepper.el, host)]);
+  }
+  panel.replaceChildren(h("p", { className: "hint", text: "Lanes are tinted by level of service. Step through the signal phases to see which movements run together." }), pairGrid(...cols),
+    h("p", { className: "legend-line" },
+      ...[["A-B", "#2BB673"], ["C-D", "#F5A623"], ["E-F", "#E5484D"]].map(([t, c]) => h("span", {}, h("i", { style: `background:${c}` }), `LOS ${t}`)),
+      h("span", {}, h("i", { style: "background:#7cc6ff" }), "Left"), h("span", {}, h("i", { style: "background:#ffffff;border:1px solid #8aa" }), "Through"), h("span", {}, h("i", { style: "background:#ffcf70" }), "Right")));
+}
+
+function pauseSims() {
+  const owner = simViews[0];
+  if (!owner) return;
+  simPlaying = !!(owner.clock && owner.clock.playing);
+  try { owner.pause(); } catch { /* ignore */ }
+}
+function resumeSims() { if (simViews[0] && simPlaying) { try { simViews[0].play(); } catch { /* ignore */ } } }
+function destroySims() {
+  for (const v of [...simViews].reverse()) { try { v.destroy(); } catch { /* ignore */ } }
+  simViews = []; simPlaying = false;
+}
+
+async function buildSimPanel(panel) {
+  let mod;
+  try { mod = await import("./sim-view.js"); } catch (e) { panel.replaceChildren(unavailable("The live simulation", e)); return; }
+  destroySims();
+  const hosts = sides().map(([label]) => h("div", { className: "sim-host", "data-sim": label.toLowerCase() }));
+  panel.replaceChildren(
+    h("p", { className: "hint", text: "Both designs run the same random traffic (same seed) on one clock, so you can compare queues side by side. Controls below the left view drive both." }),
+    pairGrid(...sides().map(([label], i) => [label, hosts[i]])));
+  const views = [];
+  sides().forEach(([, sc, res], i) => {
+    const o = { seed: 1, timing: res.signal_timing || null };
+    if (i === 0) Object.assign(o, { autoplay: true, controls: true });
+    else Object.assign(o, { linkedTo: views[0], controls: false });
+    views.push(mod.createSimView(hosts[i], sc, buildGeometry(sc), o));
+  });
+  simViews = views;
+  simPlaying = true;
 }
 
 function delayChart(b, p) {
@@ -477,7 +671,7 @@ async function onImportFile(ev) {
   if (!file) return;
   try {
     const obj = normalizeImport(JSON.parse(await file.text()));
-    state.scenarios = obj;
+    state.scenarios = obj; state.comparison = null; state.stale = false;
     state.active = "baseline";
     const s = obj.baseline;
     if (s.lat != null && s.lon != null) setPin(s.lat, s.lon, true);

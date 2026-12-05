@@ -1,0 +1,425 @@
+// Lane-level junction drawing (SVG). All geometry comes from geom.js; no innerHTML is used.
+import { buildGeometry, pointAt, ARM_LENGTH, MEDIAN_HALF } from "./geom.js";
+import { losColor } from "./logic.js";
+
+const NS = "http://www.w3.org/2000/svg";
+export const VIEW_LEN = 46;          // m of each arm shown beyond the stop line
+const SIGNAL = { red: "#e5484d", amber: "#f5a623", green: "#2bb673" };
+const TURN_COLOURS = { left: "#7cc6ff", through: "#ffffff", right: "#ffcf70", u_turn: "#e3a6ff" };
+let uid = 0;
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "text") e.textContent = v;
+    else e.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const kid of kids.flat()) if (kid) e.append(kid);
+  return e;
+}
+const r2 = (n) => Math.round(n * 100) / 100;
+/** World (y up) -> screen (y down) point string. */
+const P = ([x, y]) => `${r2(x)} ${r2(-y)}`;
+const dPath = (pts, close = false) => pts.map((p, i) => (i ? "L" : "M") + P(p)).join(" ") + (close ? " Z" : "");
+const onArm = (arm, s, o) => [arm.u[0] * s + arm.p[0] * o, arm.u[1] * s + arm.p[1] * o];
+const lineD = (a, b) => `M${P(a)} L${P(b)}`;
+/** SVG rotation (deg, clockwise on screen) that turns local "up" into the world heading vector (hx, hy). */
+const rotFor = (hx, hy) => (Math.atan2(hx, hy) * 180) / Math.PI;
+const LOS_RANK = "ABCDEF";
+
+function ribbon(points, halfW) {
+  const left = [], right = [];
+  const n = points.length;
+  for (let i = 0; i < n; i++) {
+    const a = points[Math.max(0, i - 1)], b = points[Math.min(n - 1, i + 1)];
+    let dx = b[0] - a[0], dy = b[1] - a[1];
+    const l = Math.hypot(dx, dy) || 1;
+    dx /= l; dy /= l;
+    const hw = halfW(i / (n - 1), i);
+    left.push([points[i][0] - dy * hw, points[i][1] + dx * hw]);
+    right.push([points[i][0] + dy * hw, points[i][1] - dx * hw]);
+  }
+  return [...left, ...right.reverse()];
+}
+
+function arrowGlyph(kind) {
+  // local frame: heading = up (negative y), units metres, ~4.4 m long
+  const g = el("g", { class: "jv-arrow" });
+  const stroke = { fill: "none", stroke: "currentColor", "stroke-width": 0.55, "stroke-linecap": "butt" };
+  if (kind === "T") {
+    g.append(el("path", { d: "M0 2.2 L0 -0.9", ...stroke }), el("path", { d: "M0 -2.3 L-1 -0.7 L1 -0.7 Z", fill: "currentColor" }));
+  } else if (kind === "L") {
+    g.append(el("path", { d: "M0 2.2 L0 0.9 Q0 -0.5 -1.3 -0.5", ...stroke }), el("path", { d: "M-2.3 -0.5 L-1 -1.5 L-1 0.5 Z", fill: "currentColor" }));
+  } else {
+    g.append(el("path", { d: "M0 2.2 L0 0.9 Q0 -0.5 1.3 -0.5", ...stroke }), el("path", { d: "M2.3 -0.5 L1 -1.5 L1 0.5 Z", fill: "currentColor" }));
+  }
+  return g;
+}
+const kindOf = (turn) => (turn === "left" ? "L" : turn === "through" ? "T" : "R");
+
+/**
+ * Render the junction into `container`.
+ * opts: { phaseIndex = null, highlight = null, results = null }
+ */
+export function renderJunction(container, scenario, opts = {}) {
+  const id = `jv${++uid}`;
+  const svg = el("svg", { class: "jv", role: "img", preserveAspectRatio: "xMidYMid meet", xmlns: NS });
+  svg.style.display = "block";
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  let state = { phaseIndex: null, highlight: null, results: null, ...opts };
+  let geom = null;
+
+  function draw() {
+    svg.replaceChildren();
+    geom = buildGeometry(scenario);
+    const { arms, movements } = geom;
+    const control = scenario.control || { type: "signal", phases: [] };
+    const isSignal = control.type === "signal";
+    const rb = geom.roundabout;
+    const phase = isSignal && state.phaseIndex != null ? (control.phases || [])[state.phaseIndex] : null;
+    const served = new Set(phase ? phase.movements.map((r) => `${r.from_approach}:${r.turn}`) : []);
+    const highlight = new Set([].concat(state.highlight || []));
+    const results = state.results;
+    const losByMove = new Map();
+    if (results) for (const m of results.movements || []) losByMove.set(`${m.from_approach}:${m.turn}`, m.los);
+    const losByArm = new Map();
+    if (results) for (const a of results.approaches || []) losByArm.set(a.approach, a.los);
+
+    // view box: arms truncated to VIEW_LEN beyond the stop line
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const grow = (pt) => { minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]); minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]); };
+    for (const a of arms) {
+      grow(onArm(a, a.stopDist + VIEW_LEN, a.kerbOffset + 2));
+      grow(onArm(a, a.stopDist + VIEW_LEN, -a.kerbOffset - 2));
+    }
+    for (const p of geom.junction.polygon) grow(p);
+    if (!arms.length) { minX = minY = -30; maxX = maxY = 30; }
+    const pad = 5;
+    const header = (isSignal && (control.phases || []).length) ? 8 : 0;
+    minX -= pad; minY -= pad; maxX += pad; maxY += pad + header;
+    if (maxX - minX < 70) { const c = (minX + maxX) / 2; minX = c - 35; maxX = c + 35; }
+    if (maxY - minY < 70) { const c = (minY + maxY) / 2; minY = c - 35; maxY = c + 35; }
+    const vbW = maxX - minX, vbH = maxY - minY;
+    svg.setAttribute("viewBox", `${r2(minX)} ${r2(-maxY)} ${r2(vbW)} ${r2(vbH)}`);
+    const names = arms.map((a) => a.id).join(", ");
+    svg.setAttribute("aria-label", `Junction layout with arms ${names}${phase ? `, showing ${phase.name || "phase " + (state.phaseIndex + 1)}` : ""}`);
+    svg.append(el("title", { text: `Junction layout: arms ${names}` }));
+    svg.append(el("defs", {},
+      el("filter", { id: `${id}-blur`, x: "-20%", y: "-20%", width: "140%", height: "140%" }, el("feGaussianBlur", { stdDeviation: 1.4 }))));
+
+    const sizeFs = Math.max(3.4, Math.min(5.2, vbW / 28));
+    const root = el("g");
+    svg.append(root);
+    root.append(el("rect", { x: minX - 5, y: -maxY - 5, width: vbW + 10, height: vbH + 10, class: "jv-ground" }));
+
+    const gKerb = el("g", { class: "jv-kerb" }), gAsph = el("g", { class: "jv-asphalt" });
+    const armRect = (a) => [onArm(a, 0, -a.kerbOffset), onArm(a, 0, a.kerbOffset), onArm(a, a.stopDist + VIEW_LEN + 8, a.kerbOffset), onArm(a, a.stopDist + VIEW_LEN + 8, -a.kerbOffset)];
+    const shapes = [];
+    for (const a of arms) shapes.push(dPath([armRect(a)[0], armRect(a)[1], armRect(a)[2], armRect(a)[3]], true));
+    if (rb) shapes.push(`M${r2(rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(-rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(rb.rOuter)} 0 Z`);
+    else shapes.push(dPath(geom.junction.polygon, true));
+    // free-left slip lanes are asphalt too
+    const slips = arms.filter((a) => a.freeLeft).map((a) => a.freeLeft.path);
+    for (const sh of shapes) {
+      gKerb.append(el("path", { d: sh, "stroke-width": 1.8, "stroke-linejoin": "round" }));
+      gAsph.append(el("path", { d: sh }));
+    }
+    for (const path of slips) {
+      const d = dPath(path.filter((_, i) => i % 2 === 0 || i === path.length - 1));
+      gKerb.append(el("path", { d, fill: "none", "stroke-width": 3.5 + 1.8, "stroke-linejoin": "round", "stroke-linecap": "butt", class: "jv-stroke-kerb" }));
+      gAsph.append(el("path", { d, fill: "none", "stroke-width": 3.5, "stroke-linejoin": "round", "stroke-linecap": "butt", class: "jv-stroke-asph" }));
+    }
+    root.append(gKerb, gAsph);
+
+    // islands: free-left triangles and roundabout centre
+    const gIsl = el("g", { class: "jv-island" });
+    for (const a of arms) {
+      if (!a.freeLeft) continue;
+      const corner = geom.junction.corners.find((c) => c.from === a.id);
+      if (!corner) continue;
+      const B = pointAt(a.freeLeft.path, 0);
+      const pts = [];
+      const kerbI = a.kerbOffset, D = a.stopDist;
+      pts.push(onArm(a, D + 40, kerbI), onArm(a, corner.T1[0] * a.u[0] + corner.T1[1] * a.u[1], kerbI));
+      const steps = 14;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps, u = 1 - t;
+        pts.push([u * u * corner.T1[0] + 2 * u * t * corner.Q[0] + t * t * corner.T2[0], u * u * corner.T1[1] + 2 * u * t * corner.Q[1] + t * t * corner.T2[1]]);
+      }
+      const aj = arms.find((x) => x.id === corner.to);
+      if (aj) pts.push(onArm(aj, aj.stopDist + 40, -aj.kerbOffset));
+      // outer edge: inner side of the slip lane
+      const slip = a.freeLeft.path;
+      const inner = [];
+      for (let i = 0; i < slip.length; i += 2) {
+        const p = pointAt(slip, i);
+        const dp = Math.hypot(p.x, p.y);
+        if (dp > 70) continue;
+        const nx = Math.sin(p.angle), ny = -Math.cos(p.angle); // right of travel
+        inner.push([p.x + nx * 1.75, p.y + ny * 1.75]);
+      }
+      void B;
+      const isl = [...pts, ...inner.reverse()];
+      gIsl.append(el("path", { d: dPath(isl, true), class: "jv-island-shape" }));
+    }
+    if (rb) {
+      for (const a of arms) {
+        const s0 = rb.rOuter + 0.8, s1 = a.stopDist + 18;
+        const L = [], R = [];
+        for (let i = 0; i <= 16; i++) {
+          const t = i / 16, ss = s0 + (s1 - s0) * t;
+          const hw = 0.35 + 1.15 * Math.pow(1 - t, 0.8) * Math.min(1, (1 - t) * 6 + 0.35) * (t < 0.04 ? 0.8 + t * 5 : 1);
+          L.push(onArm(a, ss, -hw)); R.push(onArm(a, ss, hw));
+        }
+        gIsl.append(el("path", { d: dPath([...L, ...R.reverse()], true), class: "jv-island-shape", "stroke-width": 0.35 }));
+      }
+      gIsl.append(el("circle", { cx: 0, cy: 0, r: rb.rInner, class: "jv-island-shape", "stroke-width": 0.9 }));
+      gIsl.append(el("circle", { cx: 0, cy: 0, r: Math.max(1, rb.rInner - 1.6), class: "jv-island-core" }));
+    }
+    root.append(gIsl);
+
+    // LOS tint of entry lane groups
+    if (results) {
+      const gT = el("g", { class: "jv-los" });
+      for (const a of arms) {
+        const worst = new Map();
+        for (const m of movements) {
+          if (m.from !== a.id || !m.allowed || m.gradeSeparated || m.freeLeft) continue;
+          const los = losByMove.get(m.key);
+          if (!los) continue;
+          for (const ln of m.lanes) {
+            const prev = worst.get(ln);
+            if (!prev || LOS_RANK.indexOf(los) > LOS_RANK.indexOf(prev)) worst.set(ln, los);
+          }
+        }
+        for (const [ln, los] of worst) {
+          const lane = a.entry[ln];
+          if (!lane) continue;
+          const [p0, p1] = lane.stopLine;
+          const ext = (pt, s) => [pt[0] + a.u[0] * s, pt[1] + a.u[1] * s];
+          gT.append(el("path", { d: dPath([p0, p1, ext(p1, 28), ext(p0, 28)], true), fill: losColor(los), "fill-opacity": 0.42 }));
+        }
+        const al = losByArm.get(a.id);
+        if (al && a.nEntry > 0) {
+          const c = onArm(a, a.stopDist + 25, a.kerbOffset + 3.6);
+          gT.append(el("circle", { cx: r2(c[0]), cy: r2(-c[1]), r: 2.6, fill: losColor(al), stroke: "#fff", "stroke-width": 0.35 }),
+            el("text", { x: r2(c[0]), y: r2(-c[1] + 1.35), "text-anchor": "middle", "font-size": 3.6, "font-weight": 700, fill: "#fff", class: "jv-los-letter", text: al }));
+        }
+      }
+      root.append(gT);
+    }
+
+    // road markings
+    const gM = el("g", { class: "jv-marks", fill: "none" });
+    for (const a of arms) {
+      const D = a.stopDist, end = D + VIEW_LEN + 8;
+      const m = MEDIAN_HALF, w = a.laneWidth;
+      // centre double line
+      for (const sgn of [-1, 1]) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, sgn * m), onArm(a, end, sgn * m)), class: "jv-yellow", "stroke-width": 0.22 }));
+      // lane separators
+      for (let k = 1; k < a.nEntry; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, m + k * w), onArm(a, end, m + k * w)), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      for (let k = 1; k < a.nExit; k++) gM.append(el("path", { d: lineD(onArm(a, D + 5, -(m + k * w)), onArm(a, end, -(m + k * w))), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 6" }));
+      // edge lines
+      if (a.nEntry) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, m + a.nEntry * w), onArm(a, end, m + a.nEntry * w)), class: "jv-white", "stroke-width": 0.25 }));
+      if (a.nExit) gM.append(el("path", { d: lineD(onArm(a, D + 0.2, -(m + a.nExit * w)), onArm(a, end, -(m + a.nExit * w))), class: "jv-white", "stroke-width": 0.25 }));
+      // zebra
+      gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbOffset + 0.4), onArm(a, D + 2.7, a.kerbOffset - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
+    }
+    root.append(gM);
+
+    // roundabout circulatory markings
+    if (rb) {
+      const gR = el("g", { class: "jv-marks", fill: "none" });
+      const lanes = scenario.control.circulating_lanes || 1;
+      for (let k = 1; k < lanes; k++) {
+        const r = rb.rInner + ((rb.rOuter - rb.rInner) * k) / lanes;
+        gR.append(el("circle", { cx: 0, cy: 0, r: r2(r), class: "jv-white", "stroke-width": 0.2, "stroke-dasharray": "3 4" }));
+      }
+      const rc = (rb.rInner + rb.rOuter) / 2;
+      for (let k = 0; k < 8; k++) {
+        const phi = (k * Math.PI) / 4 + Math.PI / 8;
+        const x = rc * Math.sin(phi), y = rc * Math.cos(phi);
+        // clockwise heading (cos phi, -sin phi) in world
+        const g = el("g", { transform: `translate(${r2(x)} ${r2(-y)}) rotate(${r2(rotFor(Math.cos(phi), -Math.sin(phi)))}) scale(0.7)`, class: "jv-white-fill", color: "var(--jv-mark)" }, arrowGlyph("T"));
+        gR.append(g);
+      }
+      root.append(gR);
+    }
+
+    // stop lines (or give-way lines), coloured per lane when a phase is selected
+    const laneState = new Map();
+    for (const a of arms) {
+      const st = a.entry.map(() => (phase ? "red" : "none"));
+      if (phase) {
+        for (const m of movements) {
+          if (m.from !== a.id || !m.allowed || m.gradeSeparated) continue;
+          if (m.freeLeft) continue;
+          if (served.has(m.key)) for (const ln of m.lanes) if (ln < st.length) st[ln] = "green";
+        }
+      }
+      laneState.set(a.id, st);
+    }
+    const gS = el("g", { class: "jv-stoplines", fill: "none" });
+    for (const a of arms) {
+      const st = laneState.get(a.id);
+      for (const lane of a.entry) {
+        const [p0, p1] = lane.stopLine;
+        const col = st[lane.index];
+        gS.append(el("path", { d: lineD(p0, p1), class: "jv-white", "stroke-width": rb ? 0.4 : 0.7, "stroke-dasharray": rb ? "1.2 0.9" : null }));
+        if (col === "red" || col === "green") gS.append(el("path", { d: lineD(p0, p1), stroke: SIGNAL[col], "stroke-width": 0.95, "stroke-opacity": 1, "stroke-linecap": "butt" }));
+      }
+    }
+    root.append(gS);
+
+    // lane arrows
+    const gA = el("g", { class: "jv-arrows" });
+    for (const a of arms) {
+      const kinds = a.entry.map(() => new Set());
+      for (const m of movements) {
+        if (m.from !== a.id || !m.allowed || m.gradeSeparated || m.freeLeft) continue;
+        for (const ln of m.lanes) if (kinds[ln]) kinds[ln].add(kindOf(m.turn));
+      }
+      const hx = -a.u[0], hy = -a.u[1];
+      a.entry.forEach((lane, i) => {
+        const c = onArm(a, a.stopDist + 9.5, MEDIAN_HALF + (a.nEntry - i - 0.5) * a.laneWidth);
+        for (const k of kinds[i]) {
+          gA.append(el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(hx, hy))}) scale(1.25)`, color: "var(--jv-mark)" }, arrowGlyph(k)));
+        }
+      });
+    }
+    root.append(gA);
+
+    // movement paths
+    const gP = el("g", { class: "jv-paths", fill: "none", "stroke-linecap": "round", "stroke-linejoin": "round" });
+    const arrowHead = (path, s, colour, size) => {
+      const p = pointAt(path, s);
+      const hx = Math.cos(p.angle), hy = Math.sin(p.angle);
+      const tip = [p.x + hx * size, p.y + hy * size];
+      const l = [p.x - hx * 0.3 - hy * size * 0.55, p.y - hy * 0.3 + hx * size * 0.55];
+      const r = [p.x - hx * 0.3 + hy * size * 0.55, p.y - hy * 0.3 - hx * size * 0.55];
+      return el("path", { d: dPath([tip, l, r], true), fill: colour, stroke: "none" });
+    };
+    const segment = (m, s0, s1) => {
+      const pts = [];
+      for (let s = Math.max(0, s0); s < Math.min(m.length, s1); s += 1) { const q = pointAt(m.path, s); pts.push([q.x, q.y]); }
+      const q = pointAt(m.path, Math.min(m.length, s1)); pts.push([q.x, q.y]);
+      return pts;
+    };
+    const live = movements.filter((m) => m.allowed && !m.gradeSeparated);
+    const drawPath = (m, bright) => {
+      const s0 = m.freeLeft ? m.stopS - 36 : m.stopS - 9;
+      const s1 = m.freeLeft ? m.exitS + 26 : m.exitS + 9;
+      const pts = segment(m, s0, s1);
+      const d = dPath(pts);
+      const isServed = served.has(m.key) || m.freeLeft;
+      const hl = highlight.has(m.key);
+      let colour, width, opacity;
+      if (hl) { colour = "#ffd400"; width = 0.95; opacity = 1; }
+      else if (phase) { colour = isServed ? SIGNAL.green : "#ffffff"; width = isServed ? 0.8 : 0.3; opacity = isServed ? 1 : 0.28; }
+      else { colour = TURN_COLOURS[m.turn] || "#fff"; width = 0.5; opacity = 0.82; }
+      void bright;
+      gP.append(el("path", { d, stroke: "#000", "stroke-opacity": hl || isServed || !phase ? 0.35 : 0.1, "stroke-width": width + 0.6 }));
+      gP.append(el("path", { d, stroke: colour, "stroke-opacity": opacity, "stroke-width": width }));
+      if (opacity > 0.5) gP.append(arrowHead(m.path, Math.min(m.length, s1), colour, 1.9));
+    };
+    for (const m of live) drawPath(m);
+    root.append(gP);
+
+    // flyover decks (above everything at grade)
+    const flyovers = movements.filter((m) => m.allowed && m.gradeSeparated);
+    if (flyovers.length) {
+      const gF = el("g", { class: "jv-flyover" });
+      for (const m of flyovers) {
+        const s0 = Math.max(0, m.stopS - 44), s1 = Math.min(m.length, m.exitS + 44);
+        const pts = [];
+        for (let s = s0; s < s1; s += 2) { const q = pointAt(m.path, s); pts.push([q.x, q.y]); }
+        const q = pointAt(m.path, s1); pts.push([q.x, q.y]);
+        const ramp = 22 / (s1 - s0);
+        const hw = (t) => 0.6 + 1.7 * Math.min(1, t / ramp, (1 - t) / ramp);
+        const poly = ribbon(pts, hw);
+        const shadow = poly.map(([x, y]) => [x + 2.2, y - 2.4]);
+        gF.append(el("path", { d: dPath(shadow, true), class: "jv-shadow", filter: `url(#${id}-blur)` }));
+        gF.append(el("path", { d: dPath(poly, true), class: "jv-deck" }));
+        gF.append(el("path", { d: dPath(pts), class: "jv-deck-centre", fill: "none", "stroke-width": 0.22, "stroke-dasharray": "2.5 3" }));
+        const mid = pointAt(m.path, m.stopS - 16);
+        let deg = -(mid.angle * 180) / Math.PI;
+        if (deg > 90) deg -= 180; else if (deg < -90) deg += 180;
+        gF.append(el("g", { transform: `translate(${r2(mid.x)} ${r2(-mid.y)}) rotate(${r2(deg)})` },
+          el("rect", { x: -7.2, y: -1.9, width: 14.4, height: 3.8, rx: 1.9, class: "jv-deck-pill" }),
+          el("text", { x: 0, y: 1.0, "text-anchor": "middle", "font-size": 2.7, "font-weight": 700, class: "jv-deck-label", text: "FLYOVER" })));
+        for (const sc of [s0, s1]) {
+          const e = pointAt(m.path, sc);
+          gF.append(el("circle", { cx: r2(e.x), cy: r2(-e.y), r: 1.1, class: "jv-deck-cap" }));
+        }
+        if (highlight.has(m.key)) gF.append(el("path", { d: dPath(pts), stroke: "#ffd400", "stroke-width": 0.9, fill: "none" }));
+      }
+      root.append(gF);
+    }
+
+    // signal heads and labels
+    const gL = el("g", { class: "jv-labels" });
+    for (const a of arms) {
+      if (isSignal && a.nEntry > 0) {
+        const st = laneState.get(a.id);
+        let state1 = "none";
+        if (phase) state1 = st.includes("green") ? "green" : "red";
+        const s = Math.max(a.stopDist + 6, a.kerbClear + 1.5);
+        const off = a.kerbOffset + 2.6 + (a.freeLeft ? 2 : 0);
+        const c = onArm(a, s, off);
+        const g = el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(-a.u[0], -a.u[1]))})` });
+        g.append(el("rect", { x: -1.5, y: -4.2, width: 3, height: 8.4, rx: 1.1, class: "jv-head" }));
+        [["red", -2.7], ["amber", 0], ["green", 2.7]].forEach(([colName, y]) => {
+          const lit = state1 === colName;
+          g.append(el("circle", { cx: 0, cy: y, r: 1.0, fill: SIGNAL[colName], "fill-opacity": lit ? 1 : 0.2 }));
+        });
+        gL.append(g);
+      }
+      // arm label chip
+      const c = onArm(a, a.stopDist + VIEW_LEN - 5, 0);
+      const name = (a.name || "").length > 24 ? a.name.slice(0, 23) + "…" : a.name || "";
+      const wChip = Math.max(sizeFs * 2.4, name.length * sizeFs * 0.56 + 3);
+      const hChip = name ? sizeFs * 2.5 : sizeFs * 1.7;
+      gL.append(el("rect", { x: r2(c[0] - wChip / 2), y: r2(-c[1] - hChip / 2), width: r2(wChip), height: r2(hChip), rx: 1.2, class: "jv-chip" }));
+      gL.append(el("text", { x: r2(c[0]), y: r2(-c[1] - (name ? hChip * 0.04 : -sizeFs * 0.36)), "text-anchor": "middle", "font-size": r2(sizeFs), "font-weight": 800, class: "jv-text", text: a.id }));
+      if (name) gL.append(el("text", { x: r2(c[0]), y: r2(-c[1] + hChip * 0.33), "text-anchor": "middle", "font-size": r2(sizeFs * 0.62), class: "jv-text-muted", text: name }));
+    }
+    root.append(gL);
+
+    // north arrow + scale bar + phase caption
+    const gC = el("g", { class: "jv-chrome" });
+    const nx = minX + 8, ny = -maxY + 10;
+    gC.append(el("circle", { cx: nx, cy: ny, r: 5.2, class: "jv-chip" }),
+      el("path", { d: `M${nx} ${ny - 4} L${nx + 2} ${ny + 2.4} L${nx} ${ny + 1.1} L${nx - 2} ${ny + 2.4} Z`, class: "jv-north" }),
+      el("text", { x: nx, y: ny - 5.9, "text-anchor": "middle", "font-size": 3.2, "font-weight": 800, class: "jv-text", text: "N" }));
+    const bx = minX + 5, by = -minY - 5;
+    gC.append(el("rect", { x: bx - 1.6, y: by - 6.3, width: 24.5, height: 8.6, rx: 1.2, class: "jv-chip", opacity: 0.85 }),
+      el("path", { d: `M${bx} ${by} L${bx} ${by - 1.6} L${bx + 20} ${by - 1.6} L${bx + 20} ${by}`, class: "jv-scale", fill: "none", "stroke-width": 0.5 }),
+      el("path", { d: `M${bx + 10} ${by - 1.6} L${bx + 10} ${by}`, class: "jv-scale", "stroke-width": 0.4 }),
+      el("text", { x: bx + 10, y: by - 2.7, "text-anchor": "middle", "font-size": 2.9, class: "jv-text-muted", text: "20 m" }));
+    if (phase) {
+      const label = `Phase ${state.phaseIndex + 1}/${control.phases.length}${phase.name ? ": " + phase.name : ""}`;
+      const lw = Math.min(vbW - 24, label.length * 2.3 + 6);
+      gC.append(el("rect", { x: r2((minX + maxX) / 2 - lw / 2), y: -maxY + 2.2, width: r2(lw), height: 6.4, rx: 3.2, class: "jv-chip" }),
+        el("text", { x: r2((minX + maxX) / 2), y: -maxY + 6.6, "text-anchor": "middle", "font-size": 3.6, "font-weight": 700, class: "jv-text", text: label }));
+    }
+    if (results) {
+      const txt = "Lane tint = level of service";
+      const tw = txt.length * 1.75 + 4;
+      gC.append(el("rect", { x: r2(maxX - tw - 2), y: r2(-minY - 8.6), width: r2(tw), height: 6.4, rx: 3.2, class: "jv-chip", opacity: 0.92 }),
+        el("text", { x: r2(maxX - tw / 2 - 2), y: r2(-minY - 4.2), "text-anchor": "middle", "font-size": 3.1, class: "jv-text-muted", text: txt }));
+    }
+    root.append(gC);
+  }
+
+  draw();
+  container.replaceChildren(svg);
+  return {
+    svg,
+    geometry: () => geom,
+    update(next = {}) { state = { ...state, ...next }; draw(); },
+  };
+}
+
+export { ARM_LENGTH };
