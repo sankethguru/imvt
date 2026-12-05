@@ -51,7 +51,14 @@ jobs:
             else
               echo "creating annotated tag $tag at $sha"
               git tag -a "$tag" "$sha" -m "IMVT v$version"
-              git push origin "refs/tags/$tag"
+              if ! git push origin "refs/tags/$tag"; then
+                # GitHub refuses tags on old commits whose workflow files differ from today's unless the token
+                # has the `workflows` permission, which GITHUB_TOKEN can't have. Backfill is best-effort.
+                if [[ $latest == true ]]; then return 1; fi
+                echo "::warning::could not create $tag at $sha (GitHub blocks it for this token); create it by hand if wanted"
+                git tag -d "$tag" >/dev/null
+                return 0
+              fi
             fi
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "release $tag already exists; skipping"
@@ -70,6 +77,14 @@ jobs:
             rm -f -- "$notes"
           }
 
+          # The version this commit declares.
+          current=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' imvt/__init__.py | head -n 1)
+          if [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::cannot read __version__ from imvt/__init__.py"
+            exit 1
+          fi
+          publish "$current" "$RELEASE_SHA" true
+
           # One-off backfill for the first releases: the commit that introduced each version string.
           # It is idempotent. Delete this loop once every release exists.
           for minor in 1 2 3 4 5; do
@@ -81,11 +96,3 @@ jobs:
             fi
             publish "$version" "$sha" false
           done
-
-          # The version this commit declares.
-          current=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' imvt/__init__.py | head -n 1)
-          if [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::cannot read __version__ from imvt/__init__.py"
-            exit 1
-          fi
-          publish "$current" "$RELEASE_SHA" true
