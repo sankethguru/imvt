@@ -539,7 +539,7 @@ def test_curved_arm_shape_follows_the_way():
     sc = osm.extract_junction(load("curved_arm"), LAT0, LON0)
     n = by_id(sc)["N"]
     # bend node 50 m out (north), arm end 70 m further on at bearing 60
-    assert n.shape == pytest.approx([(0.0, 50.0), (60.62, 85.0)], abs=0.5)
+    assert [c for p in n.shape for c in p] == pytest.approx([0.0, 50.0, 60.62, 85.0], abs=0.5)
     assert osm._polyline_length([(0.0, 0.0), *n.shape]) == pytest.approx(120.0, abs=1.0)
     assert len(n.shape) <= 12
     # bearing_deg is the direction of the first segment
