@@ -20,6 +20,11 @@ It is built for Indian mixed traffic and left-hand driving.
 
 ## Quick start
 
+```sh
+git clone https://github.com/sankethguru/imvt.git
+cd imvt
+```
+
 ### Docker
 
 ```sh

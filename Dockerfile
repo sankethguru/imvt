@@ -13,7 +13,7 @@ FROM ${PYTHON_IMAGE} AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY imvt ./imvt
-RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels --root-user-action=ignore .
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # ---- base: slim Python shared by both variants -----------------------------------
 FROM ${PYTHON_IMAGE} AS base
