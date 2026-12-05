@@ -60,6 +60,15 @@ class Approach(BaseModel):
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
     length_m: float = Field(default=120, ge=40, le=400, description="Drawn/simulated arm length")
+    attach_offset_m: tuple[float, float] = Field(
+        default=(0.0, 0.0),
+        description="Where this road joins the junction, in local metres (x east, y north) from the junction centre",
+    )
+    role: Literal["main", "service"] = "main"
+    service_of: str | None = Field(default=None, description="For a service road: id of the main road it runs beside")
+    flyover: bool = Field(
+        default=False, description="Main road's through traffic is grade-separated (flyover or underpass)"
+    )
     shape: list[tuple[float, float]] = Field(
         default_factory=list,
         max_length=20,
@@ -142,7 +151,14 @@ class Scenario(BaseModel):
             for r in p.movements:
                 if r.from_approach not in idset:
                     raise ValueError(f"phase references unknown approach {r.from_approach!r}")
+        if len(ids) > 12:
+            raise ValueError("a junction can have at most 12 roads")
         for a in self.approaches:
+            if a.role == "service" and a.service_of is not None and a.service_of not in idset:
+                raise ValueError(f"service road {a.id} refers to unknown road {a.service_of!r}")
+            ox, oy = a.attach_offset_m
+            if abs(ox) > 150 or abs(oy) > 150:
+                raise ValueError(f"approach {a.id}: joining point is more than 150 m from the junction centre")
             for x, y in a.shape:
                 if abs(x) > 500 or abs(y) > 500:
                     raise ValueError(f"approach {a.id}: shape point ({x}, {y}) is more than 500 m from the junction")
