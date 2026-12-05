@@ -79,6 +79,7 @@ export function pruneAndFixPhases(scenario) {
  * that no phase serves (the engine rejects these). Free-left lefts and flyover
  * movements bypass the signal and are exempt. Empty for non-signal control.
  */
+const isGradeSep = (scenario, m) => !!m.grade_separated || (m.turn === "through" && scenario.approaches.some((a) => a.id === m.from_approach && a.flyover));
 export function unservedMovements(scenario) {
   if (!scenario || scenario.control?.type !== "signal") return [];
   const served = new Set();
@@ -87,7 +88,7 @@ export function unservedMovements(scenario) {
   }
   const free = new Set((scenario.approaches || []).filter((a) => a.free_left).map((a) => a.id));
   return (scenario.movements || [])
-    .filter((m) => m.allowed && m.volume_vph > 0 && !m.grade_separated && !(m.turn === "left" && free.has(m.from_approach)))
+    .filter((m) => m.allowed && m.volume_vph > 0 && !isGradeSep(scenario, m) && !(m.turn === "left" && free.has(m.from_approach)))
     .filter((m) => !served.has(moveKey(m.from_approach, m.turn)))
     .map((m) => ({ from_approach: m.from_approach, turn: m.turn }));
 }
@@ -187,18 +188,20 @@ export function parseLatLon(text) {
   return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
 }
 
-/** Accept an exported {baseline, proposed} file or a bare scenario. Throws Error if invalid. */
+/** Accept an exported {baseline, proposed} file or a bare scenario. `proposed` may be null or missing (single-design export):
+ * it is then null in the result. Throws Error if invalid. */
 export function normalizeImport(obj) {
   if (!obj || typeof obj !== "object") throw new Error("File is not a JSON object.");
   const base = obj.baseline ?? (Array.isArray(obj.approaches) ? obj : null);
   if (!base || !Array.isArray(base.approaches)) throw new Error("No baseline scenario with approaches found.");
-  const prop = obj.proposed && Array.isArray(obj.proposed.approaches) ? obj.proposed : cloneScenario(base);
+  const prop = obj.proposed && Array.isArray(obj.proposed.approaches) ? obj.proposed : null;
   for (const s of [base, prop]) {
+    if (!s) continue;
     s.movements = Array.isArray(s.movements) ? s.movements : [];
     s.control = s.control || { type: "signal", phases: [] };
     s.control.phases = Array.isArray(s.control.phases) ? s.control.phases : [];
   }
-  return { baseline: cloneScenario(base), proposed: cloneScenario(prop) };
+  return { baseline: cloneScenario(base), proposed: prop ? cloneScenario(prop) : null };
 }
 
 /** Join baseline and proposed movement results for the comparison table. */

@@ -9,10 +9,16 @@ limitations are listed in the docstring of :func:`extract_junction`.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import math
 import os
 import re
+import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
@@ -20,7 +26,22 @@ from imvt import __version__
 from imvt.engine.geometry import destination
 from imvt.models import Approach, Control, ControlType, Movement, MovementRef, Scenario, SignalPhase
 
-OVERPASS_URL = os.environ.get("IMVT_OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Public Overpass instances tried in order. Only well-known, documented public endpoints are listed here; set
+# IMVT_OVERPASS_URL (comma-separated) to use others, e.g. your own server.
+DEFAULT_OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+BACKOFF_S = (0.5, 1.0, 2.0)  # waits before the 2nd, 3rd and 4th try on one server
+OVERALL_TIMEOUT_S = 45.0  # budget for one fetch across all servers and retries
+REQUEST_TIMEOUT_S = 25.0
+MAP_SERVER_UNAVAILABLE_MSG = (
+    "The OpenStreetMap servers are busy or unreachable right now. "
+    "Try again in a moment, or start from a blank junction."
+)
+CACHE_TTL_S = 7 * 24 * 3600.0
+CACHE_MAX_BYTES = 200 * 1024 * 1024
+CACHE_KEY_DECIMALS = 4  # about 11 m
 
 EARTH_RADIUS_M = 6371000.0
 _M_PER_DEG_LAT = math.pi * EARTH_RADIUS_M / 180.0
@@ -34,7 +55,16 @@ SHAPE_MAX_POINTS = 12
 SHAPE_BEARING_TOL_DEG = 15.0  # a first segment further off the arm bearing than this is re-anchored
 SHAPE_ALIGN_M = 15.0  # distance out along bearing_deg of the point that re-anchors the first segment
 SHAPE_ALIGN_MERGE_M = 5.0  # a simplified point this close to the anchor is dropped
-CLUSTER_MAX_FROM_SEED_M = 60.0
+CLUSTER_MAX_FROM_SEED_M = 180.0  # adaptive clustering stops growing this far from the seed
+ATTACH_OFFSET_MIN_M = 10.0  # a mouth closer than this to the centroid gets no attach_offset_m
+ATTACH_OFFSET_MAX_M = 150.0  # Approach.attach_offset_m limit
+MAX_ROADS = 12
+FLYOVER_BEARING_TOL_DEG = 25.0
+SERVICE_MIN_GAP_M = 8.0  # a parallel road this far (laterally) from a flyover-marked road is a service road
+SERVICE_MAX_GAP_M = 40.0
+JUNCTION_FETCH_MIN_RADIUS_M = 200  # /api/junction fetches at least this far so big junctions are complete
+NEARBY_ROADS_RADIUS_M = 200
+FALLBACK_MAX_ARMS = 4
 MAX_SELECT_DISTANCE_M = 80.0
 MERGE_BEARING_DEG = 25.0
 LANE_WIDTH_M = 3.5  # OSM rarely tags lane width; matches Approach.lane_width_m default
@@ -209,7 +239,9 @@ def _arm_shape(paths: list[list[tuple[float, float]]]) -> list[tuple[float, floa
     return shape
 
 
-def _align_first_segment(shape: list[tuple[float, float]], bearing: float) -> list[tuple[float, float]]:
+def _align_first_segment(
+    shape: list[tuple[float, float]], bearing: float, origin: tuple[float, float] = (0.0, 0.0)
+) -> list[tuple[float, float]]:
     """Re-anchor a curved shape so its first segment runs along ``bearing``.
 
     Prepends a point SHAPE_ALIGN_M out along ``bearing``; the next simplified point is dropped if it lies
@@ -218,7 +250,7 @@ def _align_first_segment(shape: list[tuple[float, float]], bearing: float) -> li
     end are never removed.
     """
     b = math.radians(bearing)
-    anchor = (round(SHAPE_ALIGN_M * math.sin(b), 2), round(SHAPE_ALIGN_M * math.cos(b), 2))
+    anchor = (round(origin[0] + SHAPE_ALIGN_M * math.sin(b), 2), round(origin[1] + SHAPE_ALIGN_M * math.cos(b), 2))
     rest = list(shape)
     if rest and math.dist(rest[0], anchor) <= SHAPE_ALIGN_MERGE_M and len(rest) > 1:
         rest = rest[1:]
@@ -229,9 +261,9 @@ def _align_first_segment(shape: list[tuple[float, float]], bearing: float) -> li
     return out
 
 
-def _shape_bearing(shape: list[tuple[float, float]]) -> float:
-    """Bearing (degrees clockwise from north) of the first segment, from the junction centre."""
-    x, y = shape[0]
+def _shape_bearing(shape: list[tuple[float, float]], origin: tuple[float, float] = (0.0, 0.0)) -> float:
+    """Bearing (degrees clockwise from north) of the first segment, from the arm's mouth (default: the centre)."""
+    x, y = shape[0][0] - origin[0], shape[0][1] - origin[1]
     return math.degrees(math.atan2(x, y)) % 360.0
 
 
@@ -265,17 +297,184 @@ def overpass_query(lat: float, lon: float, radius_m: int = 120) -> str:
     )
 
 
-async def fetch_osm(lat: float, lon: float, radius_m: int = 120, client: httpx.AsyncClient | None = None) -> dict:
-    """POST the query to Overpass and return the decoded JSON. httpx errors propagate."""
+class MapServerUnavailable(Exception):
+    """Every Overpass server failed (or the overall time budget ran out). The message is user-friendly."""
+
+
+def overpass_urls() -> list[str]:
+    """Servers to try, in order: ``IMVT_OVERPASS_URL`` (comma-separated) or the built-in public list."""
+    raw = os.environ.get("IMVT_OVERPASS_URL", "")
+    urls = [u.strip() for u in raw.split(",") if u.strip()]
+    return urls or list(DEFAULT_OVERPASS_URLS)
+
+
+OVERPASS_URL = overpass_urls()[0]  # first server at import time; kept for backwards compatibility
+
+_sleep = asyncio.sleep  # indirection so tests can run the backoff without waiting
+_monotonic = time.monotonic
+
+
+class OverpassCache:
+    """On-disk cache of Overpass responses.
+
+    One JSON file per query, named from the rounded lat/lon and radius. Entries older than ``ttl_s`` are
+    ignored (the age is stored in the file). Reads touch the file's mtime and, after each write, the oldest
+    files by mtime are removed until the directory is within ``max_bytes`` (least recently used first).
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        ttl_s: float = CACHE_TTL_S,
+        max_bytes: int = CACHE_MAX_BYTES,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.root = Path(root)
+        self.ttl_s = ttl_s
+        self.max_bytes = max_bytes
+        self.clock = clock
+
+    @staticmethod
+    def key(lat: float, lon: float, radius_m: int) -> str:
+        d = CACHE_KEY_DECIMALS
+        return f"osm_{round(lat, d):.{d}f}_{round(lon, d):.{d}f}_{int(radius_m)}.json"
+
+    def path(self, lat: float, lon: float, radius_m: int) -> Path:
+        return self.root / self.key(lat, lon, radius_m)
+
+    def get(self, lat: float, lon: float, radius_m: int) -> dict | None:
+        path = self.path(lat, lon, radius_m)
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if self.clock() - float(doc["fetched_at"]) > self.ttl_s:
+                path.unlink(missing_ok=True)
+                return None
+            data = doc["data"]
+            os.utime(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def put(self, lat: float, lon: float, radius_m: int, data: dict) -> None:
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.root, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"fetched_at": self.clock(), "data": data}, fh, separators=(",", ":"))
+            os.replace(tmp, self.path(lat, lon, radius_m))
+            self.prune()
+        except OSError:
+            pass  # a cache that cannot be written is simply skipped
+
+    def prune(self) -> None:
+        """Delete least recently used entries until the directory fits ``max_bytes``."""
+        entries = []
+        for p in self.root.glob("osm_*.json"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, p))
+        total = sum(size for _, size, _ in entries)
+        for _, size, p in sorted(entries, key=lambda e: e[0]):
+            if total <= self.max_bytes:
+                break
+            try:
+                p.unlink()
+            except OSError:
+                continue
+            total -= size
+
+
+def default_cache() -> OverpassCache | None:
+    """Cache from ``IMVT_CACHE_DIR`` (default ``~/.cache/imvt``); ``off`` disables it."""
+    raw = os.environ.get("IMVT_CACHE_DIR", "").strip()
+    if raw.lower() == "off":
+        return None
+    return OverpassCache(Path(raw).expanduser() if raw else Path.home() / ".cache" / "imvt")
+
+
+def _retryable_status(code: int) -> bool:
+    return code == 429 or code >= 500
+
+
+async def _query_server(
+    http: httpx.AsyncClient, url: str, query: str, headers: dict, deadline: float
+) -> dict | None:
+    """Query one server with retries. Returns the JSON, or None to move on to the next server."""
+    for attempt in range(len(BACKOFF_S) + 1):
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            return None
+        retry = False
+        try:
+            resp = await http.post(
+                url, data={"data": query}, headers=headers, timeout=min(REQUEST_TIMEOUT_S, remaining)
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if not isinstance(data, dict):
+                    return None
+                remark = str(data.get("remark", ""))
+                if "runtime error" in remark and not data.get("elements"):
+                    retry = True  # the server gave up on the query (load or timeout)
+                else:
+                    return data
+            else:
+                retry = _retryable_status(resp.status_code)
+        except httpx.TimeoutException:
+            retry = True
+        except (httpx.HTTPError, ValueError):
+            return None  # connection failure or a body that is not JSON: another server may do better
+        if not retry or attempt >= len(BACKOFF_S):
+            return None
+        wait = BACKOFF_S[attempt]
+        if deadline - _monotonic() <= wait:
+            return None
+        await _sleep(wait)
+    return None
+
+
+async def fetch_osm(
+    lat: float,
+    lon: float,
+    radius_m: int = 120,
+    client: httpx.AsyncClient | None = None,
+    cache: OverpassCache | None | bool = True,
+    urls: list[str] | None = None,
+    overall_timeout_s: float = OVERALL_TIMEOUT_S,
+) -> dict:
+    """Overpass JSON for the area, from the disk cache or the first server that answers.
+
+    Each server gets up to four tries (waits of 0.5, 1 and 2 s after a 429, a 5xx or a timeout), then the
+    next server is tried. The whole fetch is limited to ``overall_timeout_s``. Raises
+    :class:`MapServerUnavailable` with a friendly message when nothing answers. ``cache=True`` uses
+    :func:`default_cache`, ``False``/``None`` skips the cache, or pass an :class:`OverpassCache`.
+    """
+    store = default_cache() if cache is True else (cache or None)
+    if store is not None:
+        hit = store.get(lat, lon, radius_m)
+        if hit is not None:
+            return hit
     query = overpass_query(lat, lon, radius_m)
     headers = {"User-Agent": f"IMVT/{__version__}"}
-    if client is not None:
-        resp = await client.post(OVERPASS_URL, data={"data": query}, headers=headers, timeout=30)
-    else:
-        async with httpx.AsyncClient(timeout=30, headers=headers) as own:
-            resp = await own.post(OVERPASS_URL, data={"data": query}, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    deadline = _monotonic() + overall_timeout_s
+    data: dict | None = None
+    own = client is None
+    http = client if client is not None else httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S, headers=headers)
+    try:
+        for url in urls or overpass_urls():
+            data = await _query_server(http, url, query, headers, deadline)
+            if data is not None:
+                break
+    finally:
+        if own:
+            await http.aclose()
+    if data is None:
+        raise MapServerUnavailable(MAP_SERVER_UNAVAILABLE_MSG)
+    if store is not None:
+        store.put(lat, lon, radius_m, data)
+    return data
 
 
 # --------------------------------------------------------------------------- tag handling
@@ -363,7 +562,13 @@ class _Arm:
     target: tuple[float, float] | None = None
     divider_tag: str = ""
     median_m: float = 0.0
-    paths: list[list[tuple[float, float]]] = field(default_factory=list)  # local metres, origin first
+    paths: list[list[tuple[float, float]]] = field(default_factory=list)  # local metres, mouth first
+    mouth: tuple[float, float] = (0.0, 0.0)  # where the way leaves the cluster, local metres from the centroid
+    role: str = "main"
+    side: int = 0  # service roads: -1 / +1 for the side of the flyover axis they lie on
+    lateral: float | None = None  # signed distance (m) of the arm's far point from the nearest flyover axis
+    corridor: int = -1  # index of the flyover corridor the arm runs along, -1 for none
+    flyover: bool = False
 
 
 @dataclass
@@ -435,7 +640,7 @@ def _median_for_group(group: list[_Arm], bearing: float, centre: tuple[float, fl
     return 0.0
 
 
-def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> list[_Arm]:
+def _group_by_bearing(arms: list[_Arm]) -> list[list[_Arm]]:
     arms = sorted(arms, key=lambda a: a.bearing)
     groups: list[list[_Arm]] = []
     for arm in arms:
@@ -448,11 +653,23 @@ def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> l
         last = _circular_mean([a.bearing for a in groups[-1]])
         if _angle_diff(first, last) <= MERGE_BEARING_DEG:
             groups[0] = groups.pop() + groups[0]
+    return groups
+
+
+def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> list[_Arm]:
+    """Merge ways leaving the cluster in nearly the same direction into one arm.
+
+    Main roads and service roads (and service roads on opposite sides of a flyover axis) never merge.
+    """
+    groups: list[list[_Arm]] = []
+    for key in sorted({(a.role, a.side) for a in arms}):
+        groups.extend(_group_by_bearing([a for a in arms if (a.role, a.side) == key]))
     merged = []
     for g in groups:
         best = min(g, key=lambda a: (a.rank, not a.name, a.name))
         named = best.name or next((a.name for a in g if a.name), "")
         bearing = _circular_mean([a.bearing for a in g])
+        laterals = [a.lateral for a in g if a.lateral is not None]
         merged.append(
             _Arm(
                 bearing=bearing,
@@ -463,6 +680,11 @@ def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> l
                 highway=best.highway,
                 median_m=_median_for_group(g, bearing, centre),
                 paths=[p for a in g for p in a.paths],
+                mouth=(sum(a.mouth[0] for a in g) / len(g), sum(a.mouth[1] for a in g) / len(g)),
+                role=g[0].role,
+                side=g[0].side,
+                lateral=sum(laterals) / len(laterals) if laterals else None,
+                corridor=g[0].corridor,
             )
         )
     return sorted(merged, key=lambda a: a.bearing)
@@ -500,7 +722,7 @@ def _parse_network(osm: dict) -> _Network:
 
 
 def _grow_cluster(net: _Network, seed: int) -> set[int]:
-    """Candidates within 30 m of any member, chained, at most 60 m from the seed."""
+    """Adaptive cluster: grow while candidates keep appearing within 30 m of a member, up to 180 m from the seed."""
     coords = net.coords
     cluster = {seed}
     queue = [seed]
@@ -515,6 +737,133 @@ def _grow_cluster(net: _Network, seed: int) -> set[int]:
                 cluster.add(n)
                 queue.append(n)
     return cluster
+
+
+def _signed_layer(tags: dict) -> int:
+    m = re.search(r"-?\d+", str(tags.get("layer", "")))
+    return int(m.group()) if m else 0
+
+
+def _is_grade_separated_way(tags: dict) -> bool:
+    """A way tagged ``bridge``, ``tunnel`` (not ``no``) or with ``layer`` other than 0."""
+    for key in ("bridge", "tunnel"):
+        if str(tags.get(key, "no")).strip().lower() not in ("", "no", "false", "0"):
+            return True
+    return _signed_layer(tags) != 0
+
+
+def _nearest_on_polyline(
+    pts: list[tuple[float, float]], p: tuple[float, float] = (0.0, 0.0)
+) -> tuple[float, tuple[float, float], float]:
+    """(distance, nearest point, bearing of that segment) from ``p`` to a polyline in local metres."""
+    best = (math.inf, pts[0], 0.0)
+    for a, b in zip(pts, pts[1:], strict=False):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        seg2 = dx * dx + dy * dy
+        t = 0.0 if seg2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / seg2))
+        q = (a[0] + t * dx, a[1] + t * dy)
+        d = math.dist(p, q)
+        if d < best[0]:
+            best = (d, q, math.degrees(math.atan2(dx, dy)) % 360.0)
+    return best
+
+
+@dataclass
+class _Corridor:
+    """A through road that passes over/under the cluster: a direction and the flyover axis lines (point, bearing)."""
+
+    bearing: float
+    lines: list[tuple[tuple[float, float], float]] = field(default_factory=list)
+
+
+def _lateral(point: tuple[float, float], line: tuple[tuple[float, float], float]) -> float:
+    """Signed distance (m) of ``point`` from an axis line; positive to the right of its bearing."""
+    (px, py), brg = line
+    b = math.radians(brg)
+    return (point[0] - px) * math.cos(b) - (point[1] - py) * math.sin(b)
+
+
+def _parallel(a: float, b: float, tol: float = FLYOVER_BEARING_TOL_DEG) -> bool:
+    d = _angle_diff(a, b)
+    return min(d, 180.0 - d) <= tol
+
+
+def _flyover_corridors(net: _Network, cluster: set[int], c_lat: float, c_lon: float) -> list[_Corridor]:
+    """Bridge/tunnel/layer ways that cross the cluster without sharing a node with it, grouped by direction."""
+    coords = net.coords
+    extent = max(haversine_m(c_lat, c_lon, *coords[n]) for n in cluster)
+    reach = max(40.0, extent + 15.0)
+    corridors: list[_Corridor] = []
+    for ids, tags in net.ways:
+        if cluster.intersection(ids) or not _is_grade_separated_way(tags):
+            continue
+        if tags.get("junction") in ("roundabout", "circular"):
+            continue
+        pts = [_local_xy(*coords[n], c_lat, c_lon) for n in ids]
+        dist, point, brg = _nearest_on_polyline(pts)
+        if dist > reach:
+            continue
+        for c in corridors:
+            if _parallel(c.bearing, brg):
+                c.lines.append((point, brg))
+                break
+        else:
+            corridors.append(_Corridor(bearing=brg, lines=[(point, brg)]))
+    return corridors
+
+
+def _classify_service_arms(raw: list[_Arm], corridors: list[_Corridor]) -> None:
+    """Mark parallel roads 8-40 m beside a flyover road as service roads (in place).
+
+    The road must have a main arm (within 8 m of a flyover axis) at the same end; otherwise a wide divided
+    road would be mistaken for service roads.
+    """
+    for arm in raw:
+        if arm.target is None:
+            continue
+        for ci, c in enumerate(corridors):
+            if not _parallel(c.bearing, arm.bearing):
+                continue
+            far = arm.paths[0][-1] if arm.paths and arm.paths[0] else arm.mouth
+            lats = [_lateral(far, line) for line in c.lines]
+            arm.lateral = min(lats, key=abs)
+            arm.corridor = ci
+            break
+    ends: dict[tuple[int, int], list[_Arm]] = {}
+    for arm in raw:
+        if arm.corridor >= 0:
+            end = 0 if _angle_diff(arm.bearing, corridors[arm.corridor].bearing) <= 90.0 else 1
+            ends.setdefault((arm.corridor, end), []).append(arm)
+    for group in ends.values():
+        if not any(abs(a.lateral or 0.0) < SERVICE_MIN_GAP_M for a in group):
+            continue
+        for a in group:
+            gap = abs(a.lateral or 0.0)
+            if SERVICE_MIN_GAP_M <= gap <= SERVICE_MAX_GAP_M:
+                a.role = "service"
+                a.side = 1 if (a.lateral or 0.0) > 0 else -1
+
+
+def _limit_arms(arms: list[_Arm], limit: int = MAX_ROADS) -> list[_Arm]:
+    """Keep at most ``limit`` roads: drop the least important by highway class (then fewer lanes, service first)."""
+    if len(arms) <= limit:
+        return arms
+    ranked = sorted(arms, key=lambda a: (a.rank, a.role == "service", -(a.inbound + a.outbound)))
+    keep = {id(a) for a in ranked[:limit]}
+    return [a for a in arms if id(a) in keep]
+
+
+def _service_parents(arms: list[_Arm]) -> list[int | None]:
+    """For each arm, the index of the main road a service road runs beside (None for main roads)."""
+    out: list[int | None] = []
+    mains = [i for i, a in enumerate(arms) if a.role == "main"]
+    for a in arms:
+        if a.role != "service":
+            out.append(None)
+            continue
+        near = [i for i in mains if _angle_diff(arms[i].bearing, a.bearing) <= FLYOVER_BEARING_TOL_DEG]
+        out.append(min(near, key=lambda i: _angle_diff(arms[i].bearing, a.bearing)) if near else None)
+    return out
 
 
 def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
@@ -553,7 +902,11 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                     continue
                 out_l, in_l = (fwd, bwd) if step == 1 else (bwd, fwd)
                 reach_pts = _walk_path(ids, coords, cluster, i, step, SHAPE_LENGTH_M)
-                path = [(0.0, 0.0)] + [_local_xy(la, lo, c_lat, c_lon) for la, lo in reach_pts]
+                mouth = _local_xy(o_lat, o_lon, c_lat, c_lon)
+                if math.hypot(*mouth) <= ATTACH_OFFSET_MIN_M:
+                    path = [(0.0, 0.0)] + [_local_xy(la, lo, c_lat, c_lon) for la, lo in reach_pts]
+                else:
+                    path = [mouth] + [_local_xy(la, lo, c_lat, c_lon) for la, lo in reach_pts[1:]]
                 raw.append(
                     _Arm(
                         bearing=bearing_deg(o_lat, o_lon, *target),
@@ -566,23 +919,39 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                         target=target,
                         divider_tag=divider_tag,
                         paths=[path],
+                        mouth=mouth,
                     )
                 )
 
-    arms = _merge_arms(raw, (c_lat, c_lon))
+    corridors = _flyover_corridors(net, cluster, c_lat, c_lon)
+    if corridors:
+        _classify_service_arms(raw, corridors)
+    arms = _limit_arms(_merge_arms(raw, (c_lat, c_lon)))
     if len(arms) < 3:
         raise LookupError("no junction found near this location")
+    for arm in arms:
+        arm.flyover = arm.role == "main" and any(_parallel(c.bearing, arm.bearing) for c in corridors)
+    parents = _service_parents(arms)
+    ids = _unique_ids([a.bearing for a in arms])
 
     approaches = []
-    for arm, aid in zip(arms, _unique_ids([a.bearing for a in arms]), strict=True):
+    for idx, (arm, aid) in enumerate(zip(arms, ids, strict=True)):
+        mouth = arm.mouth
+        offset = (0.0, 0.0)
+        if math.hypot(*mouth) > ATTACH_OFFSET_MIN_M:
+            scale = min(1.0, ATTACH_OFFSET_MAX_M / math.hypot(*mouth))
+            mouth = (mouth[0] * scale, mouth[1] * scale)
+            offset = (round(mouth[0], 1), round(mouth[1], 1))
+            mouth = offset
         shape = _arm_shape(arm.paths)
         bearing = arm.bearing
         if shape:
             # the first segment must run along bearing_deg (turn assignment uses it); a curve that
             # disagrees by more than the tolerance is re-anchored 15 m out on the arm bearing
-            if _angle_diff(_shape_bearing(shape), arm.bearing) > SHAPE_BEARING_TOL_DEG:
-                shape = _align_first_segment(shape, arm.bearing)
-            bearing = _shape_bearing(shape)
+            if _angle_diff(_shape_bearing(shape, mouth), arm.bearing) > SHAPE_BEARING_TOL_DEG:
+                shape = _align_first_segment(shape, arm.bearing, mouth)
+            bearing = _shape_bearing(shape, mouth)
+        parent = parents[idx]
         approaches.append(
             Approach(
                 id=aid,
@@ -593,6 +962,10 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                 exit_only=arm.inbound == 0,
                 median_m=round(arm.median_m, 1),
                 shape=shape,
+                attach_offset_m=offset,
+                role="service" if arm.role == "service" and parent is not None else "main",
+                service_of=ids[parent] if parent is not None else None,
+                flyover=arm.flyover,
             )
         )
     lane_vph = {ap.id: _lane_vph(arm.highway) for ap, arm in zip(approaches, arms, strict=True)}
@@ -603,10 +976,11 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
         approaches,
         lat=c_lat,
         lon=c_lon,
-        junction_name=_junction_name(arms),
+        junction_name=_junction_name([a for a in arms if a.role == "main"] or arms),
         lane_vph=lane_vph,
         control_type="signal" if has_signals else "uncontrolled",
     )
+    _apply_flyover_movements(sc)
     if ring_nodes:
         radius = sum(haversine_m(c_lat, c_lon, *coords[n]) for n in ring_nodes) / len(ring_nodes)
         control = Control(type="roundabout", inscribed_diameter_m=min(200.0, max(10.0, round(2 * radius, 1))))
@@ -616,14 +990,31 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
     return sc
 
 
+def _apply_flyover_movements(sc: Scenario) -> None:
+    """Keep movements in step with ``Approach.flyover``: the through movement is grade-separated, and when a
+    service road runs beside the flyover road its at-grade left and right turns are disallowed (the service road
+    carries them)."""
+    with_service = {a.service_of for a in sc.approaches if a.role == "service" and a.service_of}
+    flyovers = {a.id for a in sc.approaches if a.flyover}
+    for m in sc.movements:
+        if m.from_approach not in flyovers:
+            continue
+        if m.turn == "through":
+            m.grade_separated = True
+        elif m.from_approach in with_service:
+            m.allowed = False
+            m.volume_vph = 0.0
+
+
 def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
     """Build a Scenario from Overpass JSON for the junction nearest ``(lat, lon)``.
 
     Raises ``LookupError`` if no node with three or more drivable arms exists
     or the nearest one is more than 80 m from the point.
 
-    Candidates within 30 m of any cluster member (chained, at most 60 m from
-    the nearest candidate, the "seed") form one junction. Arm bearing is the
+    Candidates within 30 m of any cluster member form one junction; the cluster keeps growing while new
+    candidates appear, up to 180 m from the nearest candidate (the "seed"), so interchanges with service roads
+    are one junction. Arm bearing is the
     direction from the cluster node where the way leaves the junction to the
     point ~50 m along that way (or the way's end), which limits lateral error
     on divided roads and kinked approaches. If a roundabout way touches the
@@ -649,8 +1040,17 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
     disagrees with the arm bearing by more than 15 degrees, the shape is
     re-anchored with a point 15 m out on the arm bearing, so the curve is kept.
 
+    Big junctions: an arm whose mouth is more than 10 m from the centroid gets ``attach_offset_m`` (the shape
+    stays in centre-relative metres and starts after the mouth). A way tagged ``bridge``, ``tunnel`` or a
+    ``layer`` other than 0 that crosses the cluster without sharing a node sets ``flyover`` on the main arms
+    whose bearing matches it (25 degrees); the through movement of those arms is marked grade-separated. A road
+    8-40 m to the side of a flyover road, running parallel to it, becomes ``role="service"`` with ``service_of``
+    (when the flyover road has a service road, its at-grade left and right movements are disallowed). At most
+    12 roads are kept, dropping the least important highway classes first.
+
     Known limitations: roundabout ring ways are not turned into arms (only
-    their spokes are); ``service`` roads are ignored; turn lanes, restrictions
+    their spokes are); ``highway=service`` ways are ignored (parallel roads of a drivable class are what
+    becomes a service road); turn lanes, restrictions
     and slip lanes are not read; lane counts for odd two-way totals are
     rounded up per direction; the arm bearing is still measured to the point
     about 50 m along the way; median widths assume 3.5 m lanes.
@@ -704,6 +1104,88 @@ def list_junctions(
         )
     found.sort(key=lambda c: c.distance_m)
     return found[:limit]
+
+
+def _way_points(net: _Network, ids: list[int]) -> list[tuple[float, float]]:
+    return [net.coords[n] for n in ids]
+
+
+def nearby_roads(osm: dict, lat: float, lon: float, radius_m: float = NEARBY_ROADS_RADIUS_M) -> dict:
+    """Drivable ways within ``radius_m`` of the point as a GeoJSON FeatureCollection of LineStrings.
+
+    Properties: ``id``, ``name``, ``highway`` class, ``oneway`` (bool), ``bridge``, ``tunnel`` (bool flags) and
+    ``layer`` (int). Coordinates are ``[lon, lat]``.
+    """
+    net = _parse_network(osm)
+    features = []
+    for ids, tags in net.ways:
+        pts = [_local_xy(*net.coords[n], lat, lon) for n in ids]
+        if _nearest_on_polyline(pts)[0] > radius_m:
+            continue
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "name": str(tags.get("name") or tags.get("ref") or ""),
+                    "highway": tags["highway"],
+                    "oneway": _oneway(tags) != 0,
+                    "bridge": str(tags.get("bridge", "no")).lower() not in ("", "no", "false", "0"),
+                    "tunnel": str(tags.get("tunnel", "no")).lower() not in ("", "no", "false", "0"),
+                    "layer": _signed_layer(tags),
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[round(lo, 7), round(la, 7)] for la, lo in _way_points(net, ids)],
+                },
+            }
+        )
+    return {"type": "FeatureCollection", "features": features}
+
+
+def fallback_scenario(osm: dict, lat: float, lon: float) -> Scenario:
+    """A template junction at the pin for when none was found.
+
+    Roads follow the bearings of the nearest drivable ways (up to 4 arms: two distinct directions, both
+    ways along each), with their names, lane counts and class-based estimated volumes. With no drivable way
+    nearby it is the blank 4-arm template at the pin.
+    """
+    net = _parse_network(osm)
+    scored = []
+    for ids, tags in net.ways:
+        pts = [_local_xy(*net.coords[n], lat, lon) for n in ids]
+        dist, _, brg = _nearest_on_polyline(pts)
+        scored.append((dist, ids, tags, brg))
+    scored.sort(key=lambda t: t[0])
+    axes: list[tuple[float, dict]] = []
+    for dist, _, tags, brg in scored:
+        if dist > MAX_SELECT_DISTANCE_M * 2 or len(axes) >= FALLBACK_MAX_ARMS // 2:
+            break
+        if all(not _parallel(a, brg) for a, _ in axes):
+            axes.append((brg % 180.0, tags))
+    if not axes:
+        sc = blank_junction(4)
+        return sc.model_copy(update={"lat": lat, "lon": lon})
+    bearings: list[float] = []
+    arm_tags: list[dict] = []
+    for brg, tags in axes:
+        for b in (brg, (brg + 180.0) % 360.0):
+            bearings.append(round(b, 1) % 360.0)
+            arm_tags.append(tags)
+    order = sorted(range(len(bearings)), key=lambda i: bearings[i])
+    bearings = [bearings[i] for i in order]
+    arm_tags = [arm_tags[i] for i in order]
+    approaches = []
+    for aid, b, tags in zip(_unique_ids(bearings), bearings, arm_tags, strict=True):
+        fwd, bwd = _directional_lanes(tags, 0)
+        lanes = max(1, min(8, max(fwd, bwd)))
+        name = str(tags.get("name") or tags.get("ref") or "")
+        approaches.append(Approach(id=aid, name=name, bearing_deg=b, lanes=lanes, exit_lanes=lanes))
+    lane_vph = {ap.id: _lane_vph(t["highway"]) for ap, t in zip(approaches, arm_tags, strict=True)}
+    names = []
+    for ap in approaches:
+        if ap.name and ap.name not in names:
+            names.append(ap.name)
+    return default_scenario(approaches, lat=lat, lon=lon, junction_name=" × ".join(names[:2]), lane_vph=lane_vph)
 
 
 def _walk_path(

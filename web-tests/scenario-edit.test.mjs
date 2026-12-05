@@ -133,7 +133,7 @@ test("setMedian, setLength, setFreeLeft, setArmName", () => {
   ok(f);
   assert.ok(f.approaches[1].free_left);
   assert.equal(unservedMovements(f).length, 0);
-  assert.equal(E.setArmName(s, "N", "Hosur Rd").approaches[0].name, "Hosur Rd");
+  assert.equal(E.setArmName(s, "N", "Main Street").approaches[0].name, "Main Street");
 });
 
 test("setOneWay: entry only / exit only / both", () => {

@@ -347,3 +347,38 @@ def test_dispatcher_unknown_engine():
     with pytest.raises(ValueError):
         engine.evaluate(make(), engine="bogus")  # type: ignore[arg-type]
     assert engine.evaluate(make()).engine == "analytic"
+
+
+# ---------------------------------------------------------------- v0.5 flyover semantics
+def test_flyover_approach_through_is_grade_separated_like_the_flag():
+    vols = {("N", "through"): 900, ("S", "through"): 300}
+    flagged = make(vols=vols)
+    next(m for m in flagged.movements if (m.from_approach, m.turn) == ("N", "through")).grade_separated = True
+    viaroad = make(vols=vols)
+    next(a for a in viaroad.approaches if a.id == "N").flyover = True
+    a, b = analytic.evaluate(flagged), analytic.evaluate(viaroad)
+    g = mv(b, "N", "through")
+    assert g.grade_separated and g.delay_s == 5 and g.capacity_pcu == 3600 and g.los == "A"
+    assert b.avg_delay_s == pytest.approx(a.avg_delay_s)
+
+
+def test_flyover_road_with_service_roads_routes_turns_to_service_road():
+    apps = [
+        Approach(id="N", bearing_deg=0, flyover=True),
+        Approach(id="S", bearing_deg=180, flyover=True),
+        Approach(id="E", bearing_deg=90),
+        Approach(id="W", bearing_deg=270),
+        Approach(
+            id="Nw", bearing_deg=0, role="service", service_of="N", lanes=1, exit_lanes=1, attach_offset_m=(-11, 0)
+        ),
+    ]
+    movs = [
+        Movement(from_approach="W", turn="left", volume_vph=300),
+        Movement(from_approach="N", turn="through", volume_vph=500),
+    ]
+    sc = Scenario(approaches=apps, movements=movs, control=Control(type="uncontrolled"), vehicle_mix=CARS,
+                  pcu_factors={"car": 1.0})
+    res = analytic.evaluate(sc)
+    assert mv(res, "W", "left").to_approach == "Nw"
+    thr = mv(res, "N", "through")
+    assert thr.to_approach == "S" and thr.grade_separated

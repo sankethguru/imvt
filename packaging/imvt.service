@@ -16,6 +16,9 @@ RestartSec=3
 DynamicUser=yes
 # Writable state directory: /var/lib/imvt (system) or $XDG_STATE_HOME/imvt (user).
 StateDirectory=imvt
+# Overpass response cache: /var/cache/imvt (system) or ~/.cache/imvt (user).
+CacheDirectory=imvt
+Environment=IMVT_CACHE_DIR=%C/imvt
 WorkingDirectory=%S/imvt
 UMask=0027
 

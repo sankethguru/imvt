@@ -6,9 +6,9 @@ dependencies. The existing UI is in `imvt/web/` (vanilla ES modules, no build st
 
 | View | File(s) | Reference |
 |---|---|---|
-| **Junction view**: lane-level top-down drawing | `js/geom.js` (pure), `js/junction-view.js` (SVG) | Rongchang St image: lanes, stop lines, signal heads, movement paths |
-| **Flow diagram**: traffic-engineering flow sheet | `js/flow-diagram.js` (SVG) | Arcot Road sheet: approach boxes with `PCU (veh)`, movement ribbons, `V/C`, `LOS` per approach |
-| **Live simulation**: animated vehicles | `js/sim.js` (pure engine), `js/sim-view.js` (canvas) | SimCrowds / smartmicro videos: vehicles queue at red, discharge on green |
+| **Junction view**: lane-level top-down drawing | `js/geom.js` (pure), `js/junction-view.js` (SVG) | Lanes, stop lines, signal heads, movement paths |
+| **Flow diagram**: traffic-engineering flow sheet | `js/flow-diagram.js` (SVG) | Approach boxes with `PCU (veh)`, movement ribbons, `V/C`, `LOS` per approach |
+| **Live simulation**: animated vehicles | `js/sim.js` (pure engine), `js/sim-view.js` (canvas) | Vehicles queue at red, discharge on green |
 
 Pure modules (`geom.js`, `sim.js`) must not touch the DOM and must run under Node (`node --test`).
 
@@ -57,7 +57,7 @@ If `results` given, tint each entry lane-group by its movement LOS. Uses CSS var
 
 ## `js/flow-diagram.js` (owner: Agent F)
 `renderFlowDiagram(container, scenario, results = null, { title } = {}) → { svg, toSVGString(), toPNGBlob(scale=2) }`
-Engineering flow sheet in the style of the Arcot Road reference: plain white sheet (also legible in dark mode, keep white
+Engineering flow sheet in the style of a standard traffic-count flow sheet: plain white sheet (also legible in dark mode, keep white
 background like a drawing), arms at their real bearings, a box per approach showing inbound total `PCU` with `(veh)` below,
 a box per exit with outbound totals; ribbons for each movement from approach to destination exit, width ∝ PCU (min 1.5 px,
 max ~28 px), keeping left-hand-traffic sides; small volume label on each ribbon; per-approach `V/C = x.xx` / `LOS = X` label

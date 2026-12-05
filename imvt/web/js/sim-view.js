@@ -27,7 +27,7 @@
  *      play(), pause(), setSpeed(x), reset(seed), setDemand(x), setTwoWheelerShare(f), onTick(fn)->off }
  */
 import { createSim, VEHICLE_TYPES, laneMarkingAlpha } from "./sim.js";
-import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect } from "./draw-roads.js";
+import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot } from "./draw-roads.js";
 
 const DT = 0.1;
 
@@ -211,8 +211,8 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     // per-approach queue bars
     c.font = "600 11px system-ui,sans-serif";
     for (const a of geometry.arms) {
-      const d = Math.min(R - 9, (a.stopDist || 12) + 45);
-      const px = toX(a.u[0] * d + a.p[0] * (a.kerbOffset + 5)), py = toY(a.u[1] * d + a.p[1] * (a.kerbOffset + 5));
+      const [cx, cy] = chipSpot(geometry, a, 45, 5);
+      const px = toX(cx), py = toY(cy);
       const qn = (st.perApproach[a.id] || { queue: 0 }).queue;
       const bw = 44;
       const x = Math.max(4, Math.min(W - bw - 28, px - bw / 2)), y = Math.max(40, Math.min(H - 22, py));

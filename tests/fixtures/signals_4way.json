@@ -57,7 +57,7 @@
       ],
       "tags": {
         "highway": "primary",
-        "name": "MG Road",
+        "name": "Main Street",
         "lanes": "4"
       }
     },
@@ -71,7 +71,7 @@
       ],
       "tags": {
         "highway": "secondary",
-        "name": "Brigade Road",
+        "name": "Cross Road A",
         "lanes": "4"
       }
     },

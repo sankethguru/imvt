@@ -71,7 +71,7 @@ def test_google_plus_encoded_space_in_parameter() -> None:
 
 def test_google_place_pin_preferred_over_viewport() -> None:
     url = (
-        "https://www.google.com/maps/place/Cubbon+Park/@12.90,77.50,17z/"
+        "https://www.google.com/maps/place/Central+Park/@12.90,77.50,17z/"
         "data=!3m1!4b1!4m6!3m5!1s0x0:0x0!8m2!3d12.9510!4d77.6100"
     )
     _assert_at(url, 12.951, 77.61)
@@ -106,7 +106,7 @@ def test_apple_q_parameter_percent_encoded() -> None:
 
 def test_apple_address_without_coordinates_is_rejected() -> None:
     with pytest.raises(ValueError):
-        parse_location("https://maps.apple.com/?address=Cubbon+Park%2C+Bangalore")
+        parse_location("https://maps.apple.com/?address=Central+Park%2C+Springfield")
 
 
 # --- invalid input ---------------------------------------------------------
@@ -118,7 +118,7 @@ def test_apple_address_without_coordinates_is_rejected() -> None:
         "",
         "hello world",
         "lat 12.97 lon 77.59",
-        "https://www.google.com/maps?q=Bangalore",
+        "https://www.google.com/maps?q=Springfield",
         "95, 10",
         "10, 200",
         "https://www.google.com/maps/@91.0,10.0,17z",
@@ -162,7 +162,7 @@ def test_is_short_link_false(text: str) -> None:
 
 # --- resolve_short_link ----------------------------------------------------
 
-_FINAL = "https://www.google.com/maps/place/Cubbon+Park/@12.9716,77.5946,17z"
+_FINAL = "https://www.google.com/maps/place/Central+Park/@12.9716,77.5946,17z"
 
 
 def _redirect_handler(request: httpx.Request) -> httpx.Response:

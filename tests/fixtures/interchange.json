@@ -1,0 +1,692 @@
+{
+ "version": 0.6,
+ "generator": "synthetic interchange: two flyovers, service roads both sides",
+ "elements": [
+  {
+   "type": "node",
+   "id": 1,
+   "lat": 9.998651,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 2,
+   "lat": 9.9993705,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 3,
+   "lat": 9.9995953,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 4,
+   "lat": 9.9998201,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 5,
+   "lat": 10.0,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 6,
+   "lat": 10.0001799,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 7,
+   "lat": 10.0004047,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 8,
+   "lat": 10.0006295,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 9,
+   "lat": 10.001349,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 10,
+   "lat": 10.0,
+   "lon": 19.9986302
+  },
+  {
+   "type": "node",
+   "id": 11,
+   "lat": 10.0,
+   "lon": 19.9993608
+  },
+  {
+   "type": "node",
+   "id": 12,
+   "lat": 10.0,
+   "lon": 19.9995891
+  },
+  {
+   "type": "node",
+   "id": 13,
+   "lat": 10.0,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 14,
+   "lat": 10.0,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 15,
+   "lat": 10.0,
+   "lon": 20.0004109
+  },
+  {
+   "type": "node",
+   "id": 16,
+   "lat": 10.0,
+   "lon": 20.0006392
+  },
+  {
+   "type": "node",
+   "id": 17,
+   "lat": 10.0,
+   "lon": 20.0013698
+  },
+  {
+   "type": "node",
+   "id": 18,
+   "lat": 9.998651,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 19,
+   "lat": 9.9993705,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 20,
+   "lat": 9.9995953,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 21,
+   "lat": 9.9998201,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 22,
+   "lat": 10.0001799,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 23,
+   "lat": 10.0004047,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 24,
+   "lat": 10.0006295,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 25,
+   "lat": 10.001349,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 26,
+   "lat": 9.998651,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 27,
+   "lat": 9.9993705,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 28,
+   "lat": 9.9995953,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 29,
+   "lat": 9.9998201,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 30,
+   "lat": 10.0001799,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 31,
+   "lat": 10.0004047,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 32,
+   "lat": 10.0006295,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 33,
+   "lat": 10.001349,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 34,
+   "lat": 9.9998201,
+   "lon": 19.9986302
+  },
+  {
+   "type": "node",
+   "id": 35,
+   "lat": 9.9998201,
+   "lon": 19.9993608
+  },
+  {
+   "type": "node",
+   "id": 36,
+   "lat": 9.9998201,
+   "lon": 19.9995891
+  },
+  {
+   "type": "node",
+   "id": 37,
+   "lat": 9.9998201,
+   "lon": 20.0004109
+  },
+  {
+   "type": "node",
+   "id": 38,
+   "lat": 9.9998201,
+   "lon": 20.0006392
+  },
+  {
+   "type": "node",
+   "id": 39,
+   "lat": 9.9998201,
+   "lon": 20.0013698
+  },
+  {
+   "type": "node",
+   "id": 40,
+   "lat": 10.0001799,
+   "lon": 19.9986302
+  },
+  {
+   "type": "node",
+   "id": 41,
+   "lat": 10.0001799,
+   "lon": 19.9993608
+  },
+  {
+   "type": "node",
+   "id": 42,
+   "lat": 10.0001799,
+   "lon": 19.9995891
+  },
+  {
+   "type": "node",
+   "id": 43,
+   "lat": 10.0001799,
+   "lon": 20.0004109
+  },
+  {
+   "type": "node",
+   "id": 44,
+   "lat": 10.0001799,
+   "lon": 20.0006392
+  },
+  {
+   "type": "node",
+   "id": 45,
+   "lat": 10.0001799,
+   "lon": 20.0013698
+  },
+  {
+   "type": "node",
+   "id": 46,
+   "lat": 9.9993255,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 47,
+   "lat": 9.9997752,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 48,
+   "lat": 10.0002248,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 49,
+   "lat": 10.0006745,
+   "lon": 20.0
+  },
+  {
+   "type": "node",
+   "id": 50,
+   "lat": 10.0,
+   "lon": 19.9993151
+  },
+  {
+   "type": "node",
+   "id": 51,
+   "lat": 10.0,
+   "lon": 19.9997717
+  },
+  {
+   "type": "node",
+   "id": 52,
+   "lat": 10.0,
+   "lon": 20.0002283
+  },
+  {
+   "type": "node",
+   "id": 53,
+   "lat": 10.0,
+   "lon": 20.0006849
+  },
+  {
+   "type": "node",
+   "id": 54,
+   "lat": 9.9994514,
+   "lon": 19.9994521
+  },
+  {
+   "type": "node",
+   "id": 55,
+   "lat": 9.9998111,
+   "lon": 19.9998174
+  },
+  {
+   "type": "node",
+   "id": 56,
+   "lat": 10.0001709,
+   "lon": 20.0001826
+  },
+  {
+   "type": "node",
+   "id": 57,
+   "lat": 10.0005306,
+   "lon": 20.0005479
+  },
+  {
+   "type": "way",
+   "id": 1001,
+   "nodes": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Arterial 1",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1002,
+   "nodes": [
+    10,
+    11,
+    12,
+    13,
+    5,
+    14,
+    15,
+    16,
+    17
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Arterial 2",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1003,
+   "nodes": [
+    18,
+    19,
+    20,
+    21,
+    13,
+    22,
+    23,
+    24,
+    25
+   ],
+   "tags": {
+    "highway": "tertiary",
+    "name": "Service Road 1"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1004,
+   "nodes": [
+    26,
+    27,
+    28,
+    29,
+    14,
+    30,
+    31,
+    32,
+    33
+   ],
+   "tags": {
+    "highway": "tertiary",
+    "name": "Service Road 2",
+    "oneway": "yes"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1005,
+   "nodes": [
+    34,
+    35,
+    36,
+    21,
+    4,
+    29,
+    37,
+    38,
+    39
+   ],
+   "tags": {
+    "highway": "tertiary",
+    "name": "Service Road 3"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1006,
+   "nodes": [
+    40,
+    41,
+    42,
+    22,
+    6,
+    30,
+    43,
+    44,
+    45
+   ],
+   "tags": {
+    "highway": "tertiary",
+    "name": "Service Road 4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1007,
+   "nodes": [
+    2,
+    19
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1008,
+   "nodes": [
+    11,
+    35
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1009,
+   "nodes": [
+    2,
+    27
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1010,
+   "nodes": [
+    11,
+    41
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1011,
+   "nodes": [
+    3,
+    20
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1012,
+   "nodes": [
+    12,
+    36
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1013,
+   "nodes": [
+    3,
+    28
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1014,
+   "nodes": [
+    12,
+    42
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1015,
+   "nodes": [
+    7,
+    23
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1016,
+   "nodes": [
+    15,
+    37
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1017,
+   "nodes": [
+    7,
+    31
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1018,
+   "nodes": [
+    15,
+    43
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1019,
+   "nodes": [
+    8,
+    24
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1020,
+   "nodes": [
+    16,
+    38
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1021,
+   "nodes": [
+    8,
+    32
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1022,
+   "nodes": [
+    16,
+    44
+   ],
+   "tags": {
+    "highway": "tertiary"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1023,
+   "nodes": [
+    46,
+    47,
+    48,
+    49
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Arterial 1",
+    "bridge": "yes",
+    "layer": "1",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1024,
+   "nodes": [
+    50,
+    51,
+    52,
+    53
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Arterial 2",
+    "bridge": "yes",
+    "layer": "1",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 1025,
+   "nodes": [
+    54,
+    55,
+    56,
+    57
+   ],
+   "tags": {
+    "highway": "secondary",
+    "name": "Diagonal Link",
+    "bridge": "yes",
+    "layer": "1",
+    "oneway": "yes"
+   }
+  }
+ ]
+}

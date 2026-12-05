@@ -2,14 +2,17 @@
 // (the input is never mutated). When an edit is not allowed the *same* object is returned, so callers can
 // detect a rejected edit with `next === prev`.
 import { cloneScenario, compassLabel, unservedMovements, moveKey } from "./logic.js";
-import { destination } from "./geom.js";
-import { bearingOfXY, snapAngle } from "./geo.js";
+import { destination, buildGeometry, armPoint } from "./geom.js";
+import { bearingOfXY, snapAngle, toLatLon, toXY } from "./geo.js";
 
 export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 400] };
 export const DEFAULT_ARM = { lanes: 2, exit_lanes: 2, lane_width_m: 3.5, length_m: 120, median_m: 0 };
 export const MAX_SHAPE_POINTS = 20;  // mirrors imvt/models.py Approach.shape
 export const SHAPE_LIMIT_M = 500;
 export const MIN_SHAPE_RADIUS_M = 4; // first breakpoint must be at least this far from the centre
+export const MAX_ROADS = 12;         // mirrors the validator in imvt/models.py
+export const MAX_OFFSET_M = 150;     // attach_offset_m limit
+export const SERVICE_GAP_M = 3;      // separator strip between a main road's kerb and its service road's kerb
 export const MIN_ARM_GAP_DEG = 15;   // arms closer than this overlap visually
 export const EST_VPH_PER_LANE = 450; // secondary-class default (matches the backend)
 const SPLIT = { left: 0.2, through: 0.6, right: 0.2 };
@@ -37,6 +40,16 @@ export function uniqueArmId(bearing, taken) {
 }
 
 const armOf = (s, id) => s.approaches.find((a) => a.id === id);
+const round2 = (v) => Math.round(v * 100) / 100;
+const round4 = (v) => Math.round(v * 1e4) / 1e4;
+const offOf = (arm) => (arm && Array.isArray(arm.attach_offset_m) ? [arm.attach_offset_m[0] || 0, arm.attach_offset_m[1] || 0] : [0, 0]);
+/** Bearing with 4 decimals (keeps road ends fixed when roads are re-aimed). */
+const normBearing4 = (deg) => { let b = round4(mod360(Number(deg) || 0)); if (b >= 360) b = 0; return b; };
+const isService = (a) => a && a.role === "service";
+/** Service roads that run beside the main road `id`. */
+export const serviceRoadsOf = (s, id) => s.approaches.filter((a) => isService(a) && a.service_of === id);
+/** The main road and its service roads (they are edited and rotated together). */
+const groupIds = (s, id) => { const a = armOf(s, id); const main = a && isService(a) ? a.service_of : id; return [main, ...serviceRoadsOf(s, main).map((x) => x.id)]; };
 export const getOneWay = (arm) => (arm.exit_only || arm.lanes === 0 ? "exit" : arm.exit_lanes === 0 ? "entry" : "both");
 
 /** Estimated volume (veh/h) for each available turn of an arm with `lanes` entry lanes: 450/lane, split 60/20/20 renormalised. */
@@ -89,7 +102,9 @@ function ensureServed(s) {
     return;
   }
   for (const u of unservedMovements(s)) {
-    const host = phases.find((p) => p.movements.some((r) => r.from_approach === u.from_approach));
+    const own = armOf(s, u.from_approach);
+    const host = phases.find((p) => p.movements.some((r) => r.from_approach === u.from_approach))
+      || (isService(own) && phases.find((p) => p.movements.some((r) => r.from_approach === own.service_of)));
     if (host) host.movements.push({ from_approach: u.from_approach, turn: u.turn });
     else phases.push({ name: `${u.from_approach} approach`, green_s: 30, movements: [{ from_approach: u.from_approach, turn: u.turn }] });
   }
@@ -103,11 +118,13 @@ function finish(s) {
 
 /** Check bearings of the other arms keep at least MIN_ARM_GAP_DEG from `bearing`. */
 export function bearingFree(s, bearing, exceptId = null) {
-  return s.approaches.every((a) => a.id === exceptId || angGap(a.bearing_deg, bearing) >= MIN_ARM_GAP_DEG);
+  const skip = new Set(exceptId ? groupIds(s, exceptId) : []);
+  return s.approaches.every((a) => skip.has(a.id) || angGap(a.bearing_deg, bearing) >= MIN_ARM_GAP_DEG);
 }
 
 /** Add a road at `bearing` (deg). opts: { length_m, name, lanes, exit_lanes }. New arms get a compass id. */
 export function addArm(scenario, bearing, opts = {}) {
+  if (scenario.approaches.length >= MAX_ROADS) return scenario;
   const b = normBearing(bearing);
   if (!bearingFree(scenario, b)) return scenario;
   const s = cloneScenario(scenario);
@@ -117,21 +134,32 @@ export function addArm(scenario, bearing, opts = {}) {
     lanes: opts.lanes ?? DEFAULT_ARM.lanes, exit_lanes: opts.exit_lanes ?? DEFAULT_ARM.exit_lanes,
     lane_width_m: DEFAULT_ARM.lane_width_m, free_left: false, exit_only: false, median_m: 0,
     length_m: clamp(Math.round(opts.length_m ?? DEFAULT_ARM.length_m), ...LIMITS.length), shape: [],
+    attach_offset_m: [0, 0], role: "main", service_of: null, flyover: false,
   });
   return finish(s);
 }
 
-/** Delete a road with its movements and phase refs. Needs >= 3 arms (a junction keeps >= 2). */
-export function deleteArm(scenario, id) {
-  if (!armOf(scenario, id) || scenario.approaches.length <= 2) return scenario;
+/**
+ * Delete a road with its movements and phase refs. A junction keeps >= 2 roads.
+ * Deleting a main road that has service roads: opts.services = true deletes them too; false keeps them as ordinary roads.
+ * Deleting a service road just removes it (the main road keeps its flyover).
+ */
+export function deleteArm(scenario, id, opts = {}) {
+  const arm = armOf(scenario, id);
+  if (!arm) return scenario;
+  const gone = new Set([id]);
+  if (!isService(arm) && opts.services) for (const x of serviceRoadsOf(scenario, id)) gone.add(x.id);
+  if (scenario.approaches.length - gone.size < 2) return scenario;
   const s = cloneScenario(scenario);
-  s.approaches = s.approaches.filter((a) => a.id !== id);
-  s.movements = s.movements.filter((m) => m.from_approach !== id);
+  s.approaches = s.approaches.filter((a) => !gone.has(a.id));
+  for (const a of s.approaches) if (isService(a) && !s.approaches.some((m) => m.id === a.service_of)) { a.role = "main"; a.service_of = null; }
+  s.movements = s.movements.filter((m) => !gone.has(m.from_approach));
   prunePhases(s);
+  if (isService(arm)) applyFlyoverRules(s, arm.service_of);
   return finish(s);
 }
 
-/** Set an arm's bearing (and optionally its drawn length). Ids stay stable. Rejected when too close to another arm. */
+/** Set an arm's bearing (and optionally its drawn length). Ids stay stable. Rejected when too close to another arm. A main road's service roads turn with it. */
 export function setArmBearing(scenario, id, bearing, length_m) {
   const arm = armOf(scenario, id);
   if (!arm) return scenario;
@@ -142,12 +170,16 @@ export function setArmBearing(scenario, id, bearing, length_m) {
   if (b === arm.bearing_deg && len === arm.length_m) return scenario;
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
+  const delta = b - arm.bearing_deg;
   if (curved) { // rotate the whole breakpoint chain with the road
-    const d = ((b - arm.bearing_deg) * Math.PI) / 180, c = Math.cos(d), sn = Math.sin(d);
+    const d = (delta * Math.PI) / 180, c = Math.cos(d), sn = Math.sin(d);
     a.shape = arm.shape.map(([x, y]) => [round1(x * c + y * sn), round1(-x * sn + y * c)]);
   }
   a.bearing_deg = b;
   a.length_m = len;
+  if (!isService(arm) && delta !== 0) {
+    for (const sv of serviceRoadsOf(s, id)) rotateArm(sv, delta);
+  }
   return finish(s);
 }
 
@@ -159,6 +191,7 @@ export function setLength(scenario, id, length_m) {
   if (len === arm.length_m) return scenario;
   const s = cloneScenario(scenario);
   armOf(s, id).length_m = len;
+  for (const sv of serviceRoadsOf(s, id)) if (!(sv.shape && sv.shape.length)) sv.length_m = len;
   return s;
 }
 
@@ -251,8 +284,8 @@ const clampPt = (p) => [round1(clamp(p[0], -SHAPE_LIMIT_M, SHAPE_LIMIT_M)), roun
 
 /** End of a straight arm in local metres (stop line distance + length). */
 export function straightEnd(arm, stopDist = 12) {
-  const b = (arm.bearing_deg * Math.PI) / 180, r = stopDist + (arm.length_m || DEFAULT_ARM.length_m);
-  return [round1(Math.sin(b) * r), round1(Math.cos(b) * r)];
+  const b = (arm.bearing_deg * Math.PI) / 180, r = stopDist + (arm.length_m || DEFAULT_ARM.length_m), o = offOf(arm);
+  return [round1(o[0] + Math.sin(b) * r), round1(o[1] + Math.cos(b) * r)];
 }
 /** The breakpoints to edit: the shape, or the single end point of a straight arm. */
 export function shapePoints(arm, stopDist = 12) {
@@ -261,24 +294,44 @@ export function shapePoints(arm, stopDist = 12) {
 export const isCurved = (arm) => !!(arm && arm.shape && arm.shape.length > 0);
 
 /** Keep length_m ~ the length of the chain beyond the stop line; bearing_deg = direction of the first segment (snapped to 5 deg unless free). */
-function finishShape(s, a, { snap, stopDist = 12 }) {
+function finishShape(s, a, { snap, stopDist = 12, followServices = true }) {
   if (a.shape.length) {
     let bdeg = null;
+    const o = offOf(a);
     if (snap) {
-      const p = a.shape[0], r = Math.hypot(p[0], p[1]);
-      bdeg = snapAngle(bearingOfXY(p[0], p[1]), 5);
+      const p = a.shape[0], dx = p[0] - o[0], dy = p[1] - o[1], r = Math.hypot(dx, dy);
+      bdeg = snapAngle(bearingOfXY(dx, dy), 5);
       const b = bdeg * Math.PI / 180;
-      a.shape[0] = [round1(Math.sin(b) * r), round1(Math.cos(b) * r)];
+      a.shape[0] = [round1(o[0] + Math.sin(b) * r), round1(o[1] + Math.cos(b) * r)];
     }
-    a.bearing_deg = bdeg != null ? normBearing(bdeg) : normBearing(bearingOfXY(a.shape[0][0], a.shape[0][1]));
-    a.length_m = clamp(Math.round(polyLen([[0, 0], ...a.shape]) - stopDist), ...LIMITS.length);
+    a.bearing_deg = bdeg != null ? normBearing(bdeg) : normBearing(bearingOfXY(a.shape[0][0] - o[0], a.shape[0][1] - o[1]));
+    a.length_m = clamp(Math.round(polyLen([o, ...a.shape]) - stopDist), ...LIMITS.length);
   }
+  if (followServices !== false) syncServices(s, a.id);
   return finish(s);
 }
+/** Make the service roads of main road `id` copy its shape and bearing, keeping each one's lateral offset. Mutates `s`. */
+function syncServices(s, id) {
+  const main = armOf(s, id);
+  if (!main || isService(main)) return;
+  const mo = offOf(main), br = (main.bearing_deg * Math.PI) / 180, p = [Math.cos(br), -Math.sin(br)];
+  for (const sv of serviceRoadsOf(s, id)) {
+    const so = offOf(sv);
+    const lat = (so[0] - mo[0]) * p[0] + (so[1] - mo[1]) * p[1];
+    if (main.shape && main.shape.length) {
+      sv.shape = shiftChain(main.shape, mo, lat);
+      const q = sv.shape[0];
+      sv.bearing_deg = normBearing4(bearingOfXY(q[0] - so[0], q[1] - so[1]));
+      sv.length_m = clamp(Math.round(polyLen([so, ...sv.shape]) - 12), ...LIMITS.length);
+    } else { sv.shape = []; sv.bearing_deg = main.bearing_deg; sv.length_m = main.length_m; }
+  }
+}
+
 const shapeOk = (scenario, id, shape) => {
   if (shape.length > MAX_SHAPE_POINTS) return false;
-  if (shape.length && Math.hypot(shape[0][0], shape[0][1]) < MIN_SHAPE_RADIUS_M) return false;
-  if (shape.length && !bearingFree(scenario, normBearing(bearingOfXY(shape[0][0], shape[0][1])), id)) return false;
+  const o = offOf(armOf(scenario, id));
+  if (shape.length && Math.hypot(shape[0][0] - o[0], shape[0][1] - o[1]) < MIN_SHAPE_RADIUS_M) return false;
+  if (shape.length && !bearingFree(scenario, normBearing(bearingOfXY(shape[0][0] - o[0], shape[0][1] - o[1])), id)) return false;
   return true;
 };
 
@@ -293,7 +346,7 @@ export function insertShapePoint(scenario, id, index, pt, opts = {}) {
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
   a.shape = pts;
-  return finishShape(s, a, { snap: i === 0 && !opts.free, stopDist: opts.stopDist });
+  return finishShape(s, a, { snap: i === 0 && !opts.free, stopDist: opts.stopDist, followServices: opts.followServices });
 }
 
 /** Move breakpoint `index` to `pt`. Moving the first one syncs bearing_deg (snapped to 5 deg unless opts.free). Moving the last moves only the end. */
@@ -307,7 +360,7 @@ export function moveShapePoint(scenario, id, index, pt, opts = {}) {
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
   a.shape = pts;
-  const next = finishShape(s, a, { snap: index === 0 && !opts.free, stopDist: opts.stopDist });
+  const next = finishShape(s, a, { snap: index === 0 && !opts.free, stopDist: opts.stopDist, followServices: opts.followServices });
   return JSON.stringify(next.approaches) === JSON.stringify(scenario.approaches) ? scenario : next;
 }
 
@@ -322,7 +375,7 @@ export function deleteShapePoint(scenario, id, index, opts = {}) {
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
   a.shape = pts;
-  return finishShape(s, a, { snap: false, stopDist: opts.stopDist });
+  return finishShape(s, a, { snap: false, stopDist: opts.stopDist, followServices: opts.followServices });
 }
 
 /** Clear the shape: the road runs straight along its bearing. Length keeps the current end distance. */
@@ -332,8 +385,10 @@ export function straighten(scenario, id, opts = {}) {
   const s = cloneScenario(scenario);
   const a = armOf(s, id);
   const last = arm.shape[arm.shape.length - 1];
-  a.length_m = clamp(Math.round(Math.hypot(last[0], last[1]) - (opts.stopDist ?? 12)), ...LIMITS.length);
+  const o = offOf(arm);
+  a.length_m = clamp(Math.round(Math.hypot(last[0] - o[0], last[1] - o[1]) - (opts.stopDist ?? 12)), ...LIMITS.length);
   a.shape = [];
+  if (opts.followServices !== false) syncServices(s, id);
   return finish(s);
 }
 
@@ -361,11 +416,183 @@ export function setJunctionPosition(scenario, lat, lon) {
   return s;
 }
 
+/* ---------- v0.5: joining points, moving and rotating the junction, flyovers, service roads ---------- */
+
+/** Rotate one road (an object inside a cloned scenario) clockwise by `delta` degrees about the junction centre: bearing, breakpoints and joining point. Mutates `a`. */
+function rotateArm(a, delta) {
+  const d = (delta * Math.PI) / 180, c = Math.cos(d), sn = Math.sin(d);
+  const rot = ([x, y]) => [round2(x * c + y * sn), round2(-x * sn + y * c)];
+  a.bearing_deg = normBearing4(a.bearing_deg + delta);
+  if (a.shape && a.shape.length) a.shape = a.shape.map(rot);
+  if (a.attach_offset_m) a.attach_offset_m = rot(a.attach_offset_m);
+}
+
+/** Rotate the whole junction (every road, its breakpoints and joining point) clockwise by `deltaDeg` about the centre. */
+export function rotateAll(scenario, deltaDeg) {
+  const d = Number(deltaDeg);
+  if (!Number.isFinite(d) || Math.abs(d) < 1e-9) return scenario;
+  const s = cloneScenario(scenario);
+  for (const a of s.approaches) rotateArm(a, d);
+  return s;
+}
+
+/**
+ * Move the junction centre by (dx, dy) metres (east, north).
+ *  mode "centre" (default): every road's far end stays where it is on the map. Bearings, breakpoints and lengths are recomputed
+ *    (joining points travel with the centre) and lat/lon move.
+ *  mode "all": only lat/lon move; the roads keep their local shape.
+ * Always computed from the scenario passed in, so a drag can call it with the same starting snapshot.
+ */
+export function moveCentre(scenario, dx, dy, mode = "centre") {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return scenario;
+  const hasPos = scenario.lat != null && scenario.lon != null;
+  let ndx = dx, ndy = dy, lat = scenario.lat, lon = scenario.lon;
+  if (hasPos) {
+    const r = toLatLon({ lat: scenario.lat, lon: scenario.lon }, dx, dy);
+    lat = +r.lat.toFixed(7); lon = +r.lon.toFixed(7);
+    [ndx, ndy] = toXY({ lat: scenario.lat, lon: scenario.lon }, lat, lon);   // the rounded position is what really happens
+  }
+  if (mode === "all") {
+    if (!hasPos) return scenario;
+    const s = cloneScenario(scenario);
+    s.lat = lat; s.lon = lon;
+    return s;
+  }
+  const g = buildGeometry(scenario);
+  const far = new Map();
+  for (const a of g.arms) far.set(a.id, armPoint(a, a.stopDist + a.length, 0));
+  const s = cloneScenario(scenario);
+  if (hasPos) { s.lat = lat; s.lon = lon; }
+  // pass 1: aim every road at its (fixed) far end
+  for (const a of s.approaches) {
+    const o = offOf(a), f = far.get(a.id);
+    const target = [f[0] - ndx, f[1] - ndy];
+    if (a.shape && a.shape.length) {
+      a.shape = a.shape.map(([x, y]) => [round2(clamp(x - ndx, -SHAPE_LIMIT_M, SHAPE_LIMIT_M)), round2(clamp(y - ndy, -SHAPE_LIMIT_M, SHAPE_LIMIT_M))]);
+      while (a.shape.length > 1 && Math.hypot(a.shape[0][0] - o[0], a.shape[0][1] - o[1]) < 2 * MIN_SHAPE_RADIUS_M) a.shape.shift();
+      const p = a.shape[0];
+      if (Math.hypot(p[0] - o[0], p[1] - o[1]) < MIN_SHAPE_RADIUS_M) a.shape = [];
+      else a.bearing_deg = normBearing4(bearingOfXY(p[0] - o[0], p[1] - o[1]));
+    }
+    if (!(a.shape && a.shape.length)) {
+      a.bearing_deg = normBearing4(bearingOfXY(target[0] - o[0], target[1] - o[1]));
+      a._target = target;
+    }
+  }
+  // pass 2: with the new bearings the stop-line distances are known; set the lengths
+  const g2 = buildGeometry(s);
+  for (const a of s.approaches) {
+    const ga = g2.arms.find((x) => x.id === a.id), D = ga ? ga.stopDist : 12, o = offOf(a);
+    if (a.shape && a.shape.length) a.length_m = clamp(Math.round(polyLen([o, ...a.shape]) - D), ...LIMITS.length);
+    else a.length_m = clamp(round2(Math.hypot(a._target[0] - o[0], a._target[1] - o[1]) - D), ...LIMITS.length);
+    delete a._target;
+  }
+  return finish(s);
+}
+
+/** Set where a road joins the junction (local metres from the centre, each coordinate within +-150 m, 0.1 m resolution). */
+export function setAttachOffset(scenario, id, pt) {
+  const arm = armOf(scenario, id);
+  if (!arm || !pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return scenario;
+  const next = [round1(clamp(pt[0], -MAX_OFFSET_M, MAX_OFFSET_M)), round1(clamp(pt[1], -MAX_OFFSET_M, MAX_OFFSET_M))];
+  const cur = offOf(arm);
+  if (next[0] === cur[0] && next[1] === cur[1]) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.attach_offset_m = next;
+  if (a.shape && a.shape.length) {   // a bent road keeps its far geometry: only the first leg is re-aimed
+    const d = Math.hypot(a.shape[0][0] - next[0], a.shape[0][1] - next[1]);
+    if (d < MIN_SHAPE_RADIUS_M) return scenario;
+    a.bearing_deg = normBearing4(bearingOfXY(a.shape[0][0] - next[0], a.shape[0][1] - next[1]));
+    const g = buildGeometry(s).arms.find((x) => x.id === id);
+    a.length_m = clamp(Math.round(polyLen([next, ...a.shape]) - (g ? g.stopDist : 12)), ...LIMITS.length);
+  }
+  return finish(s);
+}
+
+/** Flyover / underpass on a main road: sets `flyover`, syncs the through movement's grade_separated and bans the at-grade left/right turns when service roads carry them. Mutates `s`. */
+function applyFlyoverRules(s, id) {
+  const arm = armOf(s, id);
+  if (!arm || isService(arm)) return;
+  const hasService = serviceRoadsOf(s, id).length > 0;
+  for (const m of s.movements) {
+    if (m.from_approach !== id) continue;
+    if (m.turn === "through") m.grade_separated = !!arm.flyover;
+    else if ((m.turn === "left" || m.turn === "right") && hasService) m.allowed = !arm.flyover;
+  }
+}
+
+/** Turn a main road's flyover / underpass on or off (service roads keep running beside it). */
+export function setFlyover(scenario, id, on) {
+  const arm = armOf(scenario, id);
+  if (!arm || isService(arm) || !!arm.flyover === !!on) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).flyover = !!on;
+  applyFlyoverRules(s, id);
+  return finish(s);
+}
+
+/** Lateral distance from a main road's axis to the axis of a service road beside it (kerb to kerb gap = SERVICE_GAP_M). */
+export function serviceLateral(main, lanes = 1, laneWidth = main.lane_width_m || DEFAULT_ARM.lane_width_m) {
+  const w = main.lane_width_m || DEFAULT_ARM.lane_width_m;
+  const half = (a, n, lw) => Math.max(MEDIAN_HALF_M, (a.median_m || 0) / 2) + Math.max(n, 1) * lw;
+  const mainHalf = half(main, Math.max(main.exit_only ? 0 : main.lanes, main.exit_lanes), w);
+  const svcHalf = Math.max(MEDIAN_HALF_M, 0) + Math.max(lanes, 1) * laneWidth;
+  return round1(mainHalf + SERVICE_GAP_M + svcHalf);
+}
+const MEDIAN_HALF_M = 0.75;
+
+/** Shift a polyline (local metres) sideways by `lat` metres to the +p (clockwise / right of outward) side. */
+function shiftChain(points, start, lat) {
+  const chain = [start, ...points];
+  return points.map((p, i) => {
+    const a = chain[Math.max(0, i - 1)], b = chain[Math.min(chain.length - 1, i + 2)];
+    const tx = b[0] - a[0], ty = b[1] - a[1], l = Math.hypot(tx, ty) || 1;
+    return [round1(p[0] + (ty / l) * lat), round1(p[1] - (tx / l) * lat)];   // right-hand normal of the outward direction
+  });
+}
+
+/**
+ * Add service road(s) beside a main road. side: "left" | "right" | "both" (as seen looking away from the junction along the main road).
+ * A service road is a 1-lane-each-way road with the main road's bearing and shape shifted sideways by the main kerb + a separator + its own kerb,
+ * with its own estimated volumes. Needs room for the new roads (max 12). Returns the same scenario when nothing can be added.
+ */
+export function addServiceRoad(scenario, mainId, side = "both") {
+  const main = armOf(scenario, mainId);
+  if (!main || isService(main) || !["left", "right", "both"].includes(side)) return scenario;
+  const sides = side === "both" ? ["left", "right"] : [side];
+  const have = serviceRoadsOf(scenario, mainId);
+  const p = [Math.cos((main.bearing_deg * Math.PI) / 180), -Math.sin((main.bearing_deg * Math.PI) / 180)];
+  const sideOf = (sv) => (((offOf(sv)[0] - offOf(main)[0]) * p[0] + (offOf(sv)[1] - offOf(main)[1]) * p[1]) >= 0 ? "right" : "left");
+  const todo = sides.filter((sd) => !have.some((sv) => sideOf(sv) === sd));
+  if (!todo.length || scenario.approaches.length + todo.length > MAX_ROADS) return scenario;
+  const s = cloneScenario(scenario);
+  const taken = s.approaches.map((a) => a.id);
+  const lat = serviceLateral(main, 1, main.lane_width_m || DEFAULT_ARM.lane_width_m);
+  const mo = offOf(main);
+  for (const sd of todo) {
+    const sign = sd === "right" ? 1 : -1;
+    let id = `${mainId}${sd === "right" ? "R" : "L"}`;
+    for (let n = 2; taken.includes(id) && n < 100; n++) id = `${mainId}${sd === "right" ? "R" : "L"}${n}`;
+    taken.push(id);
+    const dx = p[0] * lat * sign, dy = p[1] * lat * sign;
+    const shape = main.shape && main.shape.length ? shiftChain(main.shape, mo, lat * sign) : [];
+    s.approaches.push({
+      id, name: main.name ? `${main.name} service road`.slice(0, 80) : "", bearing_deg: main.bearing_deg,
+      lanes: 1, exit_lanes: 1, lane_width_m: main.lane_width_m || DEFAULT_ARM.lane_width_m, free_left: false, exit_only: false, median_m: 0,
+      length_m: main.length_m, shape, attach_offset_m: [round1(mo[0] + dx), round1(mo[1] + dy)], role: "service", service_of: mainId, flyover: false,
+    });
+  }
+  applyFlyoverRules(s, mainId);
+  return finish(s);
+}
+
 /** Re-implementation of the pydantic validation rules (imvt/models.py) for tests and defensive checks. Returns a list of problems. */
 export function validateModel(s) {
   const bad = [];
   const ids = s.approaches.map((a) => a.id);
   if (ids.length < 2) bad.push("a junction needs at least 2 approaches");
+  if (ids.length > MAX_ROADS) bad.push(`a junction has at most ${MAX_ROADS} roads`);
   if (new Set(ids).size !== ids.length) bad.push("approach ids must be unique");
   const range = (name, v, lo, hi) => { if (!(v >= lo && v <= hi)) bad.push(`${name}=${v} outside ${lo}..${hi}`); };
   for (const a of s.approaches) {
@@ -373,6 +600,9 @@ export function validateModel(s) {
     if (!(a.bearing_deg >= 0 && a.bearing_deg < 360)) bad.push(`${a.id} bearing ${a.bearing_deg}`);
     range(`${a.id}.lanes`, a.lanes, 0, 8); range(`${a.id}.exit_lanes`, a.exit_lanes, 0, 8);
     range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, 40, 400);
+    if (a.role && !["main", "service"].includes(a.role)) bad.push(`${a.id}: role ${a.role}`);
+    if (a.role === "service" && !ids.includes(a.service_of)) bad.push(`${a.id}: service_of ${a.service_of} is not a road`);
+    if (a.attach_offset_m && (Math.abs(a.attach_offset_m[0]) > MAX_OFFSET_M || Math.abs(a.attach_offset_m[1]) > MAX_OFFSET_M)) bad.push(`${a.id}: joining point beyond ${MAX_OFFSET_M} m`);
     if ((a.shape || []).length > MAX_SHAPE_POINTS) bad.push(`${a.id}: more than ${MAX_SHAPE_POINTS} shape points`);
     for (const [x, y] of a.shape || []) if (Math.abs(x) > SHAPE_LIMIT_M || Math.abs(y) > SHAPE_LIMIT_M) bad.push(`${a.id}: shape point (${x}, ${y}) beyond ${SHAPE_LIMIT_M} m`);
   }

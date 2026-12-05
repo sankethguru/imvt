@@ -15,7 +15,8 @@ sudo ./install.sh --service                      # system unit, runs as a dynami
 ```
 
 The system unit runs as a transient `DynamicUser` with `ProtectSystem=strict`, `PrivateTmp`,
-`NoNewPrivileges` and a restricted syscall filter. Its state lives in `/var/lib/imvt`.
+`NoNewPrivileges` and a restricted syscall filter. Its state lives in `/var/lib/imvt` and the OpenStreetMap response cache in `/var/cache/imvt`
+(`~/.cache/imvt` for the user unit).
 The user unit is started with `systemctl --user`; to keep it running after logout,
 run `loginctl enable-linger "$USER"`.
 

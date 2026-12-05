@@ -54,8 +54,14 @@ COPY --from=build /wheels /tmp/wheels
 RUN pip install --no-cache-dir --root-user-action=ignore /tmp/wheels/*.whl \
  && rm -rf /tmp/wheels
 
+# Overpass response cache (see IMVT_CACHE_DIR). Mount a volume here to keep it across container rebuilds.
+RUN mkdir -p /data/cache && chown -R imvt:imvt /data
+
 ENV IMVT_HOST=0.0.0.0 \
-    IMVT_PORT=8080
+    IMVT_PORT=8080 \
+    IMVT_CACHE_DIR=/data/cache
+
+VOLUME ["/data/cache"]
 
 USER imvt
 WORKDIR /home/imvt

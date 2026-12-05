@@ -169,9 +169,9 @@ test("designHeadline: waiting, identical, better, worse, mixed, free-flowing", (
   assert.match(designHeadline(st({ simTime: 20 }), st({ simTime: 20 })).text, /20 of 60 s/);
   assert.equal(designHeadline(st(), st(), { identical: true }).kind, "identical");
   const better = designHeadline(st(), st({ avgQueue: 6.5, avg_delay_s: 21.6 }));
-  assert.equal(better.kind, "better"); assert.equal(better.text, "Design B: queues −35%, delay −28%");
+  assert.equal(better.kind, "better"); assert.equal(better.text, "Option B: queues −35%, delay −28%");
   const worse = designHeadline(st(), st({ avgQueue: 15, avg_delay_s: 45 }));
-  assert.equal(worse.kind, "worse"); assert.equal(worse.text, "Design B: queues +50%, delay +50%");
+  assert.equal(worse.kind, "worse"); assert.equal(worse.text, "Option B: queues +50%, delay +50%");
   assert.equal(designHeadline(st(), st({ avgQueue: 5, avg_delay_s: 45 })).kind, "mixed");
   assert.equal(designHeadline(st({ avgQueue: 0.2, avg_delay_s: 0.5 }), st({ avgQueue: 0, avg_delay_s: 0 })).kind, "same");
   assert.equal(designHeadline(st(), st({ avgQueue: 10.1, avg_delay_s: 30.2 })).kind, "same");

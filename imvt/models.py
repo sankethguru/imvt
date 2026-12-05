@@ -38,7 +38,7 @@ DEFAULT_PCU_FACTORS: dict[str, float] = {
     "bicycle": 0.4,
 }
 
-# Default vehicle mix: typical Bangalore arterial (fractions sum to 1).
+# Default vehicle mix: typical Indian urban arterial (fractions sum to 1).
 DEFAULT_VEHICLE_MIX: dict[str, float] = {
     "two_wheeler": 0.55,
     "car": 0.25,

@@ -143,8 +143,11 @@ test("destinationPoint, parseLatLon, normalizeImport, joinMovementResults", () =
   assert.equal(parseLatLon("95, 10"), null);
   assert.equal(parseLatLon("https://maps.google.com"), null);
   const imp = normalizeImport({ baseline: sample() });
-  assert.equal(imp.proposed.approaches.length, 3);
-  assert.notEqual(imp.proposed, imp.baseline);
+  assert.equal(imp.proposed, null); // single-design export: no option B
+  assert.equal(normalizeImport({ baseline: sample(), proposed: null }).proposed, null);
+  const both = normalizeImport({ baseline: sample(), proposed: sample() });
+  assert.equal(both.proposed.approaches.length, 3);
+  assert.notEqual(both.proposed, both.baseline);
   assert.equal(normalizeImport(sample()).baseline.name, "Baseline");
   assert.throws(() => normalizeImport({ foo: 1 }));
   assert.throws(() => normalizeImport(null));

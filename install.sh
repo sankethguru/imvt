@@ -172,6 +172,24 @@ install_app() {
   "$PREFIX/venv/bin/python" -m pip install --quiet "$SCRIPT_DIR"
 }
 
+cache_dir() {
+  if ((IS_ROOT)); then
+    printf '%s' /var/cache/imvt
+  else
+    printf '%s' "${XDG_CACHE_HOME:-$HOME/.cache}/imvt"
+  fi
+}
+
+create_cache_dir() {
+  local dir
+  dir=$(cache_dir)
+  if mkdir -p -- "$dir" 2>/dev/null; then
+    info "cache directory for OpenStreetMap responses: $dir (override with IMVT_CACHE_DIR)"
+  else
+    warn "could not create $dir; IMVT will skip its OpenStreetMap cache"
+  fi
+}
+
 link_command() {
   local link="$BIN_DIR/imvt"
   if [[ -e $link && ! -L $link ]]; then
@@ -372,6 +390,7 @@ main() {
   fi
   install_app "$py"
   link_command
+  create_cache_dir
   if ((SERVICE)); then
     install_service
   fi

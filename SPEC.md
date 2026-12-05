@@ -117,9 +117,11 @@ Grade-separated movements reported analytically (as in analytic engine). Raise R
 
 ### `imvt.osm`
 ```python
-OVERPASS_URL = os.environ.get("IMVT_OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+OVERPASS_URL = overpass_urls()[0]   # IMVT_OVERPASS_URL is a comma-separated list; default: overpass-api.de, overpass.kumi.systems
 def overpass_query(lat: float, lon: float, radius_m: int = 120) -> str
-async def fetch_osm(lat, lon, radius_m=120, client=None) -> dict    # Overpass JSON
+async def fetch_osm(lat, lon, radius_m=120, client=None) -> dict    # Overpass JSON; retries, failover, disk cache (IMVT_CACHE_DIR); raises MapServerUnavailable
+def nearby_roads(osm, lat, lon, radius_m=200) -> dict               # GeoJSON FeatureCollection of LineStrings
+def fallback_scenario(osm, lat, lon) -> Scenario                    # template along the nearest ways
 def extract_junction(osm: dict, lat: float, lon: float) -> Scenario   # raises LookupError if no junction
 def default_scenario(approaches: list[Approach], name="Baseline", lat=None, lon=None, junction_name="") -> Scenario
 def blank_junction(arms: int = 4) -> Scenario          # template for manual/image mode: N/E/S/W (3 → N/E/S? use N,E,W T)
@@ -139,13 +141,14 @@ u_turn not added by default. Signal control with one phase per non-exit-only app
 |---|---|---|---|
 | GET | `/api/health` | | `{"status":"ok","version":..., "sumo": bool}` |
 | POST | `/api/locate` | `{"text": str}` | `LatLon` (resolves short links; 422 on parse failure with message) |
-| GET | `/api/junction` | `lat, lon, radius_m=120` | `Scenario` (502 on Overpass failure, 404 if no junction) |
+| GET | `/api/junction` | `lat, lon, radius_m=120` | `Scenario` (503 `map_server_unavailable` on Overpass failure; 404 `no_junction` with a `fallback` Scenario) |
+| GET | `/api/nearby_roads` | `lat, lon, radius_m=200` | GeoJSON `FeatureCollection` of drivable ways (highway class, bridge/tunnel flags) |
 | GET | `/api/template` | `arms=4` (3 or 4, or 5) | `Scenario` |
 | POST | `/api/evaluate` | `{"scenario": Scenario, "engine": "analytic"}` | `Results` |
 | POST | `/api/compare` | `{"baseline": Scenario, "proposed": Scenario, "engine": "analytic"}` | `Comparison` |
 | GET | `/` | | `web/index.html`; static at `/static/...` |
 Engine ValueError → 422 with `detail`. `engine="sumo"` when unavailable → 400.
-Config via env: `IMVT_HOST` (0.0.0.0), `IMVT_PORT` (8080), `IMVT_OVERPASS_URL`.
+Config via env: `IMVT_HOST` (0.0.0.0), `IMVT_PORT` (8080), `IMVT_OVERPASS_URL` (comma-separated), `IMVT_CACHE_DIR` (~/.cache/imvt).
 
 ### `imvt.cli`
 `imvt serve [--host] [--port] [--reload]`, `imvt evaluate scenario.json [--engine] [--json]`,

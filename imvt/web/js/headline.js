@@ -1,4 +1,4 @@
-// Pure helpers for the live "Design B vs A" headline and metric formatting. No DOM: importable from Node.
+// Pure helpers for the live "Option B vs A" headline and metric formatting. No DOM: importable from Node.
 
 export const MIN_SIM_S = 60;
 const MINUS = "−"; // typographic minus
@@ -11,16 +11,16 @@ export function pctChange(a, b, minBase = 1) {
 const signed = (p) => (p === 0 ? "0%" : `${p < 0 ? MINUS : "+"}${Math.abs(p)}%`);
 
 /**
- * Headline comparing Design B with Design A from live sim stats (sim-layer stats(): simTime, avgQueue, avg_delay_s).
+ * Headline comparing Option B with Option A from live sim stats (sim-layer stats(): simTime, avgQueue, avg_delay_s).
  * Returns { ready, kind: "better"|"worse"|"mixed"|"same"|"waiting"|"identical", text, queuePct, delayPct, progress }.
  */
 export function designHeadline(a, b, { identical = false, minTime = MIN_SIM_S } = {}) {
   if (identical) {
-    return { ready: false, kind: "identical", text: "Design B is the same as Design A. Edit either one on the map to compare.", queuePct: null, delayPct: null, progress: 1 };
+    return { ready: false, kind: "identical", text: "Option B is the same as Option A. Edit either one on the map to compare.", queuePct: null, delayPct: null, progress: 1 };
   }
   const t = Math.min(a ? a.simTime : 0, b ? b.simTime : 0);
   if (!a || !b || t < minTime) {
-    return { ready: false, kind: "waiting", text: `Comparing Design B with Design A: ${Math.floor(t)} of ${minTime} s simulated`, queuePct: null, delayPct: null, progress: Math.min(1, t / minTime) };
+    return { ready: false, kind: "waiting", text: `Comparing Option B with Option A: ${Math.floor(t)} of ${minTime} s simulated`, queuePct: null, delayPct: null, progress: Math.min(1, t / minTime) };
   }
   const queuePct = pctChange(a.avgQueue, b.avgQueue);
   const delayPct = pctChange(a.avg_delay_s, b.avg_delay_s, 2);
@@ -36,7 +36,7 @@ export function designHeadline(a, b, { identical = false, minTime = MIN_SIM_S } 
   if (vals.every(small)) kind = "same";
   else if (vals.every((x) => x <= 0 || small(x))) kind = "better";
   else if (vals.every((x) => x >= 0 || small(x))) kind = "worse";
-  return { ready: true, kind, text: `Design B: ${parts.join(", ")}`, queuePct, delayPct, progress: 1 };
+  return { ready: true, kind, text: `Option B: ${parts.join(", ")}`, queuePct, delayPct, progress: 1 };
 }
 
 /** "m:ss" clock. */

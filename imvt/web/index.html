@@ -16,135 +16,176 @@
 <body>
   <a class="skip" href="#workspace">Skip to the map</a>
   <header class="app-header">
-    <img src="/static/img/icon.svg" alt="" width="36" height="36" class="logo">
-    <div class="titles">
-      <h1>IMVT</h1>
-      <p>Infrastructure Modeller for Vehicular Traffic</p>
+    <div class="brand">
+      <img src="/static/img/icon.svg" alt="" width="32" height="32" class="logo">
+      <div class="titles">
+        <h1>IMVT</h1>
+        <p>Infrastructure Modeller for Vehicular Traffic</p>
+      </div>
+    </div>
+    <form id="locate-form" class="searchbar" autocomplete="off">
+      <label for="locate-input" class="sr-only">Map link or latitude and longitude</label>
+      <input id="locate-input" type="text" placeholder="Paste a map link or lat, lon, then Go" enterkeyhint="go">
+      <button type="submit" id="go-btn" class="go">Go</button>
+    </form>
+    <div class="menu-host">
+      <button type="button" id="new-btn" class="hbtn" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>New</span><span aria-hidden="true">&#9662;</span></button>
+      <div id="new-menu" class="menu" role="menu" aria-label="New" hidden>
+        <div class="menu-lead">Start over (current designs are exported first)</div>
+        <button type="button" role="menuitem" id="new-pick">Pick a spot on the map</button>
+        <button type="button" role="menuitem" id="new-paste">Paste a link or coordinates</button>
+        <button type="button" role="menuitem" id="blank3-btn">Blank 3-arm junction</button>
+        <button type="button" role="menuitem" id="blank4-btn">Blank 4-arm junction</button>
+        <button type="button" role="menuitem" id="import-btn">Import JSON&hellip;</button>
+      </div>
+      <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
     </div>
     <div class="header-actions">
-      <label for="engine" class="inline-label">Engine</label>
-      <select id="engine">
-        <option value="analytic" selected>Analytic (HCM / Webster / IRC)</option>
-        <option value="sumo" disabled>SUMO microsimulation (not installed)</option>
-      </select>
+      <div id="engine-wrap" class="engine-wrap">
+        <label for="engine" class="inline-label">Engine</label>
+        <select id="engine">
+          <option value="analytic" selected>Analytic</option>
+          <option value="sumo" disabled>SUMO (not installed)</option>
+        </select>
+      </div>
+      <div class="menu-host">
+        <button type="button" id="more-btn" class="hbtn icon" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">&#8943;</button>
+        <div id="more-menu" class="menu right" role="menu" aria-label="More" hidden>
+          <div id="engine-slot"></div>
+          <button type="button" role="menuitem" id="export-btn">Export JSON</button>
+          <button type="button" role="menuitem" id="reset-btn" class="danger">Clear saved data</button>
+        </div>
+      </div>
     </div>
   </header>
 
   <div class="pane-tags" hidden><div class="pane-tag" id="tag-baseline"><span class="dot a"></span><span class="t">Design A</span></div><div class="pane-tag" id="tag-proposed"><span class="dot b"></span><span class="t">Design B</span></div></div>
 
-  <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+  <main class="layout" id="workspace" data-mode="single">
+    <div id="candidates" class="candidates" hidden></div>
 
-  <main class="layout">
-    <section id="workspace" class="workspace" aria-label="Junction workspace">
-      <div class="ws-find">
-        <form id="locate-form" class="locate" autocomplete="off">
-          <label for="locate-input" class="sr-only">Google or Apple Maps link, or latitude and longitude</label>
-          <input id="locate-input" type="text" placeholder="Paste a Google/Apple Maps link or lat,lon">
-          <button type="submit" id="locate-btn">Locate</button>
-        </form>
-        <button type="button" id="find-btn" class="primary" disabled>Find junction</button>
-        <span class="sep" aria-hidden="true"></span>
-        <button type="button" id="blank3-btn">Blank 3-arm</button>
-        <button type="button" id="blank4-btn">Blank 4-arm</button>
+    <div class="ws-bar">
+      <span class="ws-title">Junction design</span>
+      <button type="button" id="compare-add-btn" class="dashed only-single" title="Make Option B, a copy of this design, and edit it to see how the change affects traffic"><span class="long">+ Compare with another option</span><span class="short">+ Compare option</span></button>
+      <div class="tabs design-tabs only-compare" role="tablist" aria-label="Design" hidden>
+        <button type="button" role="tab" id="tab-baseline" aria-controls="editor" aria-selected="true" data-tab="baseline"><span class="dot a"></span>Option A</button>
+        <button type="button" role="tab" id="tab-proposed" aria-controls="editor" aria-selected="false" tabindex="-1" data-tab="proposed"><span class="dot b"></span>Option B</button>
       </div>
-      <div id="candidates" class="candidates" hidden></div>
+      <button type="button" id="copy-btn" class="ghost small only-compare" title="Replace Option B with a copy of Option A" hidden>Copy A &rarr; B</button>
+      <label class="switch only-compare" title="Show Option A and Option B side by side on one clock" hidden>
+        <input type="checkbox" id="split-toggle"><span class="track" aria-hidden="true"></span><span>Split view</span>
+      </label>
+      <button type="button" id="remove-b-btn" class="ghost small only-compare" hidden>&times; Remove option B</button>
+      <a id="est-badge" class="badge-est" href="#volumes" hidden title="Traffic volumes are estimates until you enter counted values"><span class="long">Estimated volumes</span><span class="short">Estimated</span><span class="go">&middot; enter counts</span></a>
+      <span class="grow"></span>
+      <button type="button" id="zoomj-btn" class="outline" title="Fit the map to the junction"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M1 5V1h4M13 5V1H9M1 9v4h4M13 9v4H9" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>Zoom to junction</button>
+      <span class="sim-clock" id="sim-clock" aria-live="off">0:00</span>
+    </div>
 
-      <div class="ws-bar">
-        <div class="tabs design-tabs" role="tablist" aria-label="Design">
-          <button type="button" role="tab" id="tab-baseline" aria-controls="editor" aria-selected="true" data-tab="baseline"><span class="dot a"></span>Design A</button>
-          <button type="button" role="tab" id="tab-proposed" aria-controls="editor" aria-selected="false" tabindex="-1" data-tab="proposed"><span class="dot b"></span>Design B</button>
-        </div>
-        <button type="button" id="copy-btn" class="ghost small" title="Replace Design B with a copy of Design A">Copy A &rarr; B</button>
-        <label class="switch" title="Show Design A and Design B side by side on one clock">
-          <input type="checkbox" id="split-toggle"><span class="track" aria-hidden="true"></span><span>Split view</span>
-        </label>
-        <a id="est-badge" class="badge-est" href="#volumes" hidden title="Traffic volumes are estimates until you enter counted values">Estimated volumes<span class="go">enter counts</span></a>
-        <span class="grow"></span>
-        <span class="sim-clock" id="sim-clock" aria-live="off">0:00</span>
-      </div>
-
-      <div class="ws-maps" id="ws-maps" data-split="0">
-        <figure class="ws-pane" id="pane-baseline" data-design="baseline">
-          <div class="map-wrap">
-            <div id="map" class="map" role="application" aria-label="Map of the junction. Vehicles animate on the road drawing."></div>
-            <div class="empty-hint" id="empty-hint">Click the map to drop a pin, then <b>Find junction</b>, or start from a blank template.</div>
-            <div class="simbar" id="simbar" role="group" aria-label="Simulation controls">
-              <button type="button" id="play-btn" class="play" aria-label="Pause simulation" title="Play / pause (space)"></button>
-              <div class="seg" role="group" aria-label="Simulation speed">
-                <button type="button" data-speed="1">1&times;</button><button type="button" data-speed="2">2&times;</button><button type="button" data-speed="5">5&times;</button><button type="button" data-speed="10">10&times;</button>
-              </div>
-              <button type="button" id="tune-btn" class="tune" aria-expanded="false" aria-controls="tune-panel" title="Demand, two-wheelers, lane discipline, road opacity">Tune</button>
-              <div class="tune-panel" id="tune-panel">
-                <label>Demand <input type="range" id="demand-range" min="0.25" max="2" step="0.05" value="1"><b id="demand-val">1.00&times;</b></label>
-                <label>Two-wheelers <input type="range" id="tw-range" min="0" max="80" step="1" value="55"><b id="tw-val">55%</b></label>
-                <label>Roads <input type="range" id="opacity-range" min="0.35" max="1" step="0.05" value="0.85"><b id="opacity-val">85%</b></label>
-                <div class="ld-rows" id="ld-rows">
-                  <div class="ld-row" data-design="baseline">
-                    <label title="How closely vehicles keep to lanes. 1 = strict lanes, 0 = every gap is used, bikes creep to the front, cars straddle lanes"><span class="ld-name" id="ld-name-baseline">Lane discipline</span> <input type="range" id="ld-range-baseline" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design A"><b id="ld-val-baseline">1.00</b></label>
-                    <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design A"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
-                  </div>
-                  <div class="ld-row" data-design="proposed" hidden>
-                    <label title="Lane discipline of Design B"><span class="ld-name" id="ld-name-proposed">Lane discipline B</span> <input type="range" id="ld-range-proposed" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design B"><b id="ld-val-proposed">1.00</b></label>
-                    <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design B"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
+    <section id="workspace-card" class="stage-wrap" aria-label="Junction workspace">
+      <div class="stage">
+        <div class="ws-maps" id="ws-maps" data-split="0">
+          <figure class="ws-pane" id="pane-baseline" data-design="baseline">
+            <div class="map-wrap">
+              <div id="map" class="map" role="application" aria-label="Map of the junction. Vehicles animate on the road drawing."></div>
+              <div id="toasts" class="toasts" aria-live="polite"></div>
+              <div class="empty-hint" id="empty-hint">Paste a map link or coordinates and press <b>Go</b>, or use <b>New</b> to start from a blank junction.</div>
+              <div class="simbar" id="simbar" role="group" aria-label="Simulation controls">
+                <button type="button" id="play-btn" class="play" aria-label="Pause simulation" title="Play / pause (space)"></button>
+                <div class="seg" role="group" aria-label="Simulation speed">
+                  <button type="button" data-speed="1">1&times;</button><button type="button" data-speed="2">2&times;</button><button type="button" data-speed="5">5&times;</button><button type="button" data-speed="10">10&times;</button>
+                </div>
+                <button type="button" id="tune-btn" class="tune" aria-expanded="false" aria-controls="tune-panel" title="Demand, two-wheelers, lane discipline, road opacity">Tune <span aria-hidden="true">&#9662;</span></button>
+                <div class="tune-panel" id="tune-panel" role="group" aria-label="Tune the simulation">
+                  <label>Demand <input type="range" id="demand-range" min="0.25" max="2" step="0.05" value="1"><b id="demand-val">1.00&times;</b></label>
+                  <label>Two-wheelers <input type="range" id="tw-range" min="0" max="80" step="1" value="55"><b id="tw-val">55%</b></label>
+                  <label>Roads <input type="range" id="opacity-range" min="0.35" max="1" step="0.05" value="0.85"><b id="opacity-val">85%</b></label>
+                  <div class="ld-rows" id="ld-rows">
+                    <div class="ld-row" data-design="baseline">
+                      <label title="How closely vehicles keep to lanes. 1 = strict lanes, 0 = every gap is used, bikes creep to the front, cars straddle lanes"><span class="ld-name" id="ld-name-baseline">Lane discipline</span> <input type="range" id="ld-range-baseline" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design A"><b id="ld-val-baseline">1.00</b></label>
+                      <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design A"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
+                    </div>
+                    <div class="ld-row" data-design="proposed" hidden>
+                      <label title="Lane discipline of Option B"><span class="ld-name" id="ld-name-proposed">Lane discipline B</span> <input type="range" id="ld-range-proposed" min="0" max="1" step="0.05" value="1" aria-label="Lane discipline, Design B"><b id="ld-val-proposed">1.00</b></label>
+                      <span class="seg ld-presets" role="group" aria-label="Lane discipline presets, Design B"><button type="button" data-ld="1">Strict</button><button type="button" data-ld="0.5">Moderate</button><button type="button" data-ld="0">Chaotic</button></span>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
+          </figure>
+          <figure class="ws-pane" id="pane-proposed" data-design="proposed" hidden>
+            <div class="map-wrap">
+              <div id="map-b" class="map" role="application" aria-label="Map of Option B. Vehicles animate on the road drawing."></div>
+            </div>
+          </figure>
+        </div>
+        <aside id="road-dock" class="road-dock" aria-label="Selected road">
+          <div class="dock-empty">
+            <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M5 4l17 9-8 2.5L11 24z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            <strong>Select a road</strong>
+            <span>Click a road on the map to change its lanes, traffic, divider and shape. Use the <b>+</b> tool to add a road.</span>
           </div>
-          <div class="metric-strip" id="metrics-baseline" aria-label="Design A live metrics"></div>
-        </figure>
-        <figure class="ws-pane" id="pane-proposed" data-design="proposed" hidden>
-          <div class="map-wrap">
-            <div id="map-b" class="map" role="application" aria-label="Map of Design B. Vehicles animate on the road drawing."></div>
-          </div>
-          <div class="metric-strip" id="metrics-proposed" aria-label="Design B live metrics"></div>
-        </figure>
+        </aside>
       </div>
 
-      <div class="hl-row">
-        <div id="headline" class="headline" role="status" aria-live="polite" hidden></div>
-        <button type="button" id="compare-btn" class="primary" disabled title="Run the analytic engine on both designs and open the numbers below">Compare Design A vs B</button>
-      </div>
-
-      <div class="ws-foot">
-        <button type="button" id="export-btn" class="small ghost">Export JSON</button>
-        <button type="button" id="import-btn" class="small ghost">Import JSON</button>
-        <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
-        <button type="button" id="reset-btn" class="small ghost">Clear saved data</button>
-        <span id="pin-info" class="hint pin-info">No pin yet. Click the map, or paste a link.</span>
-        <details class="how">
-          <summary>How it works and limitations</summary>
-          <p>IMVT gives a <strong>planning-level estimate</strong>. It combines the Highway Capacity Manual delay
-            formulas, Webster signal timing and IRC width-based saturation flows, with traffic counted left-hand (India).
-            The animation is a microsimulation of the same scenario, drawn to scale on the map.</p>
-          <ul>
-            <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey. Volumes marked <em>estimated</em> are typical values for the road class.</li>
-            <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
-            <li>It does not model pedestrians, parking, bus stops, spillback between junctions or detailed driver behaviour.</li>
-            <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
-          </ul>
-        </details>
+      <div class="strips" id="strips">
+        <div class="metric-strip" id="metrics-baseline" aria-label="Live metrics"></div>
+        <div class="metric-strip" id="metrics-proposed" aria-label="Option B live metrics" hidden></div>
       </div>
     </section>
 
-    <details id="numbers" class="collapse">
-      <summary><span class="ttl">Numbers (analytic engine)</span><span class="sub">delay, v/c and level of service for both designs</span></summary>
-      <div class="collapse-body">
-        <p class="hint">Press <b>Compare Design A vs B</b> under the map to run the analytic engine (HCM delay, Webster timing, IRC saturation flow) on both designs.</p>
-        <section id="results" class="results" aria-label="Results" aria-live="polite" hidden></section>
-      </div>
-    </details>
+    <div class="hl-row only-compare" hidden>
+      <div id="headline" class="headline" role="status" aria-live="polite" hidden></div>
+      <button type="button" id="compare-btn" class="primary" disabled title="Run the analytic engine on both designs and open the numbers below">Compare Design A vs B</button>
+    </div>
 
-    <details id="advanced" class="collapse">
-      <summary><span class="ttl">Advanced table editor</span><span class="sub">lanes, volumes, signal phases and vehicle mix as tables</span></summary>
-      <div class="collapse-body">
-        <p class="hint" id="editing-label">Editing Design A. Changes here update the map and simulation.</p>
-        <div id="editor" role="tabpanel" aria-labelledby="tab-baseline">
-          <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
+    <div class="disclosures">
+      <details id="numbers" class="collapse">
+        <summary><span class="ttl">Numbers (analytic engine)</span><span class="sub" id="numbers-sub">delay, v/c and level of service</span></summary>
+        <div class="collapse-body">
+          <p class="hint" id="numbers-hint">Run the analytic engine (HCM delay, Webster timing, IRC saturation flow) on your design.</p>
+          <button type="button" id="evaluate-btn" class="primary only-single" disabled>Run the numbers</button>
+          <section id="results" class="results" aria-label="Results" aria-live="polite" hidden></section>
         </div>
-      </div>
+      </details>
+
+      <details id="advanced" class="collapse">
+        <summary><span class="ttl">Advanced table editor</span><span class="sub">lanes, volumes, signal phases and vehicle mix as tables</span></summary>
+        <div class="collapse-body">
+          <p class="hint" id="editing-label">Editing the current design. Changes here update the map and simulation.</p>
+          <div id="editor" role="tabpanel" aria-labelledby="tab-baseline">
+            <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <details class="how">
+      <summary>How it works and limitations</summary>
+      <p>IMVT gives a <strong>planning-level estimate</strong>. It combines the Highway Capacity Manual delay
+        formulas, Webster signal timing and IRC width-based saturation flows, with traffic counted left-hand (India).
+        The animation is a microsimulation of the same scenario, drawn to scale on the map.</p>
+      <ul>
+        <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey. Volumes marked <em>estimated</em> are typical values for the road class.</li>
+        <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
+        <li>It does not model pedestrians, parking, bus stops, spillback between junctions or detailed driver behaviour.</li>
+        <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
+      </ul>
     </details>
+    <p class="hint pin-info" id="pin-info">No junction yet.</p>
   </main>
+
+  <dialog id="confirm-dlg" class="dlg" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <p id="confirm-text"></p>
+      <div class="dlg-actions">
+        <button type="submit" value="cancel" id="confirm-cancel">Cancel</button>
+        <button type="submit" value="ok" id="confirm-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
 
   <footer class="app-footer">
     <span>Map data &copy; OpenStreetMap contributors. Planning-level estimates only.</span>

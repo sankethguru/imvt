@@ -193,3 +193,104 @@ def test_passes_in_front_of_wraparound_skewed() -> None:
 def test_passes_in_front_of_unknown_entry_raises() -> None:
     with pytest.raises(ValueError):
         passes_in_front_of(_cross(), "N", "S", "Q")
+
+
+# --- v0.5: flyover roads, service roads and joining-point offsets -------------
+
+
+def _interchange() -> Scenario:
+    """Cross with N and S as flyover roads, each with a service road on either side."""
+    arms = [
+        Approach(id="N", bearing_deg=0, flyover=True),
+        Approach(id="S", bearing_deg=180, flyover=True),
+        Approach(id="E", bearing_deg=90),
+        Approach(id="W", bearing_deg=270),
+    ]
+    for main, bearing in (("N", 0), ("S", 180)):
+        for side, x in (("e", 11.0), ("w", -11.0)):
+            arms.append(
+                Approach(
+                    id=f"{main}{side}", bearing_deg=bearing, role="service", service_of=main,
+                    lanes=1, exit_lanes=1, attach_offset_m=(x, 0.0),
+                )
+            )
+    return Scenario(approaches=arms)
+
+
+def test_flyover_through_goes_to_opposite_main_road() -> None:
+    sc = _interchange()
+    assert destination(sc, "N", "through") == "S"
+    assert destination(sc, "S", "through") == "N"
+
+
+def test_turns_into_a_flyover_road_use_its_service_road() -> None:
+    sc = _interchange()
+    # W is on the west; left from W heads north: the west service road is on W's side.
+    assert destination(sc, "W", "left") == "Nw"
+    assert destination(sc, "E", "right") == "Ne"
+    assert destination(sc, "W", "right") == "Sw"
+    assert destination(sc, "E", "left") == "Se"
+
+
+def test_flyover_without_service_roads_keeps_the_main_destination() -> None:
+    sc = Scenario(approaches=[Approach(id="N", bearing_deg=0, flyover=True), Approach(id="E", bearing_deg=90),
+                              Approach(id="S", bearing_deg=180), Approach(id="W", bearing_deg=270)])
+    assert destination(sc, "W", "left") == "N"
+    assert destination(sc, "N", "through") == "S"
+
+
+def test_flyover_at_grade_through_from_cross_road_uses_service_road() -> None:
+    # a cross-road through movement lands on a main road only if that is the nearest bearing
+    sc2 = Scenario(approaches=[Approach(id="W", bearing_deg=270), Approach(id="E", bearing_deg=90, flyover=True),
+                               Approach(id="Ee", bearing_deg=90, role="service", service_of="E", lanes=1, exit_lanes=1,
+                                        attach_offset_m=(0.0, -11.0)),
+                               Approach(id="N", bearing_deg=0)])
+    assert destination(sc2, "W", "through") == "Ee"
+
+
+def test_service_road_through_continues_on_its_own_side() -> None:
+    sc = _interchange()
+    assert destination(sc, "Ne", "through") == "Se"
+    assert destination(sc, "Nw", "through") == "Sw"
+    assert destination(sc, "Ne", "left") == "E"
+
+
+def test_service_road_without_exit_lanes_is_skipped() -> None:
+    sc = _interchange()
+    for arm in sc.approaches:
+        if arm.id == "Nw":
+            arm.exit_lanes = 0
+    assert destination(sc, "W", "left") == "Ne"
+
+
+def test_offsets_do_not_change_plain_destinations() -> None:
+    sc = _cross()
+    for arm in sc.approaches:
+        arm.attach_offset_m = (arm.bearing_deg / 10.0, -arm.bearing_deg / 20.0)
+    assert destination(sc, "N", "through") == "S"
+    assert destination(sc, "E", "left") == "S"
+
+
+def test_is_grade_separated() -> None:
+    from imvt.engine.geometry import is_grade_separated
+    from imvt.models import Movement
+
+    sc = _interchange()
+    assert is_grade_separated(sc, Movement(from_approach="N", turn="through"))
+    assert not is_grade_separated(sc, Movement(from_approach="N", turn="left"))
+    assert not is_grade_separated(sc, Movement(from_approach="E", turn="through"))
+    assert is_grade_separated(sc, Movement(from_approach="E", turn="through", grade_separated=True))
+
+
+def test_destinations_match_the_shared_js_parity_table() -> None:
+    """web-tests/destinations-v05.json is also checked by the JS tests: both engines must agree."""
+    import json
+    from pathlib import Path
+
+    table = json.loads((Path(__file__).resolve().parent.parent / "web-tests" / "destinations-v05.json").read_text())
+    assert table
+    for case in table:
+        sc = Scenario(approaches=[Approach(**a) for a in case["approaches"]])
+        turns = ("left", "through", "right", "u_turn")
+        got = {f"{a.id}:{t}": destination(sc, a.id, t) for a in sc.approaches for t in turns}  # type: ignore[arg-type]
+        assert got == case["expected"], case["name"]

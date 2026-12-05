@@ -15,12 +15,21 @@ function detailToText(detail) {
   return typeof detail === "object" ? JSON.stringify(detail) : String(detail);
 }
 
+/** Error from the API: `status`, machine `code` (e.g. "map_server_unavailable", "no_junction"), and `fallback` (a Scenario) when given. */
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = null, fallback = null, network = false } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status; this.code = code; this.fallback = fallback; this.network = network;
+  }
+}
+
 async function request(path, options = {}) {
   let res;
   try {
     res = await fetch(path, options);
   } catch (e) {
-    throw new Error("Cannot reach the IMVT server. Check your connection and try again.");
+    throw new ApiError("Cannot reach the IMVT server. Check your connection and try again.", { network: true });
   }
   let data = null;
   const text = await res.text();
@@ -28,8 +37,10 @@ async function request(path, options = {}) {
     try { data = JSON.parse(text); } catch { data = null; }
   }
   if (!res.ok) {
-    const msg = detailToText(data && data.detail) || `Request failed (HTTP ${res.status}).`;
-    throw new Error(msg);
+    // FastAPI nests custom bodies under `detail` when raised via HTTPException(detail={...}); accept both shapes
+    const body = data && data.detail && typeof data.detail === "object" && !Array.isArray(data.detail) ? { ...data, ...data.detail } : data;
+    const msg = detailToText(body && body.detail) || `Request failed (HTTP ${res.status}).`;
+    throw new ApiError(msg, { status: res.status, code: (body && body.code) || null, fallback: (body && body.fallback) || null });
   }
   return data;
 }

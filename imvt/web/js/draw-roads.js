@@ -13,7 +13,7 @@
 // Palettes: mode "dark" | "light" (opaque ground, for the stand-alone sim view) and "map" (no ground, dark asphalt that
 // reads over OSM / satellite / user images). Medians come from geometry.arms[].median (polygon) as built by geom.js.
 import { VEHICLE_TYPES } from "./sim.js";
-import { armLine } from "./geom.js";
+import { armLine, armPoint } from "./geom.js";
 
 export const ARM_LEN = 120;
 export const SIGNAL_COLOURS = { green: "#22d36b", amber: "#ffb020", red: "#ff4040" };
@@ -26,7 +26,7 @@ export function roadPalette(mode = "dark") {
       dark: false, ground: "#e9edf3", asphalt: "#b4bcc8", kerb: "#6c7684", lane: "rgba(255,255,255,.95)", edge: "rgba(255,255,255,.6)",
       median: "#d49a00", stop: "#ffffff", zebra: "rgba(255,255,255,.55)", island: "#b6d3b0", islandEdge: "#6f8f68",
       text: "#1c2430", muted: "#667085", hudBg: "rgba(255,255,255,.82)", vehStroke: "rgba(15,23,42,.6)", shadow: "rgba(15,23,42,.25)",
-      deck: "#d8dde5", deckEdge: "#7c8696", head: "#1f2937", headOff: "#3b4350", helmet: "#111827",
+      asphaltSvc: "#c4cbd6", deck: "#d8dde5", deckEdge: "#7c8696", head: "#1f2937", headOff: "#3b4350", helmet: "#111827",
     };
   }
   if (mode === "map") {
@@ -34,14 +34,14 @@ export function roadPalette(mode = "dark") {
       dark: true, ground: null, asphalt: "#30353c", kerb: "#d9dee5", lane: "rgba(240,243,247,.85)", edge: "rgba(240,243,247,.55)",
       median: "#f2c230", stop: "rgba(250,251,252,.97)", zebra: "rgba(240,243,247,.4)", island: "#4f7a56", islandEdge: "#d9dee5",
       text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.6)", shadow: "rgba(0,0,0,.4)",
-      deck: "#9aa3af", deckEdge: "#3f4650", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
+      asphaltSvc: "#454c56", deck: "#aab3bf", deckEdge: "#3f4650", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
     };
   }
   return {
     dark: true, ground: "#141a22", asphalt: "#2a2e35", kerb: "#555c66", lane: "rgba(226,230,236,.8)", edge: "rgba(226,230,236,.35)",
     median: "#e6b422", stop: "rgba(245,247,250,.95)", zebra: "rgba(235,238,244,.28)", island: "#26402f", islandEdge: "#4c6b56",
     text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.55)", shadow: "rgba(0,0,0,.35)",
-    deck: "#8e96a3", deckEdge: "#4d5560", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
+    asphaltSvc: "#3b414a", deck: "#8e96a3", deckEdge: "#4d5560", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
   };
 }
 
@@ -51,6 +51,27 @@ export function makeTransform({ width, height, dpr = 1, scale, cx = 0, cy = 0 })
 }
 export function applyTransform(ctx, tf) { ctx.setTransform(tf.scale, 0, 0, -tf.scale, tf.ox, tf.oy); }
 export const toPx = (tf, x, y) => [tf.ox + x * tf.scale, tf.oy - y * tf.scale];
+
+/**
+ * Where an arm's label chip (id + queue) goes, in metres: up the arm beside the kerb. Roads running side by side (a main road and its
+ * service roads) get staggered distances, and a service road's chip sits on its outer side, so chips never pile up or sit on the deck.
+ * `base` = metres beyond the stop line, `lat` = extra lateral clearance from the kerb.
+ */
+export function chipSpot(geometry, a, base = 42, lat = 3) {
+  const gid = a.role === "service" ? a.serviceOf : a.id;
+  const grp = geometry.arms.filter((x) => x.id === gid || (x.role === "service" && x.serviceOf === gid));
+  let dist = (a.stopDist || 12) + base, side = 1, o = lat + a.kerbOffset;
+  if (grp.length > 1) {
+    const main = grp.find((x) => x.id === gid) || a;
+    const latOf = (x) => (x.off[0] - main.off[0]) * main.p[0] + (x.off[1] - main.off[1]) * main.p[1];
+    const order = [...grp].sort((x, y) => latOf(x) - latOf(y));
+    const rank = order.indexOf(a);
+    dist += rank * 16 - 16;
+    if (a.role === "service") side = latOf(a) >= 0 ? 1 : -1; else o = 0;
+  }
+  dist = Math.min(armFar(a) - 6, dist);
+  return armPoint(a, dist, side * o);
+}
 
 /** Far end of an arm along its axis (metres from the junction centre). */
 export const armFar = (a) => (a.stopDist || 12) + (a.length || ARM_LEN);
@@ -98,13 +119,19 @@ function slipSegment(geometry, mv) {
   seg.splice(ib + 1); seg.splice(0, ia);
   return { seg, dLine, fromArm };
 }
+/** A lane of a flyover road that no at-grade movement uses: traffic in it goes over, so it has no stop line. */
+function overFlyLane(geometry, a, i) {
+  const mine = geometry.movements.filter((m) => m.from === a.id && m.allowed);
+  return mine.some((m) => m.gradeSeparated) && !mine.some((m) => !m.gradeSeparated && m.lanes.includes(i));
+}
 const slipMoves = (geometry) => geometry.movements.filter((mv) => mv.freeLeft && mv.allowed && mv.path && mv.path.length > 2);
 
 /* ------------------------------------ asphalt (opaque shapes; may be composited with opacity) ------------------------------------ */
 export function drawAsphalt(c, geometry, cl) {
   const rb = geometry.roundabout;
-  c.fillStyle = cl.asphalt;
-  for (const a of geometry.arms) {
+  const ordered = [...geometry.arms.filter((x) => x.role === "service"), ...geometry.arms.filter((x) => x.role !== "service")];
+  for (const a of ordered) {
+    c.fillStyle = a.role === "service" ? (cl.asphaltSvc || cl.asphalt) : cl.asphalt;
     const far = armFar(a), k = a.kerbOffset;
     if (rb) { // slightly flared entry/exit towards the ring
       const s0 = a.stopDist || 12, s1 = Math.max(2, rb.rOuter - 2), fl = 2.2;
@@ -118,6 +145,7 @@ export function drawAsphalt(c, geometry, cl) {
     const right = armLine(a, 0, far, k), left = armLine(a, 0, far, -k);
     tracePoly(c, [...right, ...left.reverse()]); c.fill();
   }
+  c.fillStyle = cl.asphalt;
   tracePoly(c, geometry.junction.polygon); c.fill();
   // slip-lane carriageways (outlined so the kerb shows through when asphalt is translucent)
   for (const mv of slipMoves(geometry)) {
@@ -139,6 +167,21 @@ export function drawMedians(c, geometry, cl) {
     c.strokeStyle = cl.islandEdge; c.globalAlpha = 0.35; c.lineWidth = 0.15; c.setLineDash([2, 3]);
     strokePath(c, armLine(a, (a.stopDist || 12) + a.medianW / 2, armFar(a), 0));
     c.setLineDash([]); c.globalAlpha = 1;
+  }
+}
+
+/** The raised strip between a main road and a service road running beside it (from the stop lines outward). */
+export function drawSeparators(c, geometry, cl) {
+  for (const sv of geometry.arms) {
+    if (sv.role !== "service") continue;
+    const main = geometry.arms.find((x) => x.id === sv.serviceOf);
+    if (!main) continue;
+    const lat = (sv.off[0] - main.off[0]) * main.p[0] + (sv.off[1] - main.off[1]) * main.p[1];
+    const sg = lat >= 0 ? 1 : -1;
+    const s0 = Math.max(main.stopDist, sv.stopDist) || 12, far = Math.min(armFar(main), armFar(sv));
+    const a = armLine(main, s0, far, sg * main.kerbOffset), b = armLine(sv, s0, far, -sg * sv.kerbOffset);
+    c.fillStyle = cl.island; c.strokeStyle = cl.kerb; c.lineWidth = 0.4; c.lineJoin = "round";
+    tracePoly(c, [...a, ...b.slice().reverse()]); c.fill(); c.stroke();
   }
 }
 
@@ -207,6 +250,7 @@ export function drawMarkings(c, geometry, cl) {
       c.beginPath(); c.moveTo(bx - n[0] * 0.45, by - n[1] * 0.45); c.lineTo(bx + n[0] * 0.45, by + n[1] * 0.45); c.lineTo(bx - tx * 0.9, by - ty * 0.9); c.closePath(); c.fill();
     }
   }
+  drawSeparators(c, geometry, cl);
   // kerbs along arms
   c.strokeStyle = cl.kerb; c.lineWidth = 0.45; c.lineCap = "butt";
   for (const a of geometry.arms) {
@@ -266,12 +310,12 @@ export function drawMarkings(c, geometry, cl) {
       }
     } else {
       c.strokeStyle = cl.stop; c.lineWidth = 0.4; c.setLineDash([]);
-      for (const e of a.entry) lineXY(c, e.stopLine[0], e.stopLine[1]);
+      for (const e of a.entry) if (!overFlyLane(geometry, a, e.index)) lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.fillStyle = cl.zebra;
       const k = a.kerbOffset;
       for (let x = -k + 0.5; x < k - 0.4; x += 1.1) {
         if (a.median && Math.abs(x + 0.3) < (a.medianW || 0) / 2 + 0.2) continue;
-        const cx = a.p[0] * (x + 0.3) + a.u[0] * (s0 - 3), cy = a.p[1] * (x + 0.3) + a.u[1] * (s0 - 3);
+        const cx = a.off[0] + a.p[0] * (x + 0.3) + a.u[0] * (s0 - 3), cy = a.off[1] + a.p[1] * (x + 0.3) + a.u[1] * (s0 - 3);
         c.save(); c.translate(cx, cy); c.rotate(Math.atan2(a.u[1], a.u[0]));
         c.fillRect(-1.5, -0.3, 3, 0.6); c.restore();
       }
@@ -333,7 +377,7 @@ export function fadeArmEnds(c, geometry, fadeLen = 36) {
   for (const a of geometry.arms) {
     const far = armFar(a), len = Math.min(fadeLen, (a.length || ARM_LEN) * 0.4), k = a.kerbOffset + 6;
     c.save();
-    let ox = 0, oy = 0, ang = Math.atan2(a.u[1], a.u[0]), x0 = far;
+    let ox = a.off[0], oy = a.off[1], ang = Math.atan2(a.u[1], a.u[0]), x0 = far;
     if (a.curved && a._ax) { // curved arm: fade along the end tangent
       const last = a._ax.pts.length - 1;
       ox = a._ax.pts[last][0]; oy = a._ax.pts[last][1]; ang = Math.atan2(a._ax.tan[last][1], a._ax.tan[last][0]); x0 = 0;
@@ -356,31 +400,45 @@ export function drawDeck(ctx, geometry, tf, opts = {}) {
   const cl = opts.palette || roadPalette(opts.mode || "dark");
   const c = ctx;
   c.save(); applyTransform(c, tf);
+  const RAMP = 26;
   for (const m of decks) {
-    const pts = [];
+    const pts = [], cum = [];
     let acc = 0;
     for (let i = 0; i < m.path.length; i++) {
       if (i) acc += Math.hypot(m.path[i][0] - m.path[i - 1][0], m.path[i][1] - m.path[i - 1][1]);
-      if (acc >= m.stopS - 14 && acc <= m.exitS + 14) pts.push(m.path[i]);
+      if (acc >= m.stopS - 46 && acc <= m.exitS + 46) { pts.push(m.path[i]); cum.push(acc); }
     }
-    if (pts.length < 2) continue;
-    const trace = (dx, dy) => { c.beginPath(); pts.forEach((p, i) => (i ? c.lineTo(p[0] + dx, p[1] + dy) : c.moveTo(p[0] + dx, p[1] + dy))); };
-    c.lineJoin = "round"; c.lineCap = "butt";
-    const w = 3.5 * Math.max(1, m.lanes.length) + 0.4;
-    c.strokeStyle = "rgba(0,0,0,.38)"; c.lineWidth = w + 1.4; trace(0.9, -0.9); c.stroke();
-    c.strokeStyle = cl.deck; c.lineWidth = w; trace(0, 0); c.stroke();
-    c.strokeStyle = cl.deckEdge; c.lineWidth = 0.35;
-    for (const sgn of [-1, 1]) { // parapets
-      c.beginPath();
-      pts.forEach((p, i) => {
-        const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
-        const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
-        const x = p[0] - (ty / l) * (w / 2 - 0.2) * sgn, y = p[1] + (tx / l) * (w / 2 - 0.2) * sgn;
-        i ? c.lineTo(x, y) : c.moveTo(x, y);
-      });
-      c.stroke();
+    if (pts.length < 3) continue;
+    const full = 3.5 * Math.max(1, m.lanes.length) + 0.6;
+    const total = cum[cum.length - 1] - cum[0];
+    // half width: a narrow ramp mouth widening to the full deck, so the deck reads as rising out of the road
+    const half = (i) => { const t = Math.min(cum[i] - cum[0], cum[cum.length - 1] - cum[i]); return (full / 2) * (0.55 + 0.45 * Math.min(1, t / Math.min(RAMP, total / 2))); };
+    const side = (sg, grow) => pts.map((p, i) => {
+      const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
+      const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
+      const h = half(i) + grow;
+      return [p[0] - (ty / l) * h * sg, p[1] + (tx / l) * h * sg];
+    });
+    const ribbon = (grow, dx = 0, dy = 0) => [...side(1, grow), ...side(-1, grow).reverse()].map((p) => [p[0] + dx, p[1] + dy]);
+    c.lineJoin = "round";
+    c.fillStyle = "rgba(0,0,0,.34)"; tracePoly(c, ribbon(0.5, 1.6, -1.6)); c.fill();
+    c.fillStyle = cl.deck; tracePoly(c, ribbon(0)); c.fill();
+    c.strokeStyle = cl.deckEdge; c.lineWidth = 0.4;
+    for (const sg of [1, -1]) strokePath(c, side(sg, 0));
+    c.strokeStyle = "rgba(255,255,255,.55)"; c.lineWidth = 0.12; c.setLineDash([3, 4]); strokePath(c, pts); c.setLineDash([]);
+    // lane dashes on the deck
+    if (m.lanes.length > 1) {
+      c.strokeStyle = "rgba(255,255,255,.4)"; c.lineWidth = 0.1; c.setLineDash([2, 4]);
+      for (let k = 1; k < m.lanes.length; k++) {
+        const o = (k - m.lanes.length / 2) * 3.5;
+        strokePath(c, pts.map((p, i) => {
+          const q = pts[Math.min(pts.length - 1, i + 1)], r = pts[Math.max(0, i - 1)];
+          const tx = q[0] - r[0], ty = q[1] - r[1], l = Math.hypot(tx, ty) || 1;
+          return [p[0] - (ty / l) * o, p[1] + (tx / l) * o];
+        }));
+      }
+      c.setLineDash([]);
     }
-    c.strokeStyle = "rgba(255,255,255,.55)"; c.lineWidth = 0.12; c.setLineDash([3, 4]); trace(0, 0); c.stroke(); c.setLineDash([]);
   }
   c.restore();
   return true;
@@ -420,9 +478,11 @@ export function drawSignals(ctx, geometry, signalState, tf, opts = {}) {
       lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.restore();
     });
+    if (ls[ai].every((q) => q === "none")) return;
     const best = ls[ai].reduce((m, s) => (m === "green" || s === "green" ? "green" : m === "amber" || s === "amber" ? "amber" : s === "red" || m === "red" ? "red" : "none"), "none");
     const s0 = (a.stopDist || 12) + 3, k = a.kerbOffset + 1.3;
-    c.save(); c.translate(a.u[0] * s0 + a.p[0] * k, a.u[1] * s0 + a.p[1] * k); c.rotate(Math.atan2(a.u[1], a.u[0]));
+    const hp = armPoint(a, s0, k);
+    c.save(); c.translate(hp[0], hp[1]); c.rotate(Math.atan2(a.u[1], a.u[0]));
     c.fillStyle = cl.head;
     rrect(c, -1.9, -0.65, 3.8, 1.3, 0.5); c.fill();
     ["red", "amber", "green"].forEach((nm, i) => {

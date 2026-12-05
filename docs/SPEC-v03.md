@@ -5,13 +5,13 @@ User feedback on v0.2:
 - Roads and dividers can't be edited, added or removed.
 - No vehicles move after importing a real junction, because OSM imports have every volume at 0. The animation is also
   hidden behind Compare → Live simulation.
-- The user wants a visual tool like the crowd-sim video, not mainly numbers.
+- The user wants a visual tool like a crowd simulation, not mainly numbers.
 
 ## Product shape
 The **map is the workspace**. After a junction loads (OSM, template, or traced by hand), the user sees it drawn to scale
 **on the real map, or satellite imagery, or their own uploaded image**, with **vehicles already animating**. The user edits
 roads directly on the map and the animation updates live. A **Design A / Design B** switch plus a **split view** shows both
-designs animating side by side on one clock (like the video's before/after). Numbers live in a collapsible panel under
+designs animating side by side on one clock (like a before/after video). Numbers live in a collapsible panel under
 the canvas, and the existing table editor stays available as "Advanced".
 
 ## Data contract changes (`imvt/models.py`, PM-approved)

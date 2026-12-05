@@ -1,0 +1,1090 @@
+[
+ {
+  "name": "interchange",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NR",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NL",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "SR",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "S",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "SL",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "S",
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "N",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "SL",
+   "E:through": "W",
+   "E:right": "NR",
+   "E:u_turn": "E",
+   "W:left": "NL",
+   "W:through": "E",
+   "W:right": "SR",
+   "W:u_turn": "W",
+   "NR:left": "E",
+   "NR:through": "SL",
+   "NR:right": "W",
+   "NR:u_turn": "NR",
+   "NL:left": "E",
+   "NL:through": "SR",
+   "NL:right": "W",
+   "NL:u_turn": "NL",
+   "SR:left": "W",
+   "SR:through": "NL",
+   "SR:right": "E",
+   "SR:u_turn": "SR",
+   "SL:left": "W",
+   "SL:through": "NR",
+   "SL:right": "E",
+   "SL:u_turn": "SL"
+  }
+ },
+ {
+  "name": "interchange_rotated_offset",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 10.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 190.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 100.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 280.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -4.0,
+     -25.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NR",
+    "name": "",
+    "bearing_deg": 10.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     -3.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NL",
+    "name": "",
+    "bearing_deg": 10.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     3.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "SR",
+    "name": "",
+    "bearing_deg": 190.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     3.0
+    ],
+    "role": "service",
+    "service_of": "S",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "SL",
+    "name": "",
+    "bearing_deg": 190.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     -3.0
+    ],
+    "role": "service",
+    "service_of": "S",
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "N",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "SL",
+   "E:through": "W",
+   "E:right": "NR",
+   "E:u_turn": "E",
+   "W:left": "NL",
+   "W:through": "E",
+   "W:right": "SR",
+   "W:u_turn": "W",
+   "NR:left": "E",
+   "NR:through": "SL",
+   "NR:right": "W",
+   "NR:u_turn": "NR",
+   "NL:left": "E",
+   "NL:through": "SR",
+   "NL:right": "W",
+   "NL:u_turn": "NL",
+   "SR:left": "W",
+   "SR:through": "NL",
+   "SR:right": "E",
+   "SR:u_turn": "SR",
+   "SL:left": "W",
+   "SL:through": "NR",
+   "SL:right": "E",
+   "SL:u_turn": "SL"
+  }
+ },
+ {
+  "name": "one_sided_service",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NR",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "NR",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "S",
+   "E:through": "W",
+   "E:right": "NR",
+   "E:u_turn": "E",
+   "W:left": "NR",
+   "W:through": "E",
+   "W:right": "S",
+   "W:u_turn": "W",
+   "NR:left": "E",
+   "NR:through": "S",
+   "NR:right": "W",
+   "NR:u_turn": "NR"
+  }
+ },
+ {
+  "name": "service_without_exit",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NR",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 0,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NL",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "NL",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "S",
+   "E:through": "W",
+   "E:right": "NL",
+   "E:u_turn": "E",
+   "W:left": "NL",
+   "W:through": "E",
+   "W:right": "S",
+   "W:u_turn": "W",
+   "NR:left": "E",
+   "NR:through": "S",
+   "NR:right": "W",
+   "NR:u_turn": null,
+   "NL:left": "E",
+   "NL:through": "S",
+   "NL:right": "W",
+   "NL:u_turn": "NL"
+  }
+ },
+ {
+  "name": "flyover_no_service",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "N",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "S",
+   "E:through": "W",
+   "E:right": "N",
+   "E:u_turn": "E",
+   "W:left": "N",
+   "W:through": "E",
+   "W:right": "S",
+   "W:u_turn": "W"
+  }
+ },
+ {
+  "name": "plain_offsets",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     3.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "S",
+    "name": "",
+    "bearing_deg": 180.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -3.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     -20.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": "S",
+   "N:right": "W",
+   "N:u_turn": "N",
+   "S:left": "W",
+   "S:through": "N",
+   "S:right": "E",
+   "S:u_turn": "S",
+   "E:left": "S",
+   "E:through": "W",
+   "E:right": "N",
+   "E:u_turn": "E",
+   "W:left": "N",
+   "W:through": "E",
+   "W:right": "S",
+   "W:u_turn": "W"
+  }
+ },
+ {
+  "name": "skewed",
+  "approaches": [
+   {
+    "id": "A",
+    "name": "",
+    "bearing_deg": 10.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "B",
+    "name": "",
+    "bearing_deg": 95.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "C",
+    "name": "",
+    "bearing_deg": 200.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "D",
+    "name": "",
+    "bearing_deg": 280.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "A:left": "B",
+   "A:through": "C",
+   "A:right": "D",
+   "A:u_turn": "A",
+   "B:left": "C",
+   "B:through": "D",
+   "B:right": "A",
+   "B:u_turn": "B",
+   "C:left": "D",
+   "C:through": "A",
+   "C:right": "B",
+   "C:u_turn": "C",
+   "D:left": "A",
+   "D:through": "B",
+   "D:right": "C",
+   "D:u_turn": "D"
+  }
+ },
+ {
+  "name": "t_junction_flyover",
+  "approaches": [
+   {
+    "id": "N",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": true,
+    "shape": []
+   },
+   {
+    "id": "E",
+    "name": "",
+    "bearing_deg": 90.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "W",
+    "name": "",
+    "bearing_deg": 270.0,
+    "lanes": 2,
+    "exit_lanes": 2,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     0.0,
+     0.0
+    ],
+    "role": "main",
+    "service_of": null,
+    "flyover": false,
+    "shape": []
+   },
+   {
+    "id": "NL",
+    "name": "",
+    "bearing_deg": 0.0,
+    "lanes": 1,
+    "exit_lanes": 1,
+    "lane_width_m": 3.5,
+    "free_left": false,
+    "exit_only": false,
+    "median_m": 0.0,
+    "length_m": 120.0,
+    "attach_offset_m": [
+     -15.0,
+     0.0
+    ],
+    "role": "service",
+    "service_of": "N",
+    "flyover": false,
+    "shape": []
+   }
+  ],
+  "expected": {
+   "N:left": "E",
+   "N:through": null,
+   "N:right": "W",
+   "N:u_turn": "N",
+   "E:left": null,
+   "E:through": "W",
+   "E:right": "NL",
+   "E:u_turn": "E",
+   "W:left": "NL",
+   "W:through": "E",
+   "W:right": null,
+   "W:u_turn": "W",
+   "NL:left": "E",
+   "NL:through": null,
+   "NL:right": "W",
+   "NL:u_turn": "NL"
+  }
+ }
+]

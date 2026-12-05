@@ -53,10 +53,10 @@ def test_cross_4way():
     assert set(arms) == {"N", "E", "S", "W"}
     for a in arms.values():
         assert a.lanes == 2 and a.exit_lanes == 2 and not a.exit_only
-    assert arms["N"].name == "MG Road" and arms["E"].name == "Brigade Road"
+    assert arms["N"].name == "Main Street" and arms["E"].name == "Cross Road A"
     assert arms["N"].bearing_deg == pytest.approx(0, abs=1) or arms["N"].bearing_deg > 359
     assert arms["E"].bearing_deg == pytest.approx(90, abs=1)
-    assert sc.junction_name == "MG Road × Brigade Road"
+    assert sc.junction_name == "Main Street × Cross Road A"
     assert sc.lat == pytest.approx(LAT0, abs=1e-5)
     assert len(sc.movements) == 12  # footway ignored, 3 turns x 4 arms
 
@@ -85,7 +85,7 @@ def test_divided_arterial_is_one_junction():
     assert (arms["E"].lanes, arms["E"].exit_lanes) == (2, 2)
     assert (arms["W"].lanes, arms["W"].exit_lanes) == (2, 2)
     assert not any(a.exit_only for a in arms.values())
-    assert sc.junction_name == "Outer Ring Road × Brigade Road"
+    assert sc.junction_name == "Arterial 1 × Cross Road A"
     # the junction centre is midway between the two carriageways
     assert sc.lon == pytest.approx(LON0, abs=1e-6)
 
@@ -123,8 +123,8 @@ def test_two_junctions_picks_nearest():
     second = osm.extract_junction(doc, LAT0 + 260 / M_PER_DEG_LAT, LON0)
     assert first.lat == pytest.approx(LAT0, abs=2e-6)
     assert second.lat == pytest.approx(lat2, abs=2e-6)
-    assert first.junction_name == "Hosur Road × First Cross"
-    assert second.junction_name == "Hosur Road × Second Cross"
+    assert first.junction_name == "Arterial 2 × First Cross"
+    assert second.junction_name == "Arterial 2 × Second Cross"
     assert set(by_id(first)) == {"N", "E", "S", "W"}
 
 
@@ -194,13 +194,13 @@ def test_fetch_osm_with_mock_transport():
     assert osm.extract_junction(data, LAT0, LON0).approaches
 
 
-def test_fetch_osm_http_error_propagates():
+def test_fetch_osm_http_error_becomes_map_server_unavailable():
     async def run():
         transport = httpx.MockTransport(lambda r: httpx.Response(429, text="busy"))
         async with httpx.AsyncClient(transport=transport) as client:
             await osm.fetch_osm(LAT0, LON0, client=client)
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(osm.MapServerUnavailable):
         asyncio.run(run())
 
 
@@ -220,7 +220,7 @@ def test_fetch_osm_default_client(monkeypatch):
     monkeypatch.setattr(osm.httpx, "AsyncClient", factory)
     assert asyncio.run(osm.fetch_osm(LAT0, LON0)) == {"elements": []}
     assert seen["ua"] == f"IMVT/{__version__}"
-    assert seen["timeout"] == 30
+    assert seen["timeout"] == osm.REQUEST_TIMEOUT_S
 
 
 # ------------------------------------------------------------------ default / blank scenarios
@@ -346,7 +346,7 @@ def test_divided_fixtures_have_median():
     # carriageways 20 m apart; half-widths (2+3) lanes x 3.5 / 2 = 8.75 m
     assert arterial["N"].median_m == pytest.approx(11.2, abs=0.1)
     assert arterial["S"].median_m == pytest.approx(11.2, abs=0.1)
-    assert arterial["E"].median_m == 0  # Brigade Road is a single way
+    assert arterial["E"].median_m == 0  # Cross Road A is a single way
     wide = by_id(osm.extract_junction(load("wide_divided"), LAT0, LON0))
     assert wide["N"].median_m > 0 and wide["S"].median_m > 0
     assert wide["E"].median_m == 0 and wide["W"].median_m == 0
@@ -479,7 +479,7 @@ def _copies(doc: dict, n: int, spacing_m: float) -> dict:
 def test_list_junctions_two_junctions_sorted_by_distance():
     doc = load("two_junctions")
     found = osm.list_junctions(doc, LAT0, LON0, radius_m=400)
-    assert [c.name for c in found] == ["Hosur Road × First Cross", "Hosur Road × Second Cross"]
+    assert [c.name for c in found] == ["Arterial 2 × First Cross", "Arterial 2 × Second Cross"]
     assert found[0].distance_m < found[1].distance_m
     assert all(c.arms == 4 for c in found)
     assert found[0].lat == pytest.approx(LAT0, abs=2e-6)
@@ -488,7 +488,7 @@ def test_list_junctions_two_junctions_sorted_by_distance():
 def test_list_junctions_radius_filters():
     doc = load("two_junctions")
     found = osm.list_junctions(doc, LAT0, LON0, radius_m=150)
-    assert [c.name for c in found] == ["Hosur Road × First Cross"]
+    assert [c.name for c in found] == ["Arterial 2 × First Cross"]
 
 
 def test_list_junctions_empty_when_none():

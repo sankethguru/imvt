@@ -33,6 +33,20 @@ before relying on absolute numbers.
   the synthetic frame (centre at the origin), and the arm node sits at the shape's end. Straight arms keep
   the 200 m straight edge and no `shape` attribute.
 
+## Big junctions (OSM import)
+- **Clustering.** Junction nodes (three or more distinct neighbours) within 30 m of the cluster are added, chained,
+  up to 180 m from the nearest one to the pin. A multi-level interchange with service roads becomes one junction.
+- **Flyovers.** A way tagged `bridge`, `tunnel` or a `layer` other than 0 that passes through the cluster without
+  sharing a node with it sets `flyover` on the main arms whose bearing matches it (within 25 degrees, either
+  direction). Their through movements are grade-separated.
+- **Service roads.** An arm parallel to a flyover road, 8-40 m to its side, and with a main arm at the same end,
+  becomes `role: "service"` with `service_of` set to that main road. Because the flyover road's through traffic
+  bypasses the junction, its own at-grade left and right movements are disallowed and the service road carries them.
+- **Joining points.** An arm whose mouth is more than 10 m from the cluster centroid gets `attach_offset_m` (at most
+  150 m). Its `shape` stays in centre-relative metres and starts after the mouth.
+- **Limits.** At most 12 roads are kept; the least important highway classes are dropped first. These rules are
+  heuristics on tagging that varies between mappers: check imported interchanges by eye.
+
 ## Lane discipline
 - `Scenario.lane_discipline` (0 to 1, default 1) describes the simulated traffic behaviour. 1 is strict lane
   discipline, where vehicles keep to their lanes. 0 is no lane discipline, where vehicles use the whole
@@ -53,7 +67,7 @@ until counts are entered (`volume_source: "counted"`).
 - An approach's total is that rate times its entry lanes. It is split 60% through, 20% left and
   20% right, renormalised over the movements that exist (a T-stem with left and right gets 50/50).
 - These numbers are a **placeholder** chosen for illustration. They are not measured, not
-  calibrated to Bangalore or any other city, and ignore peaks, time of day, and the vehicle mix.
+  calibrated to any particular city, and ignore peaks, time of day, and the vehicle mix.
   Replace them with counts before using any absolute delay, queue or throughput figure, and
   compare designs only on the same volumes.
 

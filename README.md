@@ -21,23 +21,35 @@ It is built for Indian mixed traffic and left-hand driving.
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
 
+## What's new in v0.5
+
+- **Cleaner layout**: one search box with **Go**, a **New** menu (pick on the map, paste a link, blank templates, import),
+  a slim tool rail, a road panel docked beside the map, a compact simulation pill and friendly toasts.
+- **One design by default**: press **+ Compare with another option** to add Option B. The tabs, split view and comparison
+  only appear then.
+- **Fix geometry on the map**: move the junction centre only (road ends stay put) or everything, rotate the junction, and
+  drag each road's joining point to offset it. Arrow keys nudge by 1 m.
+- **Big junctions**: up to 12 roads, a **Flyover / underpass** toggle per road, and **service roads** beside a main road
+  (left, right or both) that carry the turning traffic.
+- **Reliable import**: retries, backup map servers (`IMVT_OVERPASS_URL` takes a list), an on-disk cache, wider search for big
+  junctions, bridges detected as flyovers and parallel roads as service roads, and a suggested layout when no clear
+  junction is found.
+
 ## What's new in v0.4
 
-- **Curved roads**: select a road, tap **+** to add bend points, drag them to shape the road, and double-click or long-press one
-  to remove it. **Straighten road** resets the shape. Imports from OpenStreetMap pick up real road bends automatically.
-- **Lane discipline**: in the Tune panel, set each design to Strict, Moderate or Chaotic (a 0–1 slider). At low discipline,
-  vehicles use the whole carriageway, two-wheelers and autos fill gaps and creep to the front, and cars straddle lanes. This
-  affects the live simulation only. The analytic numbers already size capacity by carriageway width (IRC:SP:41).
+- **Curved roads**: select a road, tap **+** to add bend points, drag them, double-click or long-press to remove one.
+  **Straighten road** resets the shape. OpenStreetMap imports pick up real road bends.
+- **Lane discipline**: Strict, Moderate or Chaotic per design in the Tune panel (live simulation only).
 
 ## Screenshots
 
-**Map workspace (v0.3)**: draw or import a junction and vehicles start moving immediately. Split view runs Design A
-and Design B on the same random traffic. Here the signal is replaced with a roundabout.
+**Map workspace**: an interchange with flyovers on the north–south road and service roads on both sides, with vehicles
+already moving. Option B was added with **+ Compare with another option**.
 
-![Workspace split view](docs/img/workspace-split.png)
+![Workspace](docs/img/workspace-split.png)
 
-**Edit roads on the map**: tap a road to change lanes, divider, one-way, free left or length, or to delete it. Drag its
-end to rotate or extend it, add new roads, and undo or redo. Layers: OpenStreetMap, satellite, or your own image to trace.
+**Edit roads on the map**: the road panel docks beside the map: lanes, divider, traffic direction, free left, flyover,
+service roads and shape.
 
 ![Map editor](docs/img/map-editor.png)
 
@@ -45,12 +57,11 @@ end to rotate or extend it, add new roads, and undo or redo. Layers: OpenStreetM
 
 ![Flow diagram](docs/img/flow-diagram.png)
 
-**Junction view**: lanes tinted by level of service. Here the proposed design adds a flyover.
+**Junction view**: an interchange with flyover decks, service roads and signal phases.
 
 ![Junction view](docs/img/junction-view.png)
 
-**Live simulation**: the same random traffic through both designs. Queues build at red lights and
-jammed vehicles turn red. Sliders set demand and the two-wheeler share live.
+**Live simulation**: queues build at red lights, flyover traffic passes over the junction, and jammed vehicles turn red.
 
 ![Live simulation](docs/img/live-simulation.png)
 
@@ -134,9 +145,33 @@ Human-readable output is a compact table. `--json` prints the model JSON defined
 |---|---|---|
 | `IMVT_HOST` | `0.0.0.0` | Address the server binds to |
 | `IMVT_PORT` | `8080` | Port the server listens on |
-| `IMVT_OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint used for OpenStreetMap queries |
+| `IMVT_OVERPASS_URL` | `https://overpass-api.de/api/interpreter,https://overpass.kumi.systems/api/interpreter` | Overpass API endpoints for OpenStreetMap queries: one URL or a comma-separated list, tried in order (see [Reliable map import](#reliable-map-import)) |
+| `IMVT_CACHE_DIR` | `~/.cache/imvt` (`/data/cache` in Docker) | Directory for cached Overpass responses (7-day expiry, 200 MB cap, least recently used removed first). `off` disables the cache |
 | `IMVT_CORS_ORIGINS` | none | Comma-separated origins allowed to call the API from a browser |
 | `IMVT_IMAGERY_URL` | Esri World Imagery tile URL (`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`) | Leaflet tile URL template using `{z}`, `{x}` and `{y}` placeholders for the satellite background. Set to `off` to hide the satellite layer; reported by `/api/health` as `imagery_url` |
+
+### Reliable map import
+
+Junctions are read from [OpenStreetMap](https://www.openstreetmap.org/) through the public
+[Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API). IMVT tries each server in
+`IMVT_OVERPASS_URL` in turn. On a 429, a 5xx or a timeout it retries the same server after 0.5 s, 1 s and 2 s, then
+moves to the next server. A whole lookup is limited to 45 s. If nothing answers, `/api/junction` returns
+`503` with `{"detail": "...", "code": "map_server_unavailable"}`.
+
+The built-in list holds two well-known public instances from the OSM wiki's list of Overpass servers:
+`https://overpass-api.de/api/interpreter` (the main instance) and `https://overpass.kumi.systems/api/interpreter`.
+To add more, or to use your own server, set `IMVT_OVERPASS_URL` to a comma-separated list, for example
+`IMVT_OVERPASS_URL="https://overpass.example.org/api/interpreter,https://overpass-api.de/api/interpreter"`.
+Public servers have fair-use limits, so please keep the cache on.
+
+Responses are cached on disk by rounded position and radius (`IMVT_CACHE_DIR`). With Docker Compose the cache lives in
+the `imvt-cache` volume; `install.sh` creates the cache directory.
+
+Big interchanges are handled too: the junction grows to cover candidates up to 180 m from the pin, bridges and tunnels
+that cross it mark the matching road as a **flyover**, parallel roads 8-40 m beside a flyover road become **service
+roads**, and roads that join far from the centre get a joining-point offset (up to 12 roads). If no junction is found,
+`/api/junction` answers `404` with `code: "no_junction"` and a `fallback` template laid along the nearest roads.
+`/api/nearby_roads?lat=&lon=&radius_m=200` returns the drivable ways around a point as GeoJSON.
 
 ## How the model works
 

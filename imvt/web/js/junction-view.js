@@ -133,6 +133,12 @@ export function renderJunction(container, scenario, opts = {}) {
       gKerb.append(el("path", { d: sh, "stroke-width": 1.8, "stroke-linejoin": "round" }));
       gAsph.append(el("path", { d: sh }));
     }
+    // service roads: a lighter surface, and the box drawn over their inner ends
+    for (const a of arms) {
+      if (a.role !== "service") continue;
+      gAsph.append(el("path", { d: dPath(armPoly(a), true), style: "fill:#fff;fill-opacity:.13;stroke:none" }));
+    }
+    if (!rb) gAsph.append(el("path", { d: dPath(geom.junction.polygon, true), style: "stroke:none" }));
     for (const path of slips) {
       const d = dPath(path.filter((_, i) => i % 2 === 0 || i === path.length - 1));
       gKerb.append(el("path", { d, fill: "none", "stroke-width": 3.5 + 1.8, "stroke-linejoin": "round", "stroke-linecap": "butt", class: "jv-stroke-kerb" }));
@@ -201,6 +207,17 @@ export function renderJunction(container, scenario, opts = {}) {
         return s > far ? [pt[0] - a.u[0] * (s - far), pt[1] - a.u[1] * (s - far)] : pt;
       });
       gIsl.append(el("path", { d: dPath(pts, true), class: "jv-island-shape", "stroke-width": 0.5 }));
+    }
+    // raised separators between a main road and its service roads
+    for (const sv of arms) {
+      if (sv.role !== "service") continue;
+      const main = arms.find((x) => x.id === sv.serviceOf);
+      if (!main) continue;
+      const lat = (sv.off[0] - main.off[0]) * main.p[0] + (sv.off[1] - main.off[1]) * main.p[1];
+      const sg = lat >= 0 ? 1 : -1;
+      const s0 = Math.max(main.stopDist, sv.stopDist), s1 = Math.min(s0 + vl(main) + 8, main.stopDist + main.length);
+      const A = armLine(main, s0, s1, sg * main.kerbOffset), B = armLine(sv, s0, Math.min(s1, sv.stopDist + sv.length), -sg * sv.kerbOffset);
+      gIsl.append(el("path", { d: dPath([...A, ...B.slice().reverse()], true), class: "jv-island-shape", "stroke-width": 0.5 }));
     }
     root.append(gIsl);
 
@@ -279,8 +296,11 @@ export function renderJunction(container, scenario, opts = {}) {
 
     // stop lines (or give-way lines), coloured per lane when a phase is selected
     const laneState = new Map();
+    const atGrade = new Map();
     for (const a of arms) {
-      const st = a.entry.map(() => (phase ? "red" : "none"));
+      const used = a.entry.map((_, i) => movements.some((m) => m.from === a.id && m.allowed && !m.gradeSeparated && m.lanes.includes(i)));
+      const st = a.entry.map((_, i) => (phase && used[i] ? "red" : "none"));
+      atGrade.set(a.id, used);
       if (phase) {
         for (const m of movements) {
           if (m.from !== a.id || !m.allowed || m.gradeSeparated) continue;
@@ -294,6 +314,7 @@ export function renderJunction(container, scenario, opts = {}) {
     for (const a of arms) {
       const st = laneState.get(a.id);
       for (const lane of a.entry) {
+        if (!atGrade.get(a.id)[lane.index] && movements.some((m) => m.from === a.id && m.gradeSeparated)) continue;   // flyover lanes never stop
         const [p0, p1] = lane.stopLine;
         const col = st[lane.index];
         gS.append(el("path", { d: lineD(p0, p1), class: "jv-white", "stroke-width": rb ? 0.4 : 0.7, "stroke-dasharray": rb ? "1.2 0.9" : null }));
@@ -390,7 +411,7 @@ export function renderJunction(container, scenario, opts = {}) {
     // signal heads and labels
     const gL = el("g", { class: "jv-labels" });
     for (const a of arms) {
-      if (isSignal && a.nEntry > 0) {
+      if (isSignal && a.nEntry > 0 && atGrade.get(a.id).some(Boolean)) {
         const st = laneState.get(a.id);
         let state1 = "none";
         if (phase) state1 = st.includes("green") ? "green" : "red";
@@ -407,7 +428,8 @@ export function renderJunction(container, scenario, opts = {}) {
       }
       // arm label chip
       const c = onArm(a, a.stopDist + vl(a) - 5, 0);
-      const name = (a.name || "").length > 24 ? a.name.slice(0, 23) + "…" : a.name || "";
+      const crowded = a.role === "service" || arms.some((x) => x.serviceOf === a.id);
+      const name = crowded ? "" : (a.name || "").length > 24 ? a.name.slice(0, 23) + "…" : a.name || "";
       const wChip = Math.max(sizeFs * 2.4, name.length * sizeFs * 0.56 + 3);
       const hChip = name ? sizeFs * 2.5 : sizeFs * 1.7;
       gL.append(el("rect", { x: r2(c[0] - wChip / 2), y: r2(-c[1] - hChip / 2), width: r2(wChip), height: r2(hChip), rx: 1.2, class: "jv-chip" }));

@@ -13,7 +13,7 @@
 import { buildGeometry } from "./geom.js";
 import { createSim, laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
-import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar } from "./draw-roads.js";
+import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot } from "./draw-roads.js";
 
 /* geo.js (Agent E) with a local fallback of the same signature so this module never fails to load. */
 let geo;
@@ -243,8 +243,7 @@ export function createSimLayer(L, map, opts = {}) {
     c.font = `700 ${11 * d}px system-ui,Segoe UI,sans-serif`; c.textBaseline = "middle"; c.textAlign = "left";
     for (const a of geometry.arms) {
       const q = (st.perApproach[a.id] || { queue: 0 }).queue;
-      const dist = Math.min(armFar(a) - 6, (a.stopDist || 12) + 42);
-      const wx = a.u[0] * dist + a.p[0] * (a.kerbOffset + 3), wy = a.u[1] * dist + a.p[1] * (a.kerbOffset + 3);
+      const [wx, wy] = chipSpot(geometry, a, 42, 3);
       const px = tf.ox + wx * tf.scale, py = tf.oy - wy * tf.scale;
       if (px < -60 || py < -30 || px > tf.width + 60 || py > tf.height + 30) continue;
       const label = `${a.id}`, num = String(q);

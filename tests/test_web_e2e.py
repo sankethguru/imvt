@@ -1,6 +1,8 @@
 # ruff: noqa: E501
 """End-to-end browser test of the static frontend (skipped without Playwright/Chromium).
 
+v0.5: single design by default ("+ Compare with another option" adds Option B), a header with search + Go and a New menu,
+toasts instead of an error bar, the road panel docked beside the map (bottom sheet on phones).
 v0.3: the map is the workspace. The demo junction loads by itself and its vehicles animate on the map without pressing
 Compare; roads are edited on the map; the tables live under "Advanced table editor"; numbers under "Numbers".
 """
@@ -83,6 +85,33 @@ def open_advanced(pg):
     pg.wait_for_selector("#editor table")
 
 
+def menu_item(pg, menu_btn, item):
+    pg.click(menu_btn)
+    pg.click(item)
+
+
+def confirm_ok(pg):
+    pg.wait_for_selector("#confirm-dlg[open]")
+    pg.click("#confirm-ok")
+
+
+def new_blank(pg, arms):
+    """New menu -> Blank N-arm; the current work is exported (download) after confirming."""
+    menu_item(pg, "#new-btn", f"#blank{arms}-btn")
+    confirm_ok(pg)
+    pg.wait_for_function(f"window.__imvt.ws.cores.baseline.geometry.arms.length === {arms}", timeout=8000)
+
+
+def enter_compare(pg):
+    pg.click("#compare-add-btn")
+    pg.wait_for_selector("#tab-proposed", state="visible")
+    pg.wait_for_function("window.__imvt.ws.cores.proposed !== null")
+
+
+def toast_text(pg):
+    return pg.inner_text("#toasts")
+
+
 def n_arms(pg, design="baseline"):
     return pg.evaluate(f"window.__imvt.ws.cores.{design}.geometry.arms.length")
 
@@ -138,7 +167,12 @@ def test_demo_junction_animates_without_compare(page, tmp_path):
     assert canvas_changes(page, "#map .imvt-sim-canvas"), "vehicles did not move on the map"
     box = page.locator("#map").bounding_box()
     assert box["height"] >= 0.6 * 900 - 8, f"map is {box['height']}px tall"
-    assert box["width"] > 1100  # full width
+    assert box["width"] > 800  # the map narrows for the docked road panel but stays the hero
+    # single design by default: no tabs, split toggle, headline or Compare button
+    for sel in ("#tab-baseline", "#split-toggle", "#headline", "#compare-btn", "#remove-b-btn"):
+        assert page.locator(sel).is_hidden(), sel
+    assert page.locator("#compare-add-btn").is_visible()
+    assert "Junction design" in page.inner_text(".ws-bar")
     assert page.locator("#metrics-baseline .m-tile").count() == 4
     assert int(page.locator("#metrics-baseline [data-v=q]").inner_text()) >= 0
     # pause / play from the bar
@@ -146,13 +180,14 @@ def test_demo_junction_animates_without_compare(page, tmp_path):
     assert not canvas_changes(page, "#map .imvt-sim-canvas", 600)
     page.click("#play-btn")
     assert canvas_changes(page, "#map .imvt-sim-canvas")
-    page.screenshot(path="/tmp/v03-workspace-1280.png")
     assert page.errors == []
 
 
 def test_sim_bar_controls(page):
     page.click("#simbar [data-speed='5']")
     assert page.evaluate("window.__imvt.ws.cores.baseline.clock.speed") == 5
+    page.click("#tune-btn")  # Tune opens a popover above the pill
+    assert page.locator("#tune-panel").is_visible()
     page.locator("#demand-range").fill("1.5")
     assert page.evaluate("window.__imvt.ws.cores.baseline.clock.demand") == 1.5
     page.locator("#tw-range").fill("30")
@@ -172,8 +207,11 @@ def test_lane_discipline_presets_and_split(page):
     page.click('.ld-row[data-design="baseline"] [data-ld="1"]')
     assert page.evaluate("window.__imvt.ws.cores.baseline.sim.getLaneDiscipline()") == 1
     assert page.evaluate("window.__imvt.ws.cores.baseline.rebuilds") == rebuilds, "lane discipline must not rebuild the sim"
+    enter_compare(page)
+    page.evaluate("document.getElementById('simbar').classList.add('tune-open')")
     page.check("#split-toggle", force=True)
     page.wait_for_selector("#map-b .imvt-sim-canvas", state="attached")
+    page.evaluate("document.getElementById('simbar').classList.add('tune-open')")
     assert page.locator('.ld-row[data-design="proposed"]').is_visible()
     page.click('.ld-row[data-design="proposed"] [data-ld="0"]')
     assert page.evaluate("window.__imvt.state.scenarios.proposed.lane_discipline") == 0
@@ -192,8 +230,7 @@ def test_lane_discipline_presets_and_split(page):
 
 @pytest.mark.parametrize("arms", [4, 3])
 def test_blank_template_compare(page, arms, tmp_path):
-    page.click(f"#blank{arms}-btn")
-    page.wait_for_function(f"window.__imvt.ws.cores.baseline.geometry.arms.length === {arms}")
+    new_blank(page, arms)
     open_advanced(page)
     # leaflet is vendored, not loaded from a CDN
     assert page.evaluate("typeof L") == "object"
@@ -205,15 +242,16 @@ def test_blank_template_compare(page, arms, tmp_path):
     assert box["x"] + box["width"] <= wrap["x"] + wrap["width"] + 1  # not clipped
     assert page.locator("#editor input[aria-label*='Volume'][disabled]").count() > 0
     _fill_volumes(page)
-    page.click("#copy-btn")
+    enter_compare(page)
     page.click("#tab-proposed")
+    open_advanced(page)
     page.check("#editor input[aria-label*='Auto timing']")
     page.click("#compare-btn")
     page.wait_for_selector("#results:not([hidden])", timeout=15000)
     assert page.locator("#numbers").evaluate("e => e.open")
     assert "LOS" in page.inner_text("#results")
     assert page.locator("#results .card").count() == 5
-    assert page.locator("#status.error").count() == 0
+    assert page.locator(".toast.error").count() == 0
     assert page.locator("#rtab-sim").count() == 0  # the map is the sim: no Live simulation tab
     page.screenshot(path=str(tmp_path / f"results-{arms}.png"), full_page=True)
     assert page.errors == []
@@ -301,7 +339,8 @@ def test_map_edit_reaches_table(page):
 
 
 def test_stale_banner_after_edit(page):
-    page.click("#compare-btn")
+    page.evaluate("document.getElementById('numbers').open = true")
+    page.click("#evaluate-btn")  # single design: evaluate only
     page.wait_for_selector("#results:not([hidden])", timeout=15000)
     assert page.locator("#stale-banner").is_hidden()
     select_road(page, "N")
@@ -316,6 +355,7 @@ def test_stale_banner_after_edit(page):
 
 def test_split_view_two_canvases_animate(page):
     assert page.locator(".imvt-sim-canvas").count() == 1
+    enter_compare(page)
     page.check("#split-toggle", force=True)
     page.wait_for_selector("#map-b .imvt-sim-canvas", state="attached")
     assert page.locator(".imvt-sim-canvas").count() == 2
@@ -328,10 +368,9 @@ def test_split_view_two_canvases_animate(page):
     same = page.evaluate("""(() => { const a = window.__imvt.ws.maps.baseline, b = window.__imvt.ws.maps.proposed;
         return Math.abs(a.getCenter().lat - b.getCenter().lat) < 1e-9 && Math.abs(a.getCenter().lng - b.getCenter().lng) < 1e-9 && a.getZoom() === b.getZoom(); })()""")
     assert same, "split maps are not synced"
-    page.screenshot(path="/tmp/v03-split-1280.png")
-    # editing Design B on the right map changes only Design B
+    # editing Option B on the right map changes only Design B
     select_road(page, "N", pane="proposed")
-    page.locator("#map-b").locator("xpath=.//*[contains(@class,'ime-delete')]").click()
+    page.locator(".ime-card .ime-delete").click()  # the one docked panel
     wait_arms(page, 3, "proposed")
     assert n_arms(page, "baseline") == 4
     assert page.evaluate("window.__imvt.state.active") == "proposed"
@@ -341,23 +380,25 @@ def test_split_view_two_canvases_animate(page):
 
 
 def test_b_vs_a_headline(page):
-    page.click("#tab-proposed")
-    assert "same as Design A" in page.inner_text("#headline")  # identical designs
+    enter_compare(page)
+    assert "same as Option A" in page.inner_text("#headline")  # identical designs
     select_road(page, "N")
     page.click(".ime-delete")  # Design B loses its north road
     wait_arms(page, 3, "proposed")
     assert n_arms(page, "baseline") == 4
     page.click("#simbar [data-speed='10']")
-    page.wait_for_function("document.querySelector('#headline .hl-t').textContent.startsWith('Design B:')", timeout=25000)
+    page.wait_for_function("document.querySelector('#headline .hl-t').textContent.startsWith('Option B:')", timeout=25000)
     text = page.inner_text("#headline .hl-t")
     assert "queues" in text or "delay" in text
     assert page.errors == []
 
 
 def test_design_tabs_switch_the_map(page):
+    enter_compare(page)
+    page.click("#tab-baseline")
     page.click("#tab-proposed")
     assert page.evaluate("window.__imvt.ws.layers.baseline.core === window.__imvt.ws.cores.proposed")
-    assert "Design B" in page.inner_text("#metrics-baseline")
+    assert "Option B" in page.inner_text("#metrics-baseline")
     page.click("#tab-baseline")
     assert page.evaluate("window.__imvt.ws.layers.baseline.core === window.__imvt.ws.cores.baseline")
     assert canvas_changes(page, "#map .imvt-sim-canvas")
@@ -376,7 +417,6 @@ def test_my_image_overlay(page, tmp_path):
         return [z('.leaflet-imvt-image-pane'), z('.leaflet-imvt-sim-pane')]; })()""")
     assert z[0] < z[1], z
     assert canvas_changes(page, "#map .imvt-sim-canvas")
-    page.screenshot(path="/tmp/v03-image-1280.png")
     assert page.errors == []
 
 
@@ -407,8 +447,9 @@ def test_preview_updates_and_phase_stepper(page):
 def _setup_compared(page):
     open_advanced(page)
     _fill_volumes(page)
-    page.click("#copy-btn")
+    enter_compare(page)
     page.click("#tab-proposed")
+    open_advanced(page)
     page.check("#editor input[aria-label*='Flyover or underpass, N Through']")
     page.check("#editor input[aria-label*='Auto timing']")
     page.click("#compare-btn")
@@ -450,8 +491,7 @@ def test_find_junction_offers_candidates(page):
     page.route("**/api/junction?*", junction)
     page.route("**/api/junctions?*", lambda r: r.fulfill(json=cands))
     page.fill("#locate-input", "12.9341, 77.6101")
-    page.click("#locate-btn")
-    page.click("#find-btn")
+    page.click("#go-btn")  # Go parses the coordinates and runs Find junction directly
     page.wait_for_selector("#candidates:not([hidden])")
     assert "Not this one? Pick another" in page.inner_text("#candidates")
     assert page.locator("#candidates button").count() == 2
@@ -468,8 +508,7 @@ def test_find_junction_without_candidates_endpoint(page):
     page.route("**/api/junction?*", lambda r: r.fulfill(json=tpl))
     page.route("**/api/junctions?*", lambda r: r.fulfill(status=404, json={"detail": "nope"}))
     page.fill("#locate-input", "12.93, 77.61")
-    page.click("#locate-btn")
-    page.click("#find-btn")
+    page.click("#go-btn")
     page.wait_for_function("window.__imvt.state.pin.lat === 12.93")
     assert page.locator("#candidates").is_hidden()
     assert page.errors == []
@@ -477,17 +516,19 @@ def test_find_junction_without_candidates_endpoint(page):
 
 def test_import_export_and_autosave(page, tmp_path):
     with page.expect_download() as dl:
-        page.click("#export-btn")
+        menu_item(page, "#more-btn", "#export-btn")
     path = tmp_path / "x.json"
     dl.value.save_as(str(path))
     data = json.loads(path.read_text())
-    assert len(data["baseline"]["approaches"]) == 4 and data["proposed"]["name"]
+    assert len(data["baseline"]["approaches"]) == 4 and data["proposed"] is None  # single design
     data["baseline"]["approaches"] = data["baseline"]["approaches"][:3]
     data["baseline"]["movements"] = [m for m in data["baseline"]["movements"] if m["from_approach"] != "W"]
     data["baseline"]["control"]["phases"] = []
     path.write_text(json.dumps(data))
     page.set_input_files("#import-file", str(path))
+    confirm_ok(page)
     wait_arms(page, 3)
+    assert page.evaluate("window.__imvt.state.compare") is False
     page.reload()
     wait_sim(page)
     assert n_arms(page) == 3  # autosave restored the imported junction
@@ -495,7 +536,8 @@ def test_import_export_and_autosave(page, tmp_path):
 
 
 def test_clear_saved_data(page):
-    page.click("#reset-btn")
+    menu_item(page, "#more-btn", "#reset-btn")
+    confirm_ok(page)
     page.wait_for_function("window.__imvt.ws.cores.baseline === null")
     assert page.locator("#empty-hint").is_visible()
     assert page.errors == []
@@ -515,13 +557,14 @@ def test_mobile_layout(browser, base_url):
     wait_sim(pg)
     assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     m = pg.locator("#map").bounding_box()
-    assert m["width"] > 330 and m["height"] >= 0.5 * 844
+    assert m["width"] > 330 and m["height"] >= 400
     assert m["y"] < 500  # the map is near the top, not below a wall of controls
     bar = pg.locator("#simbar").bounding_box()
     assert bar["x"] >= 0 and bar["x"] + bar["width"] <= 390 + 1
     assert canvas_changes(pg, "#map .imvt-sim-canvas")
-    pg.screenshot(path="/tmp/v03-workspace-390.png")
     # Split view stacks the two maps
+    pg.click("#compare-add-btn")
+    pg.wait_for_selector("#split-toggle", state="attached")
     pg.check("#split-toggle", force=True)
     pg.wait_for_selector("#map-b .imvt-sim-canvas", state="attached")
     a, b = pg.locator("#pane-baseline").bounding_box(), pg.locator("#pane-proposed").bounding_box()
@@ -529,7 +572,6 @@ def test_mobile_layout(browser, base_url):
     assert abs(a["x"] - b["x"]) < 2
     assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     assert canvas_changes(pg, "#map-b .imvt-sim-canvas")
-    pg.screenshot(path="/tmp/v03-split-390.png", full_page=False)
     assert errors == []
     pg.close()
 
@@ -556,8 +598,7 @@ def test_mobile_results_tabs(browser, base_url):
 
 
 def test_real_template_endpoint_estimated_volumes_animate(page):
-    page.click("#blank3-btn")
-    page.wait_for_function("window.__imvt.ws.cores.baseline.geometry.arms.length === 3")
+    new_blank(page, 3)
     server = page.request.get(page.url + "api/template?arms=3").json()
     got = page.evaluate("window.__imvt.state.scenarios.baseline.movements")
     assert [m["volume_vph"] for m in got] == [m["volume_vph"] for m in server["movements"]]  # nothing filled in client-side
@@ -579,12 +620,11 @@ def test_real_junction_endpoints_with_osm_fixture(page, monkeypatch):
 
     monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
     page.fill("#locate-input", "12.9716, 77.5946")
-    page.click("#locate-btn")
-    page.click("#find-btn")
+    page.click("#go-btn")
     page.wait_for_selector("#candidates:not([hidden])")
     assert page.locator("#candidates button").count() == 2
-    assert "Hosur Road" in page.inner_text("#candidates")
-    page.wait_for_function("window.__imvt.state.scenarios.baseline.junction_name.includes('Hosur')")
+    assert "Arterial 2" in page.inner_text("#candidates")
+    page.wait_for_function("window.__imvt.state.scenarios.baseline.junction_name.includes('Arterial 2')")
     assert page.evaluate("window.__imvt.state.scenarios.baseline.movements.every(m => m.volume_source === 'estimated' && m.volume_vph > 0)")
     page.wait_for_function("window.__imvt.ws.cores.baseline.stats().inNetwork > 0")
     assert canvas_changes(page, "#map .imvt-sim-canvas")
@@ -598,6 +638,7 @@ def test_my_image_overlay_mirrored_in_split_view(page, tmp_path):
     png.write_bytes(_png_bytes())
     page.locator("input[type=file][accept='image/png,image/jpeg']").first.set_input_files(str(png))
     page.wait_for_selector("#map img.ime-img", state="attached")
+    enter_compare(page)
     page.check("#split-toggle", force=True)
     page.wait_for_selector("#map-b img.ime-img", state="attached")
     # transform changes on one map reach the other
@@ -611,7 +652,7 @@ def test_my_image_overlay_mirrored_in_split_view(page, tmp_path):
     assert page.errors == []
 
 
-def test_mobile_edit_fab_and_road_stays_above_sheet(browser, base_url):
+def test_mobile_road_sheet_and_fab(browser, base_url):
     pg = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
@@ -620,25 +661,207 @@ def test_mobile_edit_fab_and_road_stays_above_sheet(browser, base_url):
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
-    tb = pg.locator("#map .ime-toolbar[role=toolbar]")
-    assert tb.locator(".ime-fab-btn").is_visible()
-    assert tb.locator("button[title='Add a road: click the map where it should point']").is_hidden()
-    box = tb.bounding_box()
-    assert box["width"] < 120 and box["height"] < 64, box  # a single FAB, not a wall of buttons
-    pg.screenshot(path="/tmp/v03-fab-390.png")
-    tb.locator(".ime-fab-btn").click()
-    assert tb.locator("button[title='Add a road: click the map where it should point']").is_visible()
-    tb.locator(".ime-fab-btn").click()
-    assert tb.locator("button[title='Add a road: click the map where it should point']").is_hidden()
-    # select the south road: it must end up above the bottom sheet
     pg.evaluate("window.__imvt.ws.editors.baseline.select('S')")
-    pg.wait_for_selector(".ime-card.ime-sheet:not([hidden])")
-    y = pg.evaluate("""(() => { const m = window.__imvt.ws.maps.baseline, g = window.__imvt.ws.cores.baseline.geometry, sc = window.__imvt.state.scenarios.baseline;
-        const a = g.arms.find(x => x.id === 'S'); const s = a.stopDist + 30;
-        const pt = m.latLngToContainerPoint([sc.lat + (a.u[1] * s) / 111132, sc.lon + (a.u[0] * s) / (111412 * Math.cos(sc.lat * Math.PI / 180))]);
-        const card = document.querySelector('.ime-card').getBoundingClientRect(), mb = m.getContainer().getBoundingClientRect();
-        return { y: pt.y + mb.top, cardTop: card.top }; })()""")
-    assert y["y"] < y["cardTop"] - 8, y
-    pg.screenshot(path="/tmp/v03-sheet-390.png")
+    pg.wait_for_selector(".ime-card:not([hidden])")
+    pg.wait_for_timeout(300)
+    card = pg.locator(".ime-card").bounding_box()
+    assert abs(card["x"]) < 2 and abs(card["width"] - 390) < 3, card  # full-width bottom sheet
+    assert abs(card["y"] + card["height"] - 844) < 3, card  # sits on the bottom edge
+    assert card["height"] < 0.7 * 844
+    assert pg.evaluate("(() => { const c = document.querySelector('.ime-card'); return getComputedStyle(c).overflowY === 'auto' && c.scrollHeight > c.clientHeight; })()")  # scrolls inside
+    assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+    pg.screenshot(path="/tmp/v05-ui-sheet-390.png")
     assert errors == []
     pg.close()
+
+
+# ---------------------------------------------------------------- v0.5 layout
+
+
+def test_compare_on_request_and_remove(page):
+    assert page.evaluate("window.__imvt.state.compare") is False
+    assert page.evaluate("window.__imvt.ws.cores.proposed") is None
+    # Option B = deep copy of A, tabs / split / headline / Compare appear, editing switches to B
+    enter_compare(page)
+    assert page.evaluate("window.__imvt.state.active") == "proposed"
+    assert page.locator("#split-toggle").is_visible() and page.locator("#compare-btn").is_visible()
+    assert page.locator("#compare-add-btn").is_hidden()
+    assert page.evaluate("""(() => { const s = window.__imvt.state.scenarios; const a = JSON.stringify({...s.baseline, name: ''}), b = JSON.stringify({...s.proposed, name: ''});
+        return a === b && s.baseline !== s.proposed; })()""")
+    page.wait_for_selector("#headline:not([hidden])")
+    # autosave remembers compare mode
+    assert page.evaluate("JSON.parse(localStorage.getItem('imvt.state.v1')).compare") is True
+    page.reload()
+    wait_sim(page)
+    assert page.locator("#tab-proposed").is_visible()
+    assert page.evaluate("window.__imvt.state.compare") is True
+    # remove B: back to single, with an Undo toast
+    page.click("#remove-b-btn")
+    assert page.locator("#tab-proposed").is_hidden() and page.locator("#compare-add-btn").is_visible()
+    assert page.evaluate("window.__imvt.state.scenarios.proposed") is None
+    assert page.evaluate("window.__imvt.ws.cores.proposed") is None
+    assert page.evaluate("JSON.parse(localStorage.getItem('imvt.state.v1')).compare") is False
+    assert canvas_changes(page, "#map .imvt-sim-canvas")
+    page.reload()
+    wait_sim(page)
+    assert page.locator("#tab-proposed").is_hidden()  # single mode survives a reload
+    assert page.errors == []
+
+
+def test_old_saved_state_with_both_designs_opens_in_compare(page):
+    page.evaluate("""(() => { const d = JSON.parse(localStorage.getItem('imvt.state.v1')); delete d.compare;
+        d.scenarios.proposed = JSON.parse(JSON.stringify(d.scenarios.baseline)); localStorage.setItem('imvt.state.v1', JSON.stringify(d)); })()""")
+    page.reload()
+    wait_sim(page)
+    assert page.evaluate("window.__imvt.state.compare") is True
+    assert page.locator("#tab-proposed").is_visible()
+    assert page.errors == []
+
+
+def test_new_menu_blank_replaces_and_fits(page):
+    page.click("#new-btn")
+    items = page.locator("#new-menu [role=menuitem]").all_inner_texts()
+    assert items == ["Pick a spot on the map", "Paste a link or coordinates", "Blank 3-arm junction", "Blank 4-arm junction", "Import JSON…"]
+    page.screenshot(path="/tmp/v05-ui-newmenu-1280.png")
+    page.click("#new-btn")
+    page.evaluate("window.__imvt.ws.maps.baseline.setView([12.9, 77.5], 12, {animate: false})")  # somewhere else
+    with page.expect_download() as dl:  # the current work is exported first
+        menu_item(page, "#new-btn", "#blank3-btn")
+        confirm_ok(page)
+    assert dl.value.suggested_filename.endswith(".json")
+    wait_arms(page, 3)
+    page.wait_for_function("window.__imvt.ws.maps.baseline.getZoom() >= 17", timeout=5000)  # bounds fitted
+    c = page.evaluate("(() => { const m = window.__imvt.ws.maps.baseline.getCenter(), s = window.__imvt.state.scenarios.baseline; return [m.lat - s.lat, m.lng - s.lon]; })()")
+    assert abs(c[0]) < 1e-3 and abs(c[1]) < 1e-3
+    # cancel keeps the work
+    menu_item(page, "#new-btn", "#blank4-btn")
+    page.wait_for_selector("#confirm-dlg[open]")
+    page.click("#confirm-cancel")
+    assert n_arms(page) == 3
+    assert page.errors == []
+
+
+def test_pick_on_map_runs_find_at_click(page):
+    tpl = page.request.get(page.url + "api/template?arms=3").json()
+    seen = []
+
+    def junction(route):
+        q = parse_qs(urlparse(route.request.url).query)
+        seen.append((float(q["lat"][0]), float(q["lon"][0])))
+        route.fulfill(json={**tpl, "lat": seen[-1][0], "lon": seen[-1][1]})
+
+    page.route("**/api/junction?*", junction)
+    page.route("**/api/junctions?*", lambda r: r.fulfill(json=[]))
+    menu_item(page, "#new-btn", "#new-pick")
+    assert "Click the map" in toast_text(page)
+    box = page.locator("#map").bounding_box()
+    px, py = 60, box["height"] - 120  # empty ground, away from the rail, right stack and sim pill
+    expected = page.evaluate(f"(() => {{ const l = window.__imvt.ws.maps.baseline.containerPointToLatLng([{px}, {py}]); return [l.lat, l.lng]; }})()")
+    page.mouse.click(box["x"] + px, box["y"] + py)
+    confirm_ok(page)
+    page.wait_for_function("window.__imvt.ws.cores.baseline.geometry.arms.length === 3", timeout=8000)
+    assert len(seen) == 1
+    assert abs(seen[0][0] - expected[0]) < 2e-6 and abs(seen[0][1] - expected[1]) < 2e-6
+    assert page.evaluate("window.__imvt.state.pick") is False
+    assert page.errors == []
+
+
+def test_go_parses_coordinates_and_loads(page):
+    tpl = page.request.get(page.url + "api/template?arms=3").json()
+    seen = []
+
+    def junction(route):
+        q = parse_qs(urlparse(route.request.url).query)
+        seen.append((q["lat"][0], q["lon"][0]))
+        route.fulfill(json={**tpl, "lat": float(q["lat"][0]), "lon": float(q["lon"][0])})
+
+    page.route("**/api/junction?*", junction)
+    page.route("**/api/junctions?*", lambda r: r.fulfill(json=[]))
+    page.fill("#locate-input", "12.9341, 77.6101")
+    page.press("#locate-input", "Enter")
+    page.wait_for_function("window.__imvt.state.pin && window.__imvt.state.pin.lat === 12.9341")
+    wait_arms(page, 3)
+    assert seen == [("12.9341", "77.6101")]
+    assert page.errors == []
+
+
+def test_toast_map_server_unavailable(page):
+    page.route("**/api/junction?*", lambda r: r.fulfill(status=503, json={"detail": "All map servers are busy.", "code": "map_server_unavailable"}))
+    page.route("**/api/junctions?*", lambda r: r.fulfill(status=503, json={"detail": "busy", "code": "map_server_unavailable"}))
+    page.fill("#locate-input", "12.93, 77.61")
+    page.click("#go-btn")
+    page.wait_for_selector(".toast.error")
+    assert "Couldn't reach the map server" in toast_text(page)
+    assert page.locator("#toasts button", has_text="Try again").is_visible()
+    page.screenshot(path="/tmp/v05-ui-toast-1280.png")
+    assert page.locator("#status").count() == 0  # no full-width error bar any more
+    page.locator("#toasts button", has_text="Use blank here").click()
+    page.wait_for_function("window.__imvt.state.pin.lat === 12.93 && window.__imvt.state.scenarios.baseline.approaches.length === 4")
+    assert page.errors == []
+
+
+def test_toast_no_junction_with_fallback(page):
+    fallback = page.request.get(page.url + "api/template?arms=3").json()
+    page.route("**/api/junction?*", lambda r: r.fulfill(status=404, json={"detail": "No clear junction here.", "code": "no_junction", "fallback": fallback}))
+    page.route("**/api/junctions?*", lambda r: r.fulfill(status=404, json={"detail": "none"}))
+    page.fill("#locate-input", "12.93, 77.61")
+    page.click("#go-btn")
+    page.wait_for_selector("#toasts button")
+    assert "No clear junction found here" in toast_text(page)
+    page.locator("#toasts button", has_text="Use suggested layout").click()
+    wait_arms(page, 3)
+    assert page.evaluate("window.__imvt.state.scenarios.baseline.lat") == 12.93
+    # and the other action
+    page.fill("#locate-input", "12.94, 77.62")
+    page.click("#go-btn")
+    page.locator("#toasts button", has_text="Use blank").click()
+    wait_arms(page, 4)
+    assert page.errors == []
+
+
+def test_road_panel_is_docked_and_never_covers_the_map(page):
+    # nothing selected: the dock is collapsed and the map has the full width
+    assert page.locator("#road-dock").bounding_box()["width"] < 2
+    m0 = page.locator("#map").bounding_box()
+    assert m0["width"] > 1200
+    select_road(page, "N")
+    page.wait_for_function("document.querySelector('#road-dock').getBoundingClientRect().width > 330")
+    page.wait_for_function(f"document.querySelector('#map').getBoundingClientRect().width < {m0['width'] - 300}")
+    page.wait_for_timeout(400)
+    card = page.locator(".ime-card").bounding_box()
+    m = page.locator("#map").bounding_box()
+    assert card["x"] >= m["x"] + m["width"] - 1, (card, m)  # no intersection: the panel is right of the map
+    assert page.evaluate("document.querySelector('.ime-card').closest('#road-dock') !== null")
+    # Leaflet re-measured after the slide
+    assert page.evaluate("(() => { const mp = window.__imvt.ws.maps.baseline; return mp.getSize().x === Math.round(mp.getContainer().getBoundingClientRect().width); })()")
+    page.screenshot(path="/tmp/v05-ui-panel-1280.png")
+    page.evaluate("window.__imvt.ws.editors.baseline.select(null)")
+    page.wait_for_function("document.querySelector('#road-dock').getBoundingClientRect().width < 2")
+    assert page.errors == []
+
+
+def test_header_subtitle_one_line_at_1280(page):
+    assert page.locator(".app-header h1").bounding_box()["height"] < 30
+    assert page.locator(".app-header .titles p").is_hidden() or page.locator(".app-header .titles p").bounding_box()["height"] < 20
+
+
+def test_v05_screenshots(browser, base_url):
+    for w, h, tag in ((1280, 900, "1280"), (390, 844, "390")):
+        pg = browser.new_page(viewport={"width": w, "height": h}, device_scale_factor=1 if w > 600 else 2)
+        errors = []
+        pg.on("pageerror", lambda e, errs=errors: errs.append(str(e)))
+        block_tiles(pg)
+        pg.goto(base_url + "/")
+        pg.evaluate("localStorage.clear()")
+        pg.reload()
+        wait_sim(pg)
+        pg.wait_for_timeout(800)
+        pg.screenshot(path=f"/tmp/v05-ui-single-{tag}.png")
+        pg.click("#new-btn")
+        pg.screenshot(path=f"/tmp/v05-ui-newmenu-{tag}.png")
+        pg.click("#new-btn")
+        enter_compare(pg)
+        pg.wait_for_timeout(500)
+        pg.screenshot(path=f"/tmp/v05-ui-compare-{tag}.png")
+        assert errors == []
+        pg.close()

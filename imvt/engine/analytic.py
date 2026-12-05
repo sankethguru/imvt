@@ -122,7 +122,7 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
             warnings.append(f"movement {m.from_approach}:{m.turn} has no destination arm; skipped")
             continue
         a = appr[m.from_approach]
-        if m.grade_separated:
+        if geometry.is_grade_separated(scenario, m):
             kind = "gs"
         elif a.free_left and m.turn == "left":
             kind = "free"

@@ -60,7 +60,7 @@
    ],
    "tags": {
     "highway": "primary",
-    "name": "Outer Ring Road",
+    "name": "Arterial 1",
     "oneway": "yes",
     "lanes": "2"
    }
@@ -75,7 +75,7 @@
    ],
    "tags": {
     "highway": "primary",
-    "name": "Outer Ring Road",
+    "name": "Arterial 1",
     "oneway": "yes",
     "lanes": "3"
    }
@@ -91,7 +91,7 @@
    ],
    "tags": {
     "highway": "secondary",
-    "name": "Brigade Road",
+    "name": "Cross Road A",
     "lanes": "4"
    }
   }

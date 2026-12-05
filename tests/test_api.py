@@ -223,12 +223,15 @@ def test_junction_404_when_no_junction(client, monkeypatch):
     assert client.get("/api/junction", params={"lat": 1.0, "lon": 2.0}).status_code == 404
 
 
-def test_junction_502_on_overpass_failure(client, monkeypatch):
+def test_junction_503_on_overpass_failure(client, monkeypatch):
     async def fake_fetch(lat, lon, radius_m=120, client=None):
         raise httpx.ReadTimeout("slow")
 
     monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
-    assert client.get("/api/junction", params={"lat": 1.0, "lon": 2.0}).status_code == 502
+    resp = client.get("/api/junction", params={"lat": 1.0, "lon": 2.0})
+    assert resp.status_code == 503
+    assert resp.json()["code"] == "map_server_unavailable"
+    assert resp.json()["detail"]
 
 
 def test_junction_validates_query(client):
@@ -521,7 +524,8 @@ def test_junction_404_passes_lookup_message(client, monkeypatch):
 
 def _wide_scenario(approaches: int) -> Scenario:
     ids = [f"A{i}" for i in range(approaches)]
-    return Scenario(
+    build = Scenario if approaches <= 12 else Scenario.model_construct
+    return build(
         name="Wide",
         approaches=[Approach(id=i, bearing_deg=(k * 360 / approaches) % 360) for k, i in enumerate(ids)],
         control=Control(type="uncontrolled"),
@@ -531,22 +535,30 @@ def _wide_scenario(approaches: int) -> Scenario:
 def test_evaluate_rejects_too_many_approaches(client, monkeypatch):
     called = []
     monkeypatch.setattr(engine_pkg, "evaluate", lambda *a, **k: called.append(1))
-    body = {"scenario": _wide_scenario(9).model_dump(mode="json")}
+    body = {"scenario": _wide_scenario(13).model_dump(mode="json")}
     resp = client.post("/api/evaluate", json=body)
     assert resp.status_code == 422
-    assert "at most 8 approaches" in resp.json()["detail"]
     assert called == []
 
 
-def test_movement_guard_triggers_above_64(monkeypatch):
-    # The Scenario validator enforces unique (approach, turn) pairs, so 8 approaches can hold at most
-    # 32 movements and the 64-movement rule cannot be reached through the endpoint. Test the guard itself.
-    movements = [Movement.model_construct(from_approach="A0", turn="left", volume_vph=1, allowed=True)] * 65
+def test_approach_guard_triggers_above_12():
+    # The Scenario validator also stops at 12 roads; test the API guard itself.
+    scen = Scenario.model_construct(name="x", approaches=_wide_scenario(12).approaches * 2, movements=[])
+    with pytest.raises(api.HTTPException) as exc:
+        api._check_size(scen, "scenario")
+    assert exc.value.status_code == 422
+    assert "at most 12 approaches" in exc.value.detail
+
+
+def test_movement_guard_triggers_above_48(monkeypatch):
+    # The Scenario validator enforces unique (approach, turn) pairs, so 12 approaches can hold at most
+    # 48 movements and the 48-movement rule cannot be reached through the endpoint. Test the guard itself.
+    movements = [Movement.model_construct(from_approach="A0", turn="left", volume_vph=1, allowed=True)] * 49
     scen = Scenario.model_construct(name="x", approaches=_wide_scenario(8).approaches, movements=movements)
     with pytest.raises(api.HTTPException) as exc:
         api._check_size(scen, "scenario")
     assert exc.value.status_code == 422
-    assert "at most 64 movements" in exc.value.detail
+    assert "at most 48 movements" in exc.value.detail
 
 
 def test_evaluate_accepts_all_32_movements_on_8_approaches(client, monkeypatch):
@@ -570,11 +582,10 @@ def test_compare_rejects_oversized_proposed(client, monkeypatch):
     monkeypatch.setattr(engine_pkg, "compare", lambda *a, **k: called.append(1))
     body = {
         "baseline": _simple_scenario().model_dump(mode="json"),
-        "proposed": _wide_scenario(9).model_dump(mode="json"),
+        "proposed": _wide_scenario(13).model_dump(mode="json"),
     }
     resp = client.post("/api/compare", json=body)
     assert resp.status_code == 422
-    assert resp.json()["detail"].startswith("proposed:")
     assert called == []
 
 
@@ -600,7 +611,7 @@ def test_junctions_returns_candidates_nearest_first(client, monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert calls == [400]
-    assert [b["name"] for b in body] == ["Hosur Road × First Cross", "Hosur Road × Second Cross"]
+    assert [b["name"] for b in body] == ["Arterial 2 × First Cross", "Arterial 2 × Second Cross"]
     assert body[0]["distance_m"] < body[1]["distance_m"]
     assert set(body[0]) == {"lat", "lon", "arms", "name", "distance_m"}
     assert body[0]["arms"] == 4
@@ -630,12 +641,12 @@ def test_junctions_limited_to_five(client, monkeypatch):
     assert len(resp.json()) == 5  # six copies lie within 500 m; only five are returned
 
 
-def test_junctions_overpass_failure_is_502(client, monkeypatch):
+def test_junctions_overpass_failure_is_503(client, monkeypatch):
     async def fake_fetch(lat, lon, radius_m=120, client=None):
         raise httpx.ReadTimeout("slow")
 
     monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
-    assert client.get("/api/junctions", params={"lat": 1.0, "lon": 2.0}).status_code == 502
+    assert client.get("/api/junctions", params={"lat": 1.0, "lon": 2.0}).status_code == 503
 
 
 def test_junctions_validates_radius(client):
@@ -658,3 +669,109 @@ def _copies_doc(doc, n, spacing_m):
                 el["nodes"] = [n_id + off for n_id in el["nodes"]]
             out["elements"].append(el)
     return out
+
+
+# --- v0.5: reliability, fallback, nearby roads ---------------------------------------------
+
+
+def test_junction_503_when_every_map_server_fails(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        raise osm.MapServerUnavailable(osm.MAP_SERVER_UNAVAILABLE_MSG)
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    for path in ("/api/junction", "/api/junctions", "/api/nearby_roads"):
+        resp = client.get(path, params={"lat": 1.0, "lon": 2.0})
+        assert resp.status_code == 503, path
+        assert resp.json() == {"detail": osm.MAP_SERVER_UNAVAILABLE_MSG, "code": "map_server_unavailable"}
+
+
+def test_junction_fetches_at_least_200_m_for_big_junctions(client, monkeypatch):
+    calls = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        calls.append(radius_m)
+        return _fixture("cross_4way")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    assert client.get("/api/junction", params={"lat": 12.9716, "lon": 77.5946}).status_code == 200
+    assert calls == [200]
+
+
+def test_junction_404_no_junction_has_code_and_fallback(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return _fixture("no_junction")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/junction", params={"lat": 12.9716, "lon": 77.5946})
+    assert resp.status_code == 404
+    body = resp.json()
+    assert body["code"] == "no_junction" and body["detail"]
+    fallback = Scenario.model_validate(body["fallback"])
+    assert 2 <= len(fallback.approaches) <= 4
+    assert fallback.movements
+    assert (fallback.lat, fallback.lon) == (12.9716, 77.5946)
+
+
+def test_junction_404_with_no_roads_falls_back_to_blank_template(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return {"elements": []}
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    body = client.get("/api/junction", params={"lat": 1.0, "lon": 2.0}).json()
+    assert body["code"] == "no_junction"
+    assert len(body["fallback"]["approaches"]) == 4
+
+
+def test_junction_interchange_end_to_end(client, monkeypatch):
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return _fixture("interchange")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/junction", params={"lat": 10.0, "lon": 20.0})
+    assert resp.status_code == 200
+    roads = resp.json()["approaches"]
+    assert len(roads) == 12
+    assert sum(a["role"] == "service" for a in roads) == 8
+    assert sum(a["flyover"] for a in roads) == 4
+    assert all("attach_offset_m" in a for a in roads)
+
+
+def test_nearby_roads_geojson(client, monkeypatch):
+    seen = []
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        seen.append(radius_m)
+        return _fixture("interchange")
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    resp = client.get("/api/nearby_roads", params={"lat": 10.0, "lon": 20.0})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert seen == [200]  # default radius
+    assert body["type"] == "FeatureCollection"
+    assert all(f["geometry"]["type"] == "LineString" for f in body["features"])
+    assert any(f["properties"]["bridge"] for f in body["features"])
+    assert {f["properties"]["highway"] for f in body["features"]} >= {"primary", "tertiary"}
+
+
+def test_nearby_roads_validates_query(client):
+    assert client.get("/api/nearby_roads", params={"lat": 95, "lon": 2}).status_code == 422
+    assert client.get("/api/nearby_roads", params={"lat": 1, "lon": 2, "radius_m": 5}).status_code == 422
+
+
+def test_nearby_roads_uses_disk_cache(client, monkeypatch, tmp_path):
+    import httpx as _httpx
+
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return _httpx.Response(200, json=_fixture("interchange"))
+
+    real = _httpx.AsyncClient
+    transport = _httpx.MockTransport(handler)
+    monkeypatch.setattr(osm.httpx, "AsyncClient", lambda *a, **k: real(*a, **{**k, "transport": transport}))
+    for _ in range(2):
+        assert client.get("/api/nearby_roads", params={"lat": 10.0, "lon": 20.0}).status_code == 200
+    assert len(calls) == 1
+    assert list((tmp_path / "overpass-cache").glob("osm_*.json"))

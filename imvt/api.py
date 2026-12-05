@@ -17,7 +17,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,8 +32,8 @@ JUNCTION_CACHE_MAX_ENTRIES = 256
 DEFAULT_IMAGERY_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TEMPLATE_ARMS = (3, 4, 5)
 JUNCTION_OPTIONS_LIMIT = osm.JUNCTION_OPTIONS_LIMIT
-MAX_APPROACHES = 8
-MAX_MOVEMENTS = 64
+MAX_APPROACHES = 12
+MAX_MOVEMENTS = 48
 ENGINE_NAMES = Literal["analytic", "sumo"]
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -131,6 +131,12 @@ def _ensure_engine(name: str) -> None:
         )
 
 
+def _map_unavailable(exc: Exception) -> JSONResponse:
+    """503 with a stable code so the UI can show its 'couldn't reach the map server' toast."""
+    detail = str(exc) if isinstance(exc, osm.MapServerUnavailable) else osm.MAP_SERVER_UNAVAILABLE_MSG
+    return JSONResponse(status_code=503, content={"detail": detail, "code": "map_server_unavailable"})
+
+
 def _check_size(scenario: Scenario, label: str) -> None:
     """Reject oversized scenarios so public hosts cannot run very large SUMO networks."""
     if len(scenario.approaches) > MAX_APPROACHES:
@@ -186,7 +192,7 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @app.get("/api/junction", response_model=Scenario)
+    @app.get("/api/junction", response_model=Scenario, responses={404: {"description": "code no_junction + fallback"}})
     async def junction(
         request: Request,
         lat: float = Query(ge=-90, le=90),
@@ -199,13 +205,18 @@ def create_app() -> FastAPI:
         if cached is not None:
             return cached
         try:
-            raw = await osm.fetch_osm(lat, lon, radius_m)
-        except (httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"OpenStreetMap lookup failed: {exc}") from exc
+            raw = await osm.fetch_osm(lat, lon, max(radius_m, osm.JUNCTION_FETCH_MIN_RADIUS_M))
+        except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
+            return _map_unavailable(exc)  # type: ignore[return-value]
         try:
             scenario = osm.extract_junction(raw, lat, lon)
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc) or "no junction found near this point") from exc
+            detail = str(exc) or "no junction found near this point"
+            fallback = osm.fallback_scenario(raw, lat, lon)
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=404,
+                content={"detail": detail, "code": "no_junction", "fallback": fallback.model_dump(mode="json")},
+            )
         cache.put(key, scenario)
         return scenario
 
@@ -224,14 +235,27 @@ def create_app() -> FastAPI:
             return cached
         try:
             raw = await osm.fetch_osm(lat, lon, radius_m)
-        except (httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"OpenStreetMap lookup failed: {exc}") from exc
+        except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
+            return _map_unavailable(exc)  # type: ignore[return-value]
         options = [
             JunctionOption(**asdict(c))
             for c in osm.list_junctions(raw, lat, lon, radius_m, limit=JUNCTION_OPTIONS_LIMIT)
         ]
         cache.put(key, options)
         return options
+
+    @app.get("/api/nearby_roads")
+    async def nearby_roads(
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        radius_m: int = Query(default=osm.NEARBY_ROADS_RADIUS_M, ge=10, le=500),
+    ) -> Any:
+        """Drivable ways around the point as GeoJSON LineStrings (highway class, bridge/tunnel flags)."""
+        try:
+            raw = await osm.fetch_osm(lat, lon, radius_m)
+        except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
+            return _map_unavailable(exc)
+        return osm.nearby_roads(raw, lat, lon, radius_m)
 
     @app.get("/api/template", response_model=Scenario)
     def template(arms: int = Query(default=4)) -> Scenario:

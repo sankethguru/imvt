@@ -1,7 +1,8 @@
 // IMVT UI. All user/OSM-derived strings are inserted with textContent (never innerHTML).
-// Layout: the map workspace is the hero (vehicles animate on the road drawing, to scale, over the map). Numbers and the table
-// editor are collapsible sections below it. state.scenarios.baseline / .proposed (shown as Design A / Design B) are the single
-// source of truth: every edit (map or table) goes through commit() -> sim rebuild, preview, autosave, stale banner.
+// Layout (v0.5): the map workspace is the hero (vehicles animate on the road drawing, to scale, over the map) with the road panel
+// docked on its right. One design by default; "+ Compare with another option" creates Option B (state.compare). Numbers and the
+// table editor are collapsible sections below. state.scenarios.baseline / .proposed (proposed is null in single mode) are the
+// single source of truth: every edit (map or table) goes through commit() -> sim rebuild, preview, autosave, stale banner.
 import * as api from "./api.js";
 import {
   TURNS, TURN_LABELS, VEHICLE_CLASSES, VEHICLE_LABELS,
@@ -16,11 +17,13 @@ import { designHeadline, formatClock } from "./headline.js";
 
 const STORE_KEY = "imvt.state.v1";
 const DEFAULT_CENTRE = [12.9716, 77.5946];
-const DESIGN_LABEL = { baseline: "Design A", proposed: "Design B" };
+const DESIGN_LABEL = { baseline: "Option A", proposed: "Option B" };
 const DESIGN_COLOUR = { baseline: "#4c8dff", proposed: "#f5a623" };
 
 const state = {
   scenarios: { baseline: null, proposed: null },
+  compare: false, // false = one design ("single"); true = Option A | Option B
+  pick: false,    // "pick a spot on the map" mode
   active: "baseline",
   split: false,
   pin: null,
@@ -53,15 +56,49 @@ function h(tag, attrs = {}, ...kids) {
   return el;
 }
 
-/* ---------- status ---------- */
+/* ---------- toasts (top centre of the map) ---------- */
+const TOAST_MS = { ok: 5000, info: 6000, error: 9000 };
+/**
+ * toast(message, { kind: "info"|"ok"|"error"|"busy", actions: [{label, onClick}], sticky, key }).
+ * A toast with the same `key` replaces the previous one. busy and sticky toasts stay until dismissed or replaced.
+ */
+function toast(message, { kind = "info", actions = [], sticky = false, key = "" } = {}) {
+  const box = $("toasts");
+  if (!box) return null;
+  if (key) box.querySelectorAll(`[data-key="${key}"]`).forEach((n) => n.remove());
+  const el = h("div", { className: `toast ${kind}`, role: kind === "error" ? "alert" : "status", "data-key": key || null });
+  const close = () => { clearTimeout(el._t); el.remove(); };
+  el.append(h("span", { className: "tdot", "aria-hidden": "true" }), h("span", { className: "tmsg", text: message }));
+  if (actions.length) {
+    el.append(h("span", { className: "tacts" }, ...actions.map((a) => h("button", { type: "button", text: a.label, onclick: () => { close(); a.onClick && a.onClick(); } }))));
+  }
+  el.append(h("button", { type: "button", className: "tx", "aria-label": "Dismiss", text: "\u00d7", onclick: close }));
+  box.append(el);
+  while (box.children.length > 3) box.firstElementChild.remove();
+  if (!sticky && kind !== "busy" && !actions.length) el._t = setTimeout(close, TOAST_MS[kind] || 6000);
+  else if (!sticky && kind !== "busy") el._t = setTimeout(close, 15000);
+  return { close, el };
+}
+/** Compatibility wrapper: a single status line (replaced by the next one). "" clears it. */
 function setStatus(msg, kind = "") {
-  const el = $("status");
-  if (!msg) { el.hidden = true; el.textContent = ""; return; }
-  el.hidden = false;
-  el.className = "status " + kind;
-  el.textContent = msg;
-  clearTimeout(setStatus.t);
-  if (kind === "ok") setStatus.t = setTimeout(() => { if (el.textContent === msg) el.hidden = true; }, 9000);
+  const box = $("toasts");
+  if (!msg) { box.querySelectorAll('[data-key="status"]').forEach((n) => n.remove()); return; }
+  toast(msg, { kind: kind || "info", key: "status" });
+}
+
+/** Modal confirm. Resolves true on OK. */
+function confirmDialog({ title, text, ok = "OK" }) {
+  const dlg = $("confirm-dlg");
+  if (!dlg || !dlg.showModal) return Promise.resolve(window.confirm(`${title}\n${text}`));
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = ok;
+  dlg.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
+    dlg.showModal();
+    $("confirm-ok").focus();
+  });
 }
 
 /* ---------- persistence ---------- */
@@ -69,7 +106,7 @@ function save() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify({
       scenarios: state.scenarios, active: state.active, pin: state.pin, engine: state.engine,
-      split: state.split, speed: state.speed, opacity: state.opacity,
+      split: state.split, compare: state.compare, speed: state.speed, opacity: state.opacity,
     }));
   } catch { /* storage unavailable or full: ignore */ }
 }
@@ -80,12 +117,15 @@ function load() {
     const d = JSON.parse(raw);
     if (d.scenarios?.baseline?.approaches) {
       state.scenarios.baseline = d.scenarios.baseline;
-      state.scenarios.proposed = d.scenarios.proposed?.approaches ? d.scenarios.proposed : cloneScenario(d.scenarios.baseline);
+      const hasB = !!d.scenarios.proposed?.approaches;
+      // saved before v0.5 (no `compare` key): both designs always existed, so reopen them in compare mode
+      state.compare = d.compare === undefined ? hasB : !!d.compare;
+      state.scenarios.proposed = state.compare ? (hasB ? d.scenarios.proposed : cloneScenario(d.scenarios.baseline)) : null;
     }
-    if (d.active === "proposed") state.active = "proposed";
+    if (d.active === "proposed" && state.compare) state.active = "proposed";
     if (d.pin && Number.isFinite(d.pin.lat) && Number.isFinite(d.pin.lon)) state.pin = d.pin;
     if (d.engine === "sumo") state.engine = "sumo";
-    state.split = !!d.split;
+    state.split = !!d.split && state.compare;
     if ([1, 2, 5, 10].includes(d.speed)) state.speed = d.speed;
     if (d.opacity >= 0.35 && d.opacity <= 1) state.opacity = d.opacity;
     return !!state.scenarios.baseline;
@@ -169,7 +209,7 @@ const ws = {
   maps: { baseline: null, proposed: null },       // pane "baseline" = left/top map, pane "proposed" = the split-view map
   layers: { baseline: null, proposed: null },     // sim layers (one per visible pane)
   editors: { baseline: null, proposed: null },    // map editors (Agent E's map-editor.js), when available
-  cores: { baseline: null, proposed: null },      // sim cores for Design A / B on one shared clock (always running)
+  cores: { baseline: null, proposed: null },      // sim cores for Option A / B on one shared clock (always running)
   strips: {}, bases: {}, upload: {}, overlay: {},
   pinMarker: null, linkLock: false, lastUi: 0, imageryUrl: null,
 };
@@ -198,7 +238,9 @@ function addBaseLayers(map, pane) {
   bases.OpenStreetMap.addTo(map);
   ws.bases[pane] = bases;
   if (Object.keys(bases).length > 1) {
-    L.control.layers(bases, null, { position: "topright", collapsed: true }).addTo(map);
+    const lc = L.control.layers(bases, null, { position: "topright", collapsed: true }).addTo(map);
+    const tg = lc.getContainer().querySelector(".leaflet-control-layers-toggle");
+    if (tg) { tg.setAttribute("aria-label", "Map layers"); tg.setAttribute("role", "button"); tg.title = "Map layers"; }
     map.on("baselayerchange", (e) => { // keep both split maps on the same background
       const dst = ws.maps[pane === "baseline" ? "proposed" : "baseline"], dstBases = ws.bases[pane === "baseline" ? "proposed" : "baseline"];
       if (!dst || !dstBases || !dstBases[e.name] || dst.hasLayer(dstBases[e.name])) return;
@@ -266,11 +308,30 @@ function addTag(map, pane) {
   new Ctl({ position: "bottomleft" }).addTo(map);
 }
 
+/** Mobile only (CSS): a small "zoom to junction" button in the right-hand stack; desktop has the button in the row above the map. */
+function addZoomToJunction(map) {
+  const Ctl = L.Control.extend({
+    onAdd() {
+      const box = h("div", { className: "zoomj-ctl" });
+      const b = h("button", { type: "button", id: "zoomj-map-btn", "aria-label": "Zoom to junction", title: "Zoom to junction",
+        onclick: (e) => { e.preventDefault(); zoomToJunction(); } });
+      b.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 1v4M9 13v4M1 9h4M13 9h4" stroke="currentColor" stroke-width="1.7"/></svg>';
+      box.append(b);
+      L.DomEvent.disableClickPropagation(box);
+      return box;
+    },
+  });
+  new Ctl({ position: "topright" }).addTo(map);
+}
+
 function createMap(elId, pane) {
   const c = state.pin ? [state.pin.lat, state.pin.lon] : DEFAULT_CENTRE;
-  const map = L.map(elId, { zoomSnap: 0.25, zoomDelta: 0.5, zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false, maxZoom: 21, minZoom: 3 })
+  const map = L.map(elId, { zoomSnap: 0.25, zoomDelta: 0.5, zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false, maxZoom: 21, minZoom: 3, zoomControl: false })
     .setView(c, state.pin ? 19 : 12);
+  map.attributionControl.setPosition("bottomleft");
+  L.control.zoom({ position: "topright" }).addTo(map);   // right-hand stack: zoom, layers, My image, (mobile) zoom to junction
   addBaseLayers(map, pane);
+  if (pane === "baseline") addZoomToJunction(map);
   addTag(map, pane);
   return map;
 }
@@ -281,9 +342,18 @@ function initMap() {
     return;
   }
   ws.maps.baseline = createMap("map", "baseline");
+  const box = ws.maps.baseline.getContainer();
+  // pick mode: the next click on the map (even on a road) runs Find junction there. Capture phase so the road editor never sees it.
+  box.addEventListener("click", (e) => {
+    if (!state.pick || e.target.closest(".leaflet-control, .toasts")) return;
+    e.stopImmediatePropagation(); e.preventDefault();
+    const ll = ws.maps.baseline.mouseEventToLatLng(e);
+    stopPick();
+    runPick(ll.lat, ll.lng);
+  }, true);
   ws.maps.baseline.on("click", (e) => {
-    // with a junction loaded the map editor owns clicks; shift-click (or no junction yet) drops a pin
-    if (!cur() || (e.originalEvent && e.originalEvent.shiftKey)) setPin(e.latlng.lat, e.latlng.lng, false);
+    // with a junction loaded the map editor owns clicks; with none, a click is a pick
+    if (!cur() && !state.pick) runPick(e.latlng.lat, e.latlng.lng);
   });
   if (state.pin) setPin(state.pin.lat, state.pin.lon, false);
 }
@@ -318,24 +388,31 @@ function setPin(lat, lon, recentre) {
     if (recentre) map.setView([lat, lon], Math.max(map.getZoom(), 18), { animate: false });
   }
   $("pin-info").textContent = `Pin: ${lat.toFixed(6)}, ${lon.toFixed(6)}`;
-  $("find-btn").disabled = false;
   save();
 }
 
 /* ---------- sim cores, layers, editors ---------- */
 function ensureCores() {
   const { baseline, proposed } = state.scenarios;
-  if (!baseline || !proposed) { destroyCores(); return; }
+  if (!baseline) { destroyCores(); return; }
   if (!ws.cores.baseline) {
     ws.cores.baseline = createSimCore({ scenario: baseline, seed: 1, speed: state.speed });
-    ws.cores.proposed = createSimCore({ scenario: proposed, seed: 1, linkedTo: ws.cores.baseline });
     ws.cores.baseline.onTick(() => uiTick(false));
     const reduced = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!reduced) ws.cores.baseline.play();
-  } else {
-    ws.cores.baseline.setScenario(baseline);
-    ws.cores.proposed.setScenario(proposed);
-  }
+  } else ws.cores.baseline.setScenario(baseline);
+  if (state.compare && proposed) {
+    if (!ws.cores.proposed) ws.cores.proposed = createSimCore({ scenario: proposed, seed: 1, linkedTo: ws.cores.baseline });
+    else ws.cores.proposed.setScenario(proposed);
+  } else dropProposedCore();
+}
+/** Single mode has no Option B sim: tear down its layer/editor/core (and the main pane's layer if it was showing B). */
+function dropProposedCore() {
+  const core = ws.cores.proposed;
+  if (!core) return;
+  if (ws.layers.proposed) { ws.layers.proposed.destroy(); ws.layers.proposed = null; }
+  if (ws.layers.baseline && ws.layers.baseline.core === core) { ws.layers.baseline.destroy(); ws.layers.baseline = null; }
+  core.destroy(); ws.cores.proposed = null;
 }
 function destroyCores() {
   for (const p of ["baseline", "proposed"]) { ws.layers[p] && ws.layers[p].destroy(); ws.layers[p] = null; }
@@ -367,7 +444,11 @@ function mountEditor(pane) {
       map,
       () => state.scenarios[designFor(pane)],
       (sc) => onMapEdit(designFor(pane), sc),
-      { onSelect: () => { /* road card is drawn by the editor */ } },
+      {
+        L, toolbarPosition: "left-rail", cardParent: $("road-dock"),
+        // one docked panel: selecting a road on one map clears the other map's selection
+        onSelect: (id) => { if (id) for (const p of ["baseline", "proposed"]) if (p !== pane && ws.editors[p] && ws.editors[p].select) { try { ws.editors[p].select(null); } catch { /* ignore */ } } },
+      },
     );
   } catch (e) { console.warn("map editor unavailable", e); }
 }
@@ -386,19 +467,35 @@ function refreshEditors() {
   }
 }
 
+/** Metres to fit on the shorter map side: 50 for a plain junction, more for big ones (joining points far from the centre). */
+function fitRadius() {
+  let r = 50;
+  for (const sc of Object.values(state.scenarios)) {
+    for (const a of (sc && sc.approaches) || []) {
+      const o = a.attach_offset_m;
+      if (Array.isArray(o)) r = Math.max(r, Math.hypot(o[0] || 0, o[1] || 0) + 45);
+    }
+  }
+  return Math.min(r, 200);
+}
 function fitMaps() {
   const l = ws.layers.baseline;
   if (!l) return;
   for (const m of Object.values(ws.maps)) m && m.invalidateSize({ animate: false });
-  l.fit({ radius: 50 });
+  l.fit({ radius: fitRadius() });
   if (ws.layers.proposed) ws.layers.proposed.redraw();
+}
+function zoomToJunction() {
+  if (!cur()) { toast("Nothing to zoom to yet. Search for a place or start a blank junction.", { kind: "info" }); return; }
+  fitMaps();
 }
 
 function setSplit(on, { fit = true } = {}) {
-  state.split = !!on;
+  state.split = !!on && state.compare;
   $("split-toggle").checked = state.split;
   $("ws-maps").dataset.split = state.split ? "1" : "0";
   $("pane-proposed").hidden = !state.split;
+  $("metrics-proposed").hidden = !state.split;
   if (state.split) ensureSecondMap();
   for (const m of Object.values(ws.maps)) m && m.invalidateSize({ animate: false });
   if (state.split && ws.maps.proposed) ws.maps.proposed.setView(ws.maps.baseline.getCenter(), ws.maps.baseline.getZoom(), { animate: false });
@@ -416,6 +513,7 @@ function updateTags() {
   };
   set("tag-baseline", designFor("baseline"));
   set("tag-proposed", "proposed");
+  $("tag-baseline").hidden = $("tag-proposed").hidden = !state.compare;
   $("empty-hint").hidden = !!cur();
 }
 
@@ -439,10 +537,10 @@ function wireSimBar() {
     for (const l of Object.values(ws.layers)) l && l.setAsphaltOpacity(state.opacity);
     syncBar(); save();
   });
-  $("tune-btn").addEventListener("click", () => {
-    const open = $("simbar").classList.toggle("tune-open");
-    $("tune-btn").setAttribute("aria-expanded", open ? "true" : "false");
-  });
+  const setTune = (open) => { $("simbar").classList.toggle("tune-open", open); $("tune-btn").setAttribute("aria-expanded", open ? "true" : "false"); };
+  $("tune-btn").addEventListener("click", () => setTune(!$("simbar").classList.contains("tune-open")));
+  document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#simbar")) setTune(false); });
+  $("simbar").addEventListener("keydown", (e) => { if (e.key === "Escape") { setTune(false); $("tune-btn").focus(); } });
   document.addEventListener("keydown", (e) => {
     if (e.code !== "Space" || e.target !== document.body) return;
     e.preventDefault(); const c = anyCore(); if (c) { c.toggle(); syncBar(); }
@@ -500,7 +598,7 @@ function buildStrip(pane) {
     h("span", { className: "m-v" }, h("b", { "data-v": k, text: "0" }), h("small", { "data-u": k, text: unit })));
   const spark = h("canvas", { className: "m-spark", width: "240", height: "56", "aria-label": "Queue over the last 60 seconds", role: "img" });
   el.replaceChildren(
-    h("div", { className: "m-name" }, h("span", { className: "dot " + (pane === "baseline" ? "a" : "b") }), h("span", { "data-v": "name", text: DESIGN_LABEL[pane] })),
+    h("div", { className: "m-name" }, h("span", { className: "dot " + (pane === "baseline" ? "a" : "b") }), h("span", { "data-v": "name", text: pane === "baseline" ? "Current design" : DESIGN_LABEL[pane] })),
     tile("tp", "Throughput", "veh/min"), tile("q", "Queue", "vehicles"), tile("d", "Avg delay", "s"),
     h("div", { className: "m-tile spark" }, h("span", { className: "m-k", text: "Queue, last 60 s" }), spark));
   ws.strips[pane] = { el, spark };
@@ -510,8 +608,8 @@ function paintStrip(pane, key, st) {
   const s = ws.strips[pane];
   if (!s || !st) return;
   const set = (k, v) => { const n = s.el.querySelector(`[data-v="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
-  set("name", DESIGN_LABEL[key]);
-  s.el.querySelector(".m-name .dot").className = "dot " + (key === "baseline" ? "a" : "b");
+  set("name", state.compare ? DESIGN_LABEL[key] : "Current design");
+  s.el.querySelector(".m-name .dot").className = "dot " + (key === "baseline" || !state.compare ? "a" : "b");
   set("tp", String(Math.round(st.throughput_vpm)));
   set("q", String(st.queue));
   set("d", String(Math.round(st.avg_delay_s)));
@@ -522,7 +620,7 @@ function paintStrip(pane, key, st) {
   c.clearRect(0, 0, w, hh);
   const ser = st.series.length ? st.series : [0];
   const mx = Math.max(6, ...ser);
-  const colour = DESIGN_COLOUR[key];
+  const colour = DESIGN_COLOUR[state.compare ? key : "baseline"];
   const x = (i) => 4 + (i * (w - 8)) / Math.max(1, ser.length - 1);
   const y = (v) => hh - 5 - (v / mx) * (hh - 12);
   c.beginPath(); c.moveTo(x(0), hh - 4);
@@ -545,20 +643,20 @@ function uiTick(force) {
   const now = performance.now();
   if (!force && now - ws.lastUi < 250) return;
   ws.lastUi = now;
-  const a = ws.cores.baseline, b = ws.cores.proposed;
-  if (!a || !b) { syncBar(); return; }
-  const sa = a.stats(), sb = b.stats();
+  const a = ws.cores.baseline, b = state.compare ? ws.cores.proposed : null;
+  if (!a) { syncBar(); return; }
+  const sa = a.stats(), sb = b ? b.stats() : null;
   $("sim-clock").textContent = formatClock(sa.simTime);
   const shown = (pane) => (state.split ? pane : state.active);
-  paintStrip("baseline", shown("baseline"), shown("baseline") === "baseline" ? sa : sb);
-  if (state.split) paintStrip("proposed", "proposed", sb);
-  renderHeadline(designHeadline(sa, sb, { identical: sameDesign() }));
+  paintStrip("baseline", shown("baseline"), shown("baseline") === "baseline" || !sb ? sa : sb);
+  if (state.split && sb) paintStrip("proposed", "proposed", sb);
+  if (sb) renderHeadline(designHeadline(sa, sb, { identical: sameDesign() }));
   syncBar();
 }
 
 function renderHeadline(hl) {
   const el = $("headline");
-  el.hidden = false;
+  el.hidden = !state.compare;
   el.className = `headline ${hl.kind}`;
   el.style.setProperty("--p", String(hl.progress));
   const sig = `${hl.kind}|${hl.text}`;
@@ -567,6 +665,66 @@ function renderHeadline(hl) {
   const kids = [h("span", { className: "hl-k", text: "B vs A" }), h("strong", { className: "hl-t", text: hl.text })];
   if (hl.ready) kids.push(h("span", { className: "hl-sub", text: "Queue = vehicles waiting on the arms; delay = average per vehicle. Same random traffic in both." }));
   el.replaceChildren(...kids);
+}
+
+/* ---------- single vs compare mode ---------- */
+/** Sync the DOM with state.compare: tabs, split toggle, headline and Compare button only exist in compare mode. */
+function applyMode() {
+  state.compare = state.compare && !!state.scenarios.proposed;
+  if (!state.compare) { state.scenarios.proposed = null; state.active = "baseline"; state.split = false; }
+  $("workspace").dataset.mode = state.compare ? "compare" : "single";
+  document.querySelectorAll(".only-compare").forEach((el) => { el.hidden = !state.compare; });
+  document.querySelectorAll(".only-single").forEach((el) => { el.hidden = state.compare; });
+  $("split-toggle").checked = state.split;
+  $("ws-maps").dataset.split = state.split ? "1" : "0";
+  $("pane-proposed").hidden = !state.split;
+  $("metrics-proposed").hidden = !state.split;
+  if (!state.compare) $("headline").hidden = true;
+  $("numbers-sub").textContent = state.compare ? "delay, v/c and level of service for both options" : "delay, v/c and level of service";
+  $("numbers-hint").textContent = state.compare
+    ? "Press Compare Option A vs B under the map to run the analytic engine (HCM delay, Webster timing, IRC saturation flow) on both options."
+    : "Run the analytic engine (HCM delay, Webster timing, IRC saturation flow) on your design.";
+  $("compare-btn").textContent = "Compare Option A vs B";
+  $("editing-label").textContent = state.compare
+    ? `Editing ${DESIGN_LABEL[state.active]}. Changes here update the map and the simulation.`
+    : "Editing the current design. Changes here update the map and the simulation.";
+}
+
+/** "+ Compare with another option": Option B = a deep copy of A, then edit B. */
+function enableCompare(restore = null) {
+  const a = state.scenarios.baseline;
+  if (!a || state.compare) return;
+  const p = restore || cloneScenario(a);
+  if (!restore) p.name = "Option B";
+  state.compare = true;
+  state.scenarios.proposed = p;
+  state.comparison = null; state.stale = false; state.compared = null;
+  $("numbers").classList.remove("is-stale");
+  ensureCores();
+  if (ws.cores.proposed) ws.cores.proposed.flush();
+  applyMode();
+  renderResults();
+  setTab("proposed");
+  save(); updateButtons(); updateBadge(); uiTick(true);
+  toast(restore ? "Option B restored." : "Option B is a copy of Option A. Edit it on the map to try your idea.", { kind: "ok", key: "status" });
+}
+/** "x Remove option B": back to a single design. Offers Undo. */
+function disableCompare() {
+  if (!state.compare) return;
+  const removed = state.scenarios.proposed;
+  state.compare = false;
+  state.scenarios.proposed = null;
+  state.active = "baseline"; state.split = false;
+  state.comparison = null; state.stale = false; state.compared = null;
+  $("numbers").classList.remove("is-stale");
+  for (const e of [ws.editors.proposed]) { if (e && e.select) { try { e.select(null); } catch { /* ignore */ } } }
+  ensureCores();
+  applyMode();
+  renderResults();
+  setTab("baseline");
+  for (const m of Object.values(ws.maps)) m && m.invalidateSize({ animate: false });
+  save(); updateButtons(); updateBadge(); uiTick(true);
+  toast("Option B removed.", { kind: "info", key: "status", actions: [{ label: "Undo", onClick: () => enableCompare(removed) }] });
 }
 
 /* ---------- scenario loading ---------- */
@@ -580,61 +738,108 @@ function installScenario(sc, { note = "" } = {}) {
   state.comparison = null; state.stale = false; state.compared = null;
   $("numbers").classList.remove("is-stale");
   state.scenarios.baseline = sc;
-  const p = cloneScenario(sc);
-  p.name = "Design B";
-  state.scenarios.proposed = p;
+  state.scenarios.proposed = null; state.compare = false; state.split = false;  // a fresh junction starts as a single design
   state.active = "baseline";
   if (ws.pinMarker && ws.maps.baseline) { ws.maps.baseline.removeLayer(ws.pinMarker); ws.pinMarker = null; }
   state.pin = { lat: sc.lat, lon: sc.lon };
   $("pin-info").textContent = `Junction at ${sc.lat.toFixed(6)}, ${sc.lon.toFixed(6)}`;
-  $("find-btn").disabled = false;
   ensureCores();
-  if (ws.cores.baseline) { ws.cores.baseline.setTwoWheelerShare(null); ws.cores.baseline.flush(); ws.cores.proposed.flush(); }
+  if (ws.cores.baseline) { ws.cores.baseline.setTwoWheelerShare(null); ws.cores.baseline.flush(); }
+  applyMode();
   save(); updateButtons(); updateBadge();
   renderAll();
   mountPane("baseline"); mountPane("proposed");
   refreshEditors();
   fitMaps();
   uiTick(true);
-  if (filled && note) setStatus(`${note} Volumes are estimated for the road class: enter counts under Advanced table editor.`, "ok");
-  else if (note) setStatus(note, "ok");
+  if (filled && note) toast(`${note} Volumes are estimated for the road class: enter counts under Advanced table editor.`, { kind: "ok", key: "status" });
+  else if (note) toast(note, { kind: "ok", key: "status" });
   return sc;
 }
 
 async function guarded(label, fn) {
-  setStatus(label, "busy");
-  try { await fn(); } catch (e) { setStatus(e.message || String(e), "error"); return false; }
+  if (label) toast(label, { kind: "busy", key: "status" });
+  try { await fn(); } catch (e) { toast(e.message || String(e), { kind: "error", key: "status" }); return false; }
   return true;
 }
 
-async function onLocate(ev) {
-  ev.preventDefault();
-  const text = $("locate-input").value.trim();
-  if (!text) { setStatus("Enter a map link or coordinates first.", "error"); return; }
-  const local = parseLatLon(text);
-  if (local) { setPin(local.lat, local.lon, true); setStatus("Pin placed. Press Find junction to draw the road layout.", "ok"); return; }
-  $("locate-btn").disabled = true;
-  const ok = await guarded("Locating...", async () => {
-    const p = await api.locate(text);
-    setPin(p.lat, p.lon, true);
-    setStatus("Pin placed. Press Find junction to draw the road layout.", "ok");
-  });
-  $("locate-btn").disabled = false;
-  return ok;
+/** Export the current work, confirm with the user first, then run `fn`. No prompt when there is nothing to lose. */
+async function startOver(fn, { title = "Start something new?", text = "Your current work is downloaded as an export file first, then replaced.", ok = "Export and continue" } = {}) {
+  if (state.scenarios.baseline) {
+    if (!(await confirmDialog({ title, text, ok }))) return false;
+    onExport({ quiet: true });
+  }
+  await fn();
+  return true;
 }
 
-async function onFind() {
-  if (!state.pin) return;
-  $("find-btn").disabled = true;
-  const { lat, lon } = state.pin;
-  await guarded("Fetching junction from OpenStreetMap...", async () => {
+/* ---------- Go / pick / find ---------- */
+async function onGo(ev) {
+  ev.preventDefault();
+  const text = $("locate-input").value.trim();
+  if (!text) { toast("Paste a map link or type latitude, longitude first.", { kind: "error", key: "status" }); $("locate-input").focus(); return; }
+  stopPick();
+  let pt = parseLatLon(text);
+  if (!pt) {
+    $("go-btn").disabled = true;
+    try {
+      toast("Locating...", { kind: "busy", key: "status" });
+      pt = await api.locate(text);
+    } catch (e) {
+      toast(e.message || "Could not read that link or coordinates.", { kind: "error", key: "status" });
+      return;
+    } finally { $("go-btn").disabled = false; }
+  }
+  setPin(pt.lat, pt.lon, true);
+  await findAt(pt.lat, pt.lon);
+}
+
+function startPick() {
+  state.pick = true;
+  if (ws.maps.baseline) ws.maps.baseline.getContainer().classList.add("picking");
+  toast("Click the map where the junction is.", { kind: "info", key: "pick", sticky: true, actions: [{ label: "Cancel", onClick: stopPick }] });
+}
+function stopPick() {
+  if (!state.pick) return;
+  state.pick = false;
+  if (ws.maps.baseline) ws.maps.baseline.getContainer().classList.remove("picking");
+  document.querySelectorAll('.toast[data-key="pick"]').forEach((n) => n.remove());
+}
+/** A spot was chosen on the map: confirm replacing current work (and export it), then Find junction there. */
+async function runPick(lat, lon) {
+  lat = Number(lat.toFixed(6)); lon = Number(lon.toFixed(6));
+  await startOver(async () => { setPin(lat, lon, false); await findAt(lat, lon); },
+    { title: "Find a junction here?", text: "Your current work is downloaded as an export file first, then replaced by the junction found at this spot.", ok: "Export and find" });
+}
+
+let finding = false;
+async function findAt(lat, lon) {
+  if (finding) return;
+  finding = true;
+  try {
+    toast("Fetching the junction from OpenStreetMap...", { kind: "busy", key: "status" });
     const [scRes, candRes] = await Promise.allSettled([api.junction(lat, lon), api.junctions(lat, lon, 400)]);
-    if (scRes.status === "rejected") throw scRes.reason;
+    if (scRes.status === "rejected") { findFailed(scRes.reason, lat, lon); return; }
     const sc = scRes.value;
     installScenario(sc, { note: `Loaded ${sc.junction_name || "junction"} with ${sc.approaches.length} approaches.` });
     showCandidates(candRes.status === "fulfilled" ? candRes.value : [], sc);
-  });
-  $("find-btn").disabled = false;
+  } finally { finding = false; }
+}
+function findFailed(err, lat, lon) {
+  const blank = () => onBlank(4, { at: { lat, lon } });
+  if (err && err.code === "no_junction" && err.fallback && err.fallback.approaches) {
+    toast("No clear junction found here.", { kind: "info", key: "status", actions: [
+      { label: "Use suggested layout", onClick: () => { const fb = err.fallback; fb.lat = lat; fb.lon = lon; installScenario(fb, { note: "Suggested layout loaded. Check the lanes on site." }); $("candidates").hidden = true; } },
+      { label: "Use blank", onClick: blank },
+    ] });
+  } else if (err && (err.code === "map_server_unavailable" || err.network || (err.status >= 500))) {
+    toast("Couldn't reach the map server.", { kind: "error", key: "status", actions: [
+      { label: "Try again", onClick: () => findAt(lat, lon) },
+      { label: "Use blank here", onClick: blank },
+    ] });
+  } else {
+    toast((err && err.message) || "Could not find a junction there.", { kind: "error", key: "status", actions: [{ label: "Use blank here", onClick: blank }] });
+  }
 }
 
 function showCandidates(list, current) {
@@ -663,13 +868,14 @@ async function pickCandidate(c) {
   });
 }
 
-async function onBlank(arms, { demo = false } = {}) {
+async function onBlank(arms, { demo = false, at = null } = {}) {
   await guarded("Loading template...", async () => {
     const sc = await api.template(arms);
-    if (state.pin) { sc.lat = state.pin.lat; sc.lon = state.pin.lon; }
+    const p = at || state.pin;
+    if (p) { sc.lat = p.lat; sc.lon = p.lon; }
     $("candidates").hidden = true;
     installScenario(sc, { note: demo ? "" : `Blank ${arms}-arm template loaded.` });
-    if (demo) setStatus("Demo junction. Edit it on the map, or paste a map link and press Find junction.", "ok");
+    if (demo) toast("Demo junction. Edit it on the map, or paste a map link and press Go.", { kind: "ok", key: "status" });
   });
 }
 
@@ -919,20 +1125,42 @@ function mixSection(s) {
 
 
 /* ---------- compare + results ---------- */
+const cleanCopy = (sc) => { const c = cloneScenario(sc); for (const m of c.movements) if (!m.allowed) m.volume_vph = 0; return c; };
+
 async function onCompare() {
   const { baseline, proposed } = state.scenarios;
-  if (!baseline || !proposed) return;
-  const problems = [...validateScenario(baseline).map((p) => `Design A: ${p}`), ...validateScenario(proposed).map((p) => `Design B: ${p}`)];
-  if (problems.length) { setStatus(problems.join(" "), "error"); return; }
+  if (!baseline || !proposed || !state.compare) return;
+  const problems = [...validateScenario(baseline).map((p) => `Option A: ${p}`), ...validateScenario(proposed).map((p) => `Option B: ${p}`)];
+  if (problems.length) { toast(problems.join(" "), { kind: "error", key: "status" }); return; }
   $("compare-btn").disabled = true;
   $("numbers").open = true;
-  const ok = await guarded("Evaluating both scenarios...", async () => {
-    const clean = (sc) => { const c = cloneScenario(sc); for (const m of c.movements) if (!m.allowed) m.volume_vph = 0; return c; };
-    const cmp = await api.compare(clean(baseline), clean(proposed), state.engine);
+  const ok = await guarded("Evaluating both options...", async () => {
+    const cmp = await api.compare(cleanCopy(baseline), cleanCopy(proposed), state.engine);
     state.comparison = cmp; state.stale = false; $("numbers").classList.remove("is-stale");
-    state.compared = { baseline: clean(baseline), proposed: clean(proposed) };
+    state.compared = { baseline: cleanCopy(baseline), proposed: cleanCopy(proposed) };
     renderResults();
-    setStatus("Comparison complete.", "ok");
+    toast("Comparison complete.", { kind: "ok", key: "status" });
+    $("results").scrollIntoView({ behavior: "auto", block: "start" });
+  });
+  updateButtons();
+  return ok;
+}
+
+/** Single design: evaluate only (no Option B). The result has the same shape as a comparison with proposed = null. */
+async function onEvaluate() {
+  const sc = state.scenarios.baseline;
+  if (!sc || state.compare) return;
+  const problems = validateScenario(sc);
+  if (problems.length) { toast(problems.join(" "), { kind: "error", key: "status" }); return; }
+  $("evaluate-btn").disabled = true;
+  $("numbers").open = true;
+  const ok = await guarded("Evaluating the design...", async () => {
+    const res = await api.evaluate(cleanCopy(sc), state.engine);
+    state.comparison = { single: true, baseline: res, proposed: null, summary: null };
+    state.stale = false; $("numbers").classList.remove("is-stale");
+    state.compared = { baseline: cleanCopy(sc), proposed: null };
+    renderResults();
+    toast("Numbers ready.", { kind: "ok", key: "status" });
     $("results").scrollIntoView({ behavior: "auto", block: "start" });
   });
   updateButtons();
@@ -940,12 +1168,16 @@ async function onCompare() {
 }
 
 function metricCard(title, baseTxt, propTxt, delta, up) {
+  if (propTxt == null) { // single design: one value, no comparison
+    return h("div", { className: "card" }, h("h4", { text: title }),
+      h("div", { className: "pair" }, h("span", { className: "val", text: baseTxt })));
+  }
   return h("div", { className: "card" },
     h("h4", { text: title }),
     h("div", { className: "pair" },
-      h("span", { className: "val", "aria-label": "Design A", text: baseTxt }),
+      h("span", { className: "val", "aria-label": "Option A", text: baseTxt }),
       h("span", { className: "arrow", "aria-hidden": "true", text: "→" }),
-      h("span", { className: "val prop", "aria-label": "Design B", text: propTxt })),
+      h("span", { className: "val prop", "aria-label": "Option B", text: propTxt })),
     h("div", { className: `delta ${delta.direction} ${up}`, text: delta.text }));
 }
 const dirOf = (d) => (d > 0 ? "up" : d < 0 ? "down" : "same");
@@ -958,26 +1190,35 @@ function renderResults() {
   if (!cmp) { box.hidden = true; return; }
   box.hidden = false;
   const b = cmp.baseline, p = cmp.proposed;
-  const dDelay = p.avg_delay_s - b.avg_delay_s;
-  const dVC = p.worst_v_c - b.worst_v_c;
-  const dTot = p.total_delay_veh_h - b.total_delay_veh_h;
-  const dThr = p.throughput_vph - b.throughput_vph;
-
-  box.append(h("h2", { text: "Results: Design A vs Design B" }),
-    h("div", { id: "stale-banner", className: "problem", role: "status", hidden: !state.stale, text: "Inputs changed \u2014 re-run Compare to update these numbers." }),
-    h("p", { className: "summary-sentence", text: cmp.summary }),
-    h("div", { className: "cards" },
-      metricCard("Average delay", `${f1(b.avg_delay_s)} s`, `${f1(p.avg_delay_s)} s`, formatDelta(dDelay, { unit: "s", pct: cmp.delta_avg_delay_pct }), dirOf(dDelay)),
-      metricCard("Level of service", b.los, p.los, losDelta(b.los, p.los), dirOf(p.los.charCodeAt(0) - b.los.charCodeAt(0))),
-      metricCard("Worst v/c", b.worst_v_c.toFixed(2), p.worst_v_c.toFixed(2), formatDelta(dVC, { digits: 2 }), dirOf(dVC)),
-      metricCard("Total delay", `${f1(b.total_delay_veh_h)} veh-h`, `${f1(p.total_delay_veh_h)} veh-h`, formatDelta(dTot, { unit: "veh-h" }), dirOf(dTot)),
-      metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`, `${Math.round(p.throughput_vph)} veh/h`, formatDelta(dThr, { digits: 0, unit: "veh/h", higherIsBetter: true }), dirOf(dThr)),
-    ));
+  const staleBanner = h("div", { id: "stale-banner", className: "problem", role: "status", hidden: !state.stale, text: `Inputs changed — re-run ${p ? "Compare" : "the numbers"} to update these numbers.` });
+  if (!p) {
+    box.append(h("h2", { text: "Results: current design" }), staleBanner,
+      h("div", { className: "cards" },
+        metricCard("Average delay", `${f1(b.avg_delay_s)} s`),
+        metricCard("Level of service", b.los),
+        metricCard("Worst v/c", b.worst_v_c.toFixed(2)),
+        metricCard("Total delay", `${f1(b.total_delay_veh_h)} veh-h`),
+        metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`)));
+  } else {
+    const dDelay = p.avg_delay_s - b.avg_delay_s;
+    const dVC = p.worst_v_c - b.worst_v_c;
+    const dTot = p.total_delay_veh_h - b.total_delay_veh_h;
+    const dThr = p.throughput_vph - b.throughput_vph;
+    box.append(h("h2", { text: "Results: Option A vs Option B" }), staleBanner,
+      h("p", { className: "summary-sentence", text: cmp.summary }),
+      h("div", { className: "cards" },
+        metricCard("Average delay", `${f1(b.avg_delay_s)} s`, `${f1(p.avg_delay_s)} s`, formatDelta(dDelay, { unit: "s", pct: cmp.delta_avg_delay_pct }), dirOf(dDelay)),
+        metricCard("Level of service", b.los, p.los, losDelta(b.los, p.los), dirOf(p.los.charCodeAt(0) - b.los.charCodeAt(0))),
+        metricCard("Worst v/c", b.worst_v_c.toFixed(2), p.worst_v_c.toFixed(2), formatDelta(dVC, { digits: 2 }), dirOf(dVC)),
+        metricCard("Total delay", `${f1(b.total_delay_veh_h)} veh-h`, `${f1(p.total_delay_veh_h)} veh-h`, formatDelta(dTot, { unit: "veh-h" }), dirOf(dTot)),
+        metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`, `${Math.round(p.throughput_vph)} veh/h`, formatDelta(dThr, { digits: 0, unit: "veh/h", higherIsBetter: true }), dirOf(dThr)),
+      ));
+  }
 
   const summary = h("div", { className: "rpanel", role: "tabpanel", id: "rpanel-summary", "aria-labelledby": "rtab-summary" });
   summary.append(h("h3", { text: "Average delay per approach (s)" }), delayChart(b, p));
   summary.append(h("h3", { text: "Per-movement results" }), movementTable(b, p));
-  const warns = [...(b.warnings || []).map((w) => `Design A: ${w}`), ...(p.warnings || []).map((w) => `Design B: ${w}`)];
+  const warns = [...(b.warnings || []).map((w) => (p ? `Option A: ${w}` : w)), ...((p && p.warnings) || []).map((w) => `Option B: ${w}`)];
   if (warns.length) {
     summary.append(h("h3", { text: "Warnings" }), h("ul", { className: "warnings" }, warns.map((w) => h("li", { text: w }))));
   }
@@ -1034,7 +1275,9 @@ function download(blob, name) {
 }
 const sides = () => {
   const cmp = state.comparison, sc = state.compared;
-  return [["Design A", sc.baseline, cmp.baseline, "baseline"], ["Design B", sc.proposed, cmp.proposed, "proposed"]];
+  const out = [[cmp.proposed ? "Option A" : "Current design", sc.baseline, cmp.baseline, "baseline"]];
+  if (cmp.proposed) out.push(["Option B", sc.proposed, cmp.proposed, "proposed"]);
+  return out;
 };
 
 async function buildFlowPanel(panel) {
@@ -1072,13 +1315,15 @@ async function buildJunctionPanel(panel) {
 
 function delayChart(b, p) {
   const ids = [];
-  for (const a of [...b.approaches, ...p.approaches]) if (!ids.includes(a.approach)) ids.push(a.approach);
-  const get = (res, id) => res.approaches.find((a) => a.approach === id);
+  for (const a of [...b.approaches, ...(p ? p.approaches : [])]) if (!ids.includes(a.approach)) ids.push(a.approach);
+  const get = (res, id) => res && res.approaches.find((a) => a.approach === id);
   const max = Math.max(1, ...ids.flatMap((id) => [get(b, id)?.delay_s ?? 0, get(p, id)?.delay_s ?? 0]));
-  const chart = h("div", { className: "chart", role: "img", "aria-label": "Bar chart of average delay per approach, Design A and Design B" });
-  chart.append(h("div", { className: "legend" },
-    h("span", {}, h("i", { style: "background:#7d95a0" }), "Design A"),
-    h("span", {}, h("i", { style: "background:var(--green)" }), "Design B (colour = LOS)")));
+  const chart = h("div", { className: "chart", role: "img", "aria-label": p ? "Bar chart of average delay per approach, Option A and Option B" : "Bar chart of average delay per approach" });
+  chart.append(p
+    ? h("div", { className: "legend" },
+      h("span", {}, h("i", { style: "background:#7d95a0" }), "Option A"),
+      h("span", {}, h("i", { style: "background:var(--green)" }), "Option B (colour = LOS)"))
+    : h("div", { className: "legend" }, h("span", {}, h("i", { style: "background:var(--green)" }), "Colour = level of service")));
   for (const id of ids) {
     const line = (res, cls, label) => {
       const a = get(res, id);
@@ -1088,7 +1333,7 @@ function delayChart(b, p) {
         h("span", { className: "bar-val", text: a ? `${val.toFixed(1)} s (${a.los})` : "n/a" }));
     };
     chart.append(h("div", { className: "chart-row" }, h("span", { className: "name", text: id }),
-      h("div", {}, line(b, "base", "Design A"), line(p, "prop", "Design B"))));
+      h("div", {}, p ? line(b, "base", "Option A") : null, line(p || b, "prop", p ? "Option B" : "Current design"))));
   }
   return chart;
 }
@@ -1098,75 +1343,91 @@ function losCell(m) {
 }
 function movementTable(b, p) {
   const body = h("tbody");
-  for (const r of joinMovementResults(b, p)) {
+  for (const r of joinMovementResults(b, p || { movements: [] })) {
     const bm = r.base, pm = r.prop;
-    body.append(h("tr", {},
+    const cells = [
       h("th", { scope: "row", text: r.from_approach }),
       h("td", { text: TURN_LABELS[r.turn] + ((bm || pm)?.to_approach ? ` → ${(pm || bm).to_approach}` : "") }),
       h("td", { className: "num", text: bm ? Math.round(bm.volume_vph) : "-" }),
       h("td", { className: "num", text: bm ? f1(bm.delay_s) : "-" }),
       h("td", { className: "num", text: bm ? bm.v_c.toFixed(2) : "-" }),
-      losCell(bm),
+      losCell(bm)];
+    if (p) cells.push(
       h("td", { className: "num", text: pm ? Math.round(pm.volume_vph) : "-" }),
       h("td", { className: "num", text: pm ? f1(pm.delay_s) : "-" }),
       h("td", { className: "num", text: pm ? pm.v_c.toFixed(2) : "-" }),
-      losCell(pm)));
+      losCell(pm));
+    body.append(h("tr", {}, ...cells));
   }
-  const heads = ["From", "Movement", "Vol", "Delay (s)", "v/c", "LOS", "Vol", "Delay (s)", "v/c", "LOS"];
+  const heads = ["From", "Movement", "Vol", "Delay (s)", "v/c", "LOS", ...(p ? ["Vol", "Delay (s)", "v/c", "LOS"] : [])];
   return h("div", { className: "table-wrap" }, h("table", {},
-    h("caption", { className: "sr-only", text: "Per-movement results; first group Design A, second group Design B" }),
+    h("caption", { className: "sr-only", text: p ? "Per-movement results; first group Option A, second group Option B" : "Per-movement results" }),
     h("thead", {},
-      h("tr", {}, h("th", { colspan: 2 }), h("th", { colspan: 4, text: "Design A" }), h("th", { colspan: 4, text: "Design B" })),
+      p ? h("tr", {}, h("th", { colspan: 2 }), h("th", { colspan: 4, text: "Option A" }), h("th", { colspan: 4, text: "Option B" })) : null,
       h("tr", {}, ...heads.map((t) => h("th", { scope: "col", text: t })))),
     body));
 }
 
 
 /* ---------- import / export ---------- */
-function onExport() {
-  if (!state.scenarios.baseline) { setStatus("Nothing to export yet.", "error"); return; }
-  const blob = new Blob([JSON.stringify({ baseline: state.scenarios.baseline, proposed: state.scenarios.proposed }, null, 2)], { type: "application/json" });
+function onExport({ quiet = false } = {}) {
+  if (!state.scenarios.baseline) { toast("Nothing to export yet.", { kind: "error", key: "status" }); return; }
+  // `proposed` is null in single-design mode (import accepts null or a missing key)
+  const blob = new Blob([JSON.stringify({ baseline: state.scenarios.baseline, proposed: state.compare ? state.scenarios.proposed : null }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = h("a", { href: url, download: "imvt-scenarios.json" });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  setStatus("Exported imvt-scenarios.json", "ok");
+  toast(quiet ? "Your previous work was exported as imvt-scenarios.json." : "Exported imvt-scenarios.json", { kind: "ok", key: "status" });
 }
 async function onImportFile(ev) {
   const file = ev.target.files[0];
   ev.target.value = "";
   if (!file) return;
+  let obj;
   try {
-    const obj = normalizeImport(JSON.parse(await file.text()));
+    obj = normalizeImport(JSON.parse(await file.text()));
+  } catch (e) {
+    toast(`Import failed: ${e.message}`, { kind: "error", key: "status" });
+    return;
+  }
+  await startOver(() => {
     state.scenarios = obj; state.comparison = null; state.stale = false; state.compared = null;
+    state.compare = !!obj.proposed; state.split = false;  // both designs in the file: open in compare mode
     $("numbers").classList.remove("is-stale");
     state.active = "baseline";
-    const s = obj.baseline;
-    if (s.lat == null || s.lon == null) { const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] }; for (const k of ["baseline", "proposed"]) { obj[k].lat = p.lat; obj[k].lon = p.lon; } }
-    const filled = ensureTraffic(obj.baseline) | ensureTraffic(obj.proposed);
+    if (obj.baseline.lat == null || obj.baseline.lon == null) {
+      const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] };
+      for (const k of ["baseline", "proposed"]) if (obj[k]) { obj[k].lat = p.lat; obj[k].lon = p.lon; }
+    }
+    const filled = ensureTraffic(obj.baseline) | (obj.proposed ? ensureTraffic(obj.proposed) : 0);
     state.pin = { lat: obj.baseline.lat, lon: obj.baseline.lon };
     if (ws.pinMarker && ws.maps.baseline) { ws.maps.baseline.removeLayer(ws.pinMarker); ws.pinMarker = null; }
-    $("pin-info").textContent = `Junction at ${state.pin.lat.toFixed(6)}, ${state.pin.lon.toFixed(6)}`; $("find-btn").disabled = false;
+    $("pin-info").textContent = `Junction at ${state.pin.lat.toFixed(6)}, ${state.pin.lon.toFixed(6)}`;
+    $("candidates").hidden = true;
     ensureCores();
-    if (ws.cores.baseline) { ws.cores.baseline.flush(); ws.cores.proposed.flush(); }
+    if (ws.cores.baseline) ws.cores.baseline.flush();
+    if (ws.cores.proposed) ws.cores.proposed.flush();
+    applyMode();
     save(); renderAll(); mountPane("baseline"); mountPane("proposed"); refreshEditors(); fitMaps(); uiTick(true);
-    setStatus(filled ? "Imported scenarios (empty volumes were filled with estimates)." : "Imported scenarios.", "ok");
-  } catch (e) {
-    setStatus(`Import failed: ${e.message}`, "error");
-  }
+    toast(filled ? "Imported (empty volumes were filled with estimates)." : "Imported.", { kind: "ok", key: "status" });
+  }, { title: "Replace your current work?", text: "Your current work is downloaded as an export file first, then replaced by the imported file.", ok: "Export and import" });
 }
 
 
 /* ---------- tabs, buttons, render ---------- */
 function setTab(name, { silent = false } = {}) {
-  state.active = name;
+  state.active = state.compare ? name : "baseline";
+  name = state.active;
   for (const t of document.querySelectorAll(".design-tabs [role=tab]")) {
     const on = t.dataset.tab === name;
     t.setAttribute("aria-selected", on ? "true" : "false");
     t.tabIndex = on ? 0 : -1;
   }
   $("editor").setAttribute("aria-labelledby", "tab-" + name);
-  $("editing-label").textContent = `Editing ${DESIGN_LABEL[name]}. Changes here update the map and the simulation.`;
+  $("editing-label").textContent = state.compare
+    ? `Editing ${DESIGN_LABEL[name]}. Changes here update the map and the simulation.`
+    : "Editing the current design. Changes here update the map and the simulation.";
   save();
   if (advancedOpen() && !silent) renderEditor();
   if (!state.split && ws.maps.baseline) { mountPane("baseline"); refreshEditors(); }
@@ -1174,9 +1435,12 @@ function setTab(name, { silent = false } = {}) {
 }
 function updateButtons() {
   const has = !!state.scenarios.baseline;
-  $("compare-btn").disabled = !has;
+  $("compare-btn").disabled = !has || !state.compare;
+  $("evaluate-btn").disabled = !has || state.compare;
+  $("compare-add-btn").disabled = !has;
   $("copy-btn").disabled = !has;
   $("export-btn").disabled = !has;
+  $("zoomj-btn").disabled = !has;
 }
 function renderAll() {
   setTab(state.active);
@@ -1185,32 +1449,83 @@ function renderAll() {
   updateButtons(); updateBadge(); updateTags();
 }
 
+/* ---------- header menus ---------- */
+function wireMenu(btnId, menuId) {
+  const btn = $(btnId), menu = $(menuId);
+  const set = (open) => { menu.hidden = !open; btn.setAttribute("aria-expanded", open ? "true" : "false"); };
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = menu.hidden;
+    closeMenus();
+    set(open);
+    if (open) { const first = menu.querySelector("button, select"); if (first && e.detail === 0) first.focus(); }
+  });
+  menu.addEventListener("click", (e) => { if (e.target.closest("button")) set(false); });
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.querySelectorAll("button:not(:disabled)")];
+    const at = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); items[(at + 1) % items.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
+    else if (e.key === "Escape") { set(false); btn.focus(); }
+  });
+  return set;
+}
+let closeMenus = () => {};
+
 function wire() {
-  $("locate-form").addEventListener("submit", onLocate);
-  $("find-btn").addEventListener("click", onFind);
-  $("blank3-btn").addEventListener("click", () => onBlank(3));
-  $("blank4-btn").addEventListener("click", () => onBlank(4));
-  $("compare-btn").addEventListener("click", onCompare);
-  $("export-btn").addEventListener("click", onExport);
+  const setNew = wireMenu("new-btn", "new-menu");
+  const setMore = wireMenu("more-btn", "more-menu");
+  closeMenus = () => { setNew(false); setMore(false); };
+  document.addEventListener("click", (e) => { if (!e.target.closest(".menu-host")) closeMenus(); });
+
+  $("locate-form").addEventListener("submit", onGo);
+  $("new-pick").addEventListener("click", () => { stopPick(); startPick(); });
+  $("new-paste").addEventListener("click", () => { const i = $("locate-input"); i.focus(); i.select(); toast("Paste a map link or type latitude, longitude, then press Go.", { kind: "info", key: "status" }); });
+  $("blank3-btn").addEventListener("click", () => { stopPick(); startOver(() => onBlank(3)); });
+  $("blank4-btn").addEventListener("click", () => { stopPick(); startOver(() => onBlank(4)); });
   $("import-btn").addEventListener("click", () => $("import-file").click());
   $("import-file").addEventListener("change", onImportFile);
+  $("export-btn").addEventListener("click", () => onExport());
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.pick) stopPick(); });
+
+  // the docked road panel slides in and out: re-measure the maps (and redraw the sim layers) once their size settles
+  if (typeof ResizeObserver !== "undefined") {
+    let raf = 0;
+    new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        for (const m of Object.values(ws.maps)) m && m.invalidateSize({ animate: false });
+        for (const l of Object.values(ws.layers)) l && l.redraw();
+        refreshEditors();
+      });
+    }).observe($("ws-maps"));
+  }
+  $("compare-add-btn").addEventListener("click", () => enableCompare());
+  $("remove-b-btn").addEventListener("click", disableCompare);
+  $("compare-btn").addEventListener("click", onCompare);
+  $("evaluate-btn").addEventListener("click", onEvaluate);
+  $("zoomj-btn").addEventListener("click", zoomToJunction);
   $("copy-btn").addEventListener("click", () => {
-    if (!state.scenarios.baseline) return;
+    if (!state.compare || !state.scenarios.baseline) return;
     const p = cloneScenario(state.scenarios.baseline);
-    p.name = "Design B";
+    p.name = "Option B";
     commit("proposed", p, { rerender: true });
     setTab("proposed");
-    setStatus("Design B is now a copy of Design A. Edit it on the map to test your idea.", "ok");
+    toast("Option B is now a copy of Option A. Edit it on the map to test your idea.", { kind: "ok", key: "status" });
   });
-  $("reset-btn").addEventListener("click", () => {
+  $("reset-btn").addEventListener("click", async () => {
+    if (!(await confirmDialog({ title: "Clear saved data?", text: "This removes your saved designs from this browser. Export first if you want to keep them.", ok: "Clear" }))) return;
     try { localStorage.removeItem(STORE_KEY); } catch { /* ignore */ }
     destroyCores();
     for (const p of ["baseline", "proposed"]) { if (ws.editors[p] && ws.editors[p].destroy) { try { ws.editors[p].destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
     state.scenarios = { baseline: null, proposed: null };
+    state.compare = false; state.split = false; state.pin = null;
     state.comparison = null; state.active = "baseline"; state.compared = null;
     $("candidates").hidden = true; $("headline").hidden = true;
+    applyMode();
     renderAll();
-    setStatus("Saved data cleared.", "ok");
+    $("pin-info").textContent = "No junction yet.";
+    toast("Saved data cleared.", { kind: "ok", key: "status" });
   });
   $("engine").addEventListener("change", (e) => { state.engine = e.target.value; state.comparison = null; renderResults(); save(); });
   $("est-badge").addEventListener("click", (e) => {
@@ -1231,6 +1546,17 @@ function wire() {
       }
     });
   });
+  // the engine selector lives in the header on wide screens and in the ⋯ menu on phones
+  if (typeof matchMedia !== "undefined") {
+    const mq = matchMedia("(max-width: 700px)");
+    const move = () => {
+      const wrap = $("engine-wrap");
+      if (mq.matches) $("engine-slot").append(wrap);
+      else document.querySelector(".header-actions").prepend(wrap);
+    };
+    move();
+    mq.addEventListener("change", move);
+  }
 }
 
 async function init() {
@@ -1247,16 +1573,15 @@ async function init() {
   }
   $("engine").value = state.engine;
   initMap();
-  $("split-toggle").checked = state.split;
-  $("ws-maps").dataset.split = state.split ? "1" : "0";
-  $("pane-proposed").hidden = !state.split;
+  applyMode();
   if (hadSaved) {
     for (const k of ["baseline", "proposed"]) {
       const s = state.scenarios[k];
+      if (!s) continue;
       s.movements = s.movements || [];
       if (s.lat == null || s.lon == null) { const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] }; s.lat = p.lat; s.lon = p.lon; }
     }
-    ensureTraffic(state.scenarios.baseline); ensureTraffic(state.scenarios.proposed);
+    ensureTraffic(state.scenarios.baseline); if (state.scenarios.proposed) ensureTraffic(state.scenarios.proposed);
     ensureCores();
     renderAll();
     mountPane("baseline");
@@ -1266,9 +1591,8 @@ async function init() {
   } else {
     renderAll();
     await onBlank(4, { demo: true });
-    if (state.split) setSplit(true);
   }
-  window.__imvt = { state, ws }; // handy for debugging and the e2e tests
+  window.__imvt = { state, ws, toast }; // handy for debugging and the e2e tests
 }
 
 init();
