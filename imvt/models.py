@@ -60,6 +60,15 @@ class Approach(BaseModel):
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
     length_m: float = Field(default=120, ge=40, le=400, description="Drawn/simulated arm length")
+    shape: list[tuple[float, float]] = Field(
+        default_factory=list,
+        max_length=20,
+        description=(
+            "Optional road centreline breakpoints in local metres (x east, y north) from the junction centre outward, "
+            "excluding the centre; the last point is the arm end. Empty = straight along bearing_deg for length_m. "
+            "bearing_deg should equal the direction of the first segment."
+        ),
+    )
 
 
 class Movement(BaseModel):
@@ -105,6 +114,10 @@ class Scenario(BaseModel):
     vehicle_mix: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_VEHICLE_MIX))
     pcu_factors: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_PCU_FACTORS))
     analysis_period_h: float = Field(default=0.25, gt=0, le=2)
+    lane_discipline: float = Field(
+        default=1.0, ge=0, le=1,
+        description="Simulation behaviour: 1 = strict lane-based, 0 = no lane discipline (vehicles use the whole carriageway)",
+    )
 
     @model_validator(mode="after")
     def _check_refs(self) -> Scenario:
@@ -126,6 +139,10 @@ class Scenario(BaseModel):
             for r in p.movements:
                 if r.from_approach not in idset:
                     raise ValueError(f"phase references unknown approach {r.from_approach!r}")
+        for a in self.approaches:
+            for x, y in a.shape:
+                if abs(x) > 500 or abs(y) > 500:
+                    raise ValueError(f"approach {a.id}: shape point ({x}, {y}) is more than 500 m from the junction")
         unknown = (set(self.vehicle_mix) | set(self.pcu_factors)) - set(VEHICLE_CLASSES)
         if unknown:
             raise ValueError(f"unknown vehicle classes: {sorted(unknown)}")
