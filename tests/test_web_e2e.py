@@ -889,7 +889,11 @@ def test_whatsnew_chip_opens_panel_and_esc_closes(page, base_url):
     page.wait_for_selector("#whatsnew-dlg[open] .wn-release.current")
     assert "This release" in page.inner_text(".wn-release.current")
     heads = page.locator(".wn-release.current h3").evaluate_all("els => els.map(e => e.textContent)")
-    assert heads == ["New features", "Bug fixes"]  # the current release has no "Changes", so that group is hidden
+    # groups follow the CHANGELOG for the running version, in a fixed order; empty groups are hidden
+    order = ["New features", "Changes", "Bug fixes"]
+    assert heads and all(h in order for h in heads)
+    assert heads == sorted(heads, key=order.index)
+    assert heads[0] == "New features"
     # the three group headings exist across the list; empty groups are hidden (0.1.0 has no Fixed)
     all_heads = set(page.locator(".wn-release h3").evaluate_all("els => els.map(e => e.textContent)"))
     assert {"New features", "Changes", "Bug fixes"} <= all_heads
