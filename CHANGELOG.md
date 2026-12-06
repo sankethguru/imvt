@@ -7,6 +7,13 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **What's new** panel: click the version number in the header (or "What's new" in the ⋯ menu on phones) to see every
+  release's new features, changes and bug fixes. After an update, a dot and a one-time toast point to it.
+
+### Fixed
+- Release notes for earlier versions now list the bug fixes each release actually shipped.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added
@@ -39,6 +46,8 @@ All notable changes to IMVT are recorded here. The format follows
 - README section "Deploy on Vercel" (no SUMO there; short-lived cache).
 - A test that the app starts without SUMO and with a read-only home folder.
 
+
+
 ## [0.6.0] - 2026-12-05
 
 ### Added
@@ -62,6 +71,12 @@ All notable changes to IMVT are recorded here. The format follows
 - The CI Docker job builds the default image and checks that `/api/health` reports a SUMO version.
 - The engine selector shows "SUMO (not installed)", disabled, when SUMO is missing.
 
+### Fixed
+- One-way roads were drawn as two-way roads with an empty, unmarked opposite half.
+- Turning traffic used only one of two parallel roads (split carriageways or separate parallel roads).
+- Release workflow: when GitHub refuses to create a tag for an old release, the run now publishes the current version
+  first and skips the old tag with a warning instead of failing.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
@@ -79,6 +94,14 @@ All notable changes to IMVT are recorded here. The format follows
 - One design by default. Option B and the comparison appear when "Compare with another option" is pressed.
 - `IMVT_OVERPASS_URL` accepts a comma-separated list. `/api/junction` answers 503 with `map_server_unavailable` when no
   server responds.
+
+### Fixed
+- There was no way to start over at a new location; the New menu now clears the junction and lets you pick another.
+- A junction could not be moved independently of its roads. The centre can now be moved or rotated, and each road's
+  joining point offset.
+- Map lookups failed with a raw "502 Bad Gateway" error when the public map server was busy. Lookups now retry, fail over
+  to a backup server and show a friendly message.
+- The tool bar, road panel and simulation controls covered much of the map; they are now compact or docked beside it.
 
 ## [0.4.0] - 2026-12-05
 
@@ -103,6 +126,11 @@ All notable changes to IMVT are recorded here. The format follows
   candidates and a configurable imagery URL (`IMVT_IMAGERY_URL`).
 - Mobile layout with an edit button and a bottom-sheet road card.
 
+### Fixed
+- Junctions imported from OpenStreetMap had no traffic (every volume was 0), so no vehicles moved. Imports and templates
+  now come with estimated volumes, marked "Estimated volumes" until real counts are entered.
+- The live animation was hidden behind Compare. It now runs on the map as soon as a junction loads.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
@@ -112,6 +140,12 @@ All notable changes to IMVT are recorded here. The format follows
 - Live in-browser simulation of mixed traffic, with baseline and proposed on linked clocks, demand and two-wheeler-share
   sliders, a metric strip, jam highlighting and light and dark themes.
 - Results tabs: Summary, Flow diagram, Junction and Live simulation.
+
+### Changed
+- Docker labels and the systemd unit point at the project repository. CI actions are updated to current versions.
+
+### Fixed
+- The Docker image build failed because of a pip option that the wheel step does not accept.
 
 ## [0.1.0] - 2026-12-05
 

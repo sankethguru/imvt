@@ -19,7 +19,7 @@
     <div class="brand">
       <img src="/static/img/icon.svg" alt="" width="32" height="32" class="logo">
       <div class="titles">
-        <h1>IMVT</h1>
+        <div class="title-row"><h1>IMVT</h1><button type="button" id="whatsnew-chip" class="ver-chip" aria-haspopup="dialog" hidden></button></div>
         <p>Infrastructure Modeller for Vehicular Traffic</p>
       </div>
     </div>
@@ -52,6 +52,7 @@
         <button type="button" id="more-btn" class="hbtn icon" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">&#8943;</button>
         <div id="more-menu" class="menu right" role="menu" aria-label="More" hidden>
           <div id="engine-slot"></div>
+          <button type="button" role="menuitem" id="whatsnew-menu-btn" class="wn-menu-item" aria-haspopup="dialog" hidden></button>
           <button type="button" role="menuitem" id="export-btn">Export JSON</button>
           <button type="button" role="menuitem" id="reset-btn" class="danger">Clear saved data</button>
         </div>
@@ -185,6 +186,15 @@
         <button type="submit" value="ok" id="confirm-ok" class="primary">OK</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="whatsnew-dlg" class="wn-dlg" aria-labelledby="whatsnew-title">
+    <div class="wn-head">
+      <h2 id="whatsnew-title">What's new</h2>
+      <button type="button" id="whatsnew-close" class="wn-close" aria-label="Close">&times;</button>
+    </div>
+    <div id="whatsnew-body" class="wn-body"></div>
+    <div id="whatsnew-links" class="wn-links"></div>
   </dialog>
 
   <footer class="app-footer">

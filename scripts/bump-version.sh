@@ -5,7 +5,7 @@
 #
 # Updates __version__ in imvt/__init__.py and inserts "## [X.Y.Z] - DATE" under
 # "## [Unreleased]" in CHANGELOG.md (anything already listed under Unreleased
-# becomes part of the new entry). Does not commit, tag or push.
+# becomes part of the new entry) and refreshes imvt/web/CHANGELOG.md. Does not commit, tag or push.
 set -euo pipefail
 
 if (($# != 1)) || [[ $1 == -h || $1 == --help ]]; then
@@ -61,11 +61,13 @@ awk -v ver="$new" -v day="$today" '
 cat "$tmp" >"$LOG"
 
 sed -i "s/^__version__ = \"$current\"/__version__ = \"$new\"/" "$INIT"
+bash scripts/sync-changelog.sh
 
 echo "version $current -> $new"
 echo
 echo "Next steps:"
 echo "  1. Edit $LOG: describe the $new changes under the new heading (Added, Changed, Fixed)."
+echo "     Then run scripts/sync-changelog.sh to refresh the copy the app serves (imvt/web/CHANGELOG.md)."
 echo "  2. bash scripts/run-tests.sh"
-echo "  3. git add $INIT $LOG && git commit -m \"IMVT v$new\""
+echo "  3. git add $INIT $LOG imvt/web/CHANGELOG.md && git commit -m \"IMVT v$new\""
 echo "  4. Push to main. When CI passes, the release workflow tags v$new and publishes the release."

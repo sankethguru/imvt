@@ -1,0 +1,157 @@
+# Changelog
+
+All notable changes to IMVT are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/). To cut a release see "Releasing" in
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## [Unreleased]
+
+### Added
+- **What's new** panel: click the version number in the header (or "What's new" in the ⋯ menu on phones) to see every
+  release's new features, changes and bug fixes. After an update, a dot and a one-time toast point to it.
+
+### Fixed
+- Release notes for earlier versions now list the bug fixes each release actually shipped.
+
+## [0.7.0] - 2026-12-06
+
+### Added
+- **Build palette** on the tool rail: Transit (kerbside bus stop, bus bay), Barriers (barricade/cones, median barrier,
+  kerb railing) and Signs (speed breaker). A ghost follows the cursor, snaps to the kerb or lane, and is green where it
+  can be placed or red with a reason. Stretch items are dragged along the road. Every object has its own panel, can be
+  dragged and deleted, and is covered by undo/redo.
+- **Bus stops** where buses, autos, taxis, cars and two-wheelers stop according to an editable share and dwell time.
+  Kerbside stops block the lane; bays take vehicles off the road.
+- **Barricades** close lanes (traffic merges before them), **median barriers** block right turns and U-turns,
+  **speed breakers** slow traffic, and **kerb railings** are drawn ready for pedestrian crossings later.
+- All three engines model the objects: the live simulation, the analytic numbers (bus-blockage capacity factor,
+  lane-closure bottlenecks, turn bans, speed-breaker delay) and SUMO (real bus stops, closed lanes, speed limits).
+  Results include plain-language notes such as "Kerbside bus stop on N reduces N's capacity by 13%".
+- Bus stops are imported from OpenStreetMap.
+- **Taxi** is a separate vehicle type (default mix: cars 21%, taxis 4%).
+
+### Fixed
+- The header subtitle no longer wraps at mid-size widths.
+- The phone toolbar's Edit button is shown again.
+
+## [0.6.1] - 2026-12-06
+
+### Fixed
+- Vercel deployments: `pyproject.toml` names the FastAPI entrypoint (`imvt.api:app`), so Vercel finds the app.
+- On Vercel the map-data cache uses the temporary folder, because the home folder is read-only there.
+
+### Added
+- `.vercelignore` keeps the function bundle to the app itself.
+- README section "Deploy on Vercel" (no SUMO there; short-lived cache).
+- A test that the app starts without SUMO and with a read-only home folder.
+
+
+
+## [0.6.0] - 2026-12-05
+
+### Added
+- One-way roads are drawn as a single carriageway centred on the road line, with direction arrows. Two-way roads with
+  unequal lane counts size each half by its own lanes.
+- Underpasses: each road can be at grade, a flyover or an underpass. An underpass is drawn as a cutting, a tunnel portal
+  and a dashed tunnel outline beneath the junction, and vehicles inside it are drawn underneath. A flyover and an underpass
+  can share one junction.
+- Splitting a movement over parallel destination roads (for example the two carriageways of a split road), with automatic
+  shares or user-set weights. Results report the shares used.
+- `/api/health` reports `sumo_version` (null when SUMO is not installed).
+- Automatic releases: when CI passes on `main`, a workflow tags the version in `imvt/__init__.py` and publishes a GitHub
+  Release using the matching section of this file.
+- `scripts/bump-version.sh` to bump the version and start a changelog entry. Releases for 0.1.0 to 0.5.0 are backfilled.
+- CI checks that the version in `imvt/__init__.py` matches the newest changelog entry.
+
+### Changed
+- SUMO is now included by default. The Docker image and the default Compose file build with it, and `install.sh`
+  installs it when it can (`--no-sumo` skips it).
+- `docker-compose.sumo.yml` is replaced by `docker-compose.slim.yml`, which builds the small analytic-only image.
+- The CI Docker job builds the default image and checks that `/api/health` reports a SUMO version.
+- The engine selector shows "SUMO (not installed)", disabled, when SUMO is missing.
+
+### Fixed
+- One-way roads were drawn as two-way roads with an empty, unmarked opposite half.
+- Turning traffic used only one of two parallel roads (split carriageways or separate parallel roads).
+- Release workflow: when GitHub refuses to create a tag for an old release, the run now publishes the current version
+  first and skips the old tag with a warning instead of failing.
+
+## [0.5.0] - 2026-12-05
+
+### Added
+- Cleaner layout: one search box with Go, a New menu (pick on the map, paste a link, blank templates, import), a slim tool
+  rail, a road panel docked beside the map, a compact simulation pill and toasts.
+- Movable geometry: move the junction centre only or everything, rotate the junction, offset each road's joining point,
+  nudge with the arrow keys.
+- Big junctions: up to 12 roads, a flyover toggle per road, and service roads beside a main road that carry turning traffic.
+- Reliable import: several Overpass servers with retries and failover, an on-disk response cache, wider search for big
+  junctions, bridges read as flyovers, parallel roads read as service roads, and a suggested layout when no clear junction
+  is found.
+- `/api/nearby_roads` returns the drivable ways around a point.
+
+### Changed
+- One design by default. Option B and the comparison appear when "Compare with another option" is pressed.
+- `IMVT_OVERPASS_URL` accepts a comma-separated list. `/api/junction` answers 503 with `map_server_unavailable` when no
+  server responds.
+
+### Fixed
+- There was no way to start over at a new location; the New menu now clears the junction and lets you pick another.
+- A junction could not be moved independently of its roads. The centre can now be moved or rotated, and each road's
+  joining point offset.
+- Map lookups failed with a raw "502 Bad Gateway" error when the public map server was busy. Lookups now retry, fail over
+  to a backup server and show a friendly message.
+- The tool bar, road panel and simulation controls covered much of the map; they are now compact or docked beside it.
+
+## [0.4.0] - 2026-12-05
+
+### Added
+- Curved roads: add, drag and remove bend points, straighten a road, and pick up real road bends from OpenStreetMap.
+- Lane discipline (Strict, Moderate or Chaotic) per design for the live simulation, with continuous lateral positioning,
+  gap filling by two-wheelers and autos, and stop-line creep.
+
+### Changed
+- The SUMO engine uses a road's bend points as its edge shape.
+
+## [0.3.0] - 2026-12-05
+
+### Added
+- Visual-first map workspace: the junction is drawn to scale over OpenStreetMap, satellite imagery or your own image, and
+  vehicles animate immediately.
+- Map editor for roads: lanes, divider, one-way, free left, length, bearing and length handles, add and delete roads, move
+  the junction, control type, undo and redo.
+- Design A and B with a split view, linked clocks, metric strips and a "B vs A" headline.
+- Image overlay with opacity, scale, rotation and position.
+- Estimated default volumes on import and for templates, median and traffic-signal detection, `/api/junctions`
+  candidates and a configurable imagery URL (`IMVT_IMAGERY_URL`).
+- Mobile layout with an edit button and a bottom-sheet road card.
+
+### Fixed
+- Junctions imported from OpenStreetMap had no traffic (every volume was 0), so no vehicles moved. Imports and templates
+  now come with estimated volumes, marked "Estimated volumes" until real counts are entered.
+- The live animation was hidden behind Compare. It now runs on the map as soon as a junction loads.
+
+## [0.2.0] - 2026-12-05
+
+### Added
+- Lane-level junction view with stop lines, zebra crossings, signal heads, a phase stepper, level-of-service tint, flyover
+  decks, free-left islands and roundabout splitters.
+- Engineering flow diagram with PCU and vehicle boxes, volume ribbons, V/C and LOS, exported as SVG or PNG.
+- Live in-browser simulation of mixed traffic, with baseline and proposed on linked clocks, demand and two-wheeler-share
+  sliders, a metric strip, jam highlighting and light and dark themes.
+- Results tabs: Summary, Flow diagram, Junction and Live simulation.
+
+### Changed
+- Docker labels and the systemd unit point at the project repository. CI actions are updated to current versions.
+
+### Fixed
+- The Docker image build failed because of a pip option that the wheel step does not accept.
+
+## [0.1.0] - 2026-12-05
+
+### Added
+- First release: locate a junction from coordinates, a pasted map link or a map pin; import geometry from OpenStreetMap.
+- Analytic engine based on HCM and IRC methods for signals, roundabouts and uncontrolled junctions, with an optional SUMO
+  microsimulation.
+- Baseline versus proposed comparison with deltas, per-movement LOS and a plain-English summary.
+- Web UI, JSON import and export, REST API, command-line tool, Docker image, Linux installer and systemd unit.

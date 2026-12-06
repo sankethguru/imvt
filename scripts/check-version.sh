@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check that __version__ in imvt/__init__.py matches the newest versioned CHANGELOG.md entry.
+# Check that imvt/web/CHANGELOG.md is a copy of CHANGELOG.md, and that __version__ in imvt/__init__.py matches the newest versioned CHANGELOG.md entry.
 #
 # Usage: scripts/check-version.sh
 # The "## [Unreleased]" heading is ignored. Exits non-zero on a mismatch.
@@ -28,4 +28,9 @@ if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "version '$version' is not MAJOR.MINOR.PATCH" >&2
   exit 1
 fi
-echo "version $version matches the changelog"
+if ! cmp -s CHANGELOG.md imvt/web/CHANGELOG.md; then
+  echo "imvt/web/CHANGELOG.md differs from CHANGELOG.md (the app serves the copy)" >&2
+  echo "run scripts/sync-changelog.sh and commit the result" >&2
+  exit 1
+fi
+echo "version $version matches the changelog (and imvt/web/CHANGELOG.md is in sync)"

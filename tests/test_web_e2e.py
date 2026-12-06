@@ -865,3 +865,102 @@ def test_v05_screenshots(browser, base_url):
         pg.screenshot(path=f"/tmp/v05-ui-compare-{tag}.png")
         assert errors == []
         pg.close()
+
+
+# ---- What's new panel (v0.8) --------------------------------------------------------------------------------------
+def _version(base_url):
+    from imvt import __version__
+
+    return __version__
+
+
+def test_whatsnew_chip_opens_panel_and_esc_closes(page, base_url):
+    v = _version(base_url)
+    page.wait_for_selector("#whatsnew-chip:not([hidden])")
+    assert page.inner_text("#whatsnew-chip") == f"v{v}"
+    assert page.get_attribute("#whatsnew-chip", "aria-label") == f"What's new in IMVT v{v}"
+    # a first visit records the version silently: no dot, no toast
+    assert "has-new" not in (page.get_attribute("#whatsnew-chip", "class") or "")
+    assert "Updated to" not in toast_text(page)
+    page.click("#whatsnew-chip")
+    page.wait_for_selector("#whatsnew-dlg[open] .wn-release.current")
+    assert "This release" in page.inner_text(".wn-release.current")
+    heads = page.locator(".wn-release.current h3").evaluate_all("els => els.map(e => e.textContent)")
+    assert heads == ["New features", "Bug fixes"]  # the current release has no "Changes", so that group is hidden
+    # the three group headings exist across the list; empty groups are hidden (0.1.0 has no Fixed)
+    all_heads = set(page.locator(".wn-release h3").evaluate_all("els => els.map(e => e.textContent)"))
+    assert {"New features", "Changes", "Bug fixes"} <= all_heads
+    assert page.locator(".wn-release").count() >= 8
+    assert page.locator(".wn-release[open]").count() == 1  # older releases are collapsed
+    hrefs = page.locator("#whatsnew-links a").evaluate_all("els => els.map(e => e.href)")
+    assert "https://github.com/sankethguru/imvt/blob/main/CHANGELOG.md" in hrefs
+    assert f"https://github.com/sankethguru/imvt/releases/tag/v{v}" in hrefs
+    # focus is trapped in the drawer
+    for _ in range(12):
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.getElementById('whatsnew-dlg').contains(document.activeElement)")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#whatsnew-dlg:not([open])", state="attached")
+    assert page.evaluate("document.activeElement.id") == "whatsnew-chip"
+    page.click("#whatsnew-chip")
+    page.click("#whatsnew-close")
+    page.wait_for_selector("#whatsnew-dlg:not([open])", state="attached")
+    assert page.errors == []
+
+
+def test_whatsnew_toast_once_for_a_new_version(browser, base_url):
+    pg = browser.new_page(viewport={"width": 1280, "height": 900})
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.evaluate("localStorage.clear(); localStorage.setItem('imvt.whatsnew.seen', '0.0.1')")
+    pg.reload()
+    pg.wait_for_selector("#whatsnew-chip.has-new")
+    pg.wait_for_selector("#toasts .toast:has-text('Updated to v')")
+    pg.screenshot(path="/tmp/v08-whatsnew-toast.png")
+    pg.click("#toasts .toast button:has-text(\"What's new\")")
+    pg.wait_for_selector("#whatsnew-dlg[open]")
+    assert pg.evaluate("localStorage.getItem('imvt.whatsnew.seen')") == _version(base_url)
+    pg.keyboard.press("Escape")
+    assert pg.locator("#whatsnew-chip.has-new").count() == 0
+    # a reload with an old "seen" version again shows the dot but not a second toast
+    pg.evaluate("localStorage.setItem('imvt.whatsnew.seen', '0.0.1')")
+    pg.reload()
+    pg.wait_for_selector("#whatsnew-chip.has-new")
+    pg.wait_for_timeout(500)
+    assert "Updated to" not in pg.inner_text("#toasts")
+    assert errors == []
+    pg.close()
+
+
+def test_whatsnew_on_phone_via_more_menu(browser, base_url):
+    v = _version(base_url)
+    pg = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.evaluate("localStorage.clear()")
+    pg.reload()
+    wait_sim(pg)
+    assert not pg.is_visible("#whatsnew-chip")
+    pg.click("#more-btn")
+    assert pg.inner_text("#whatsnew-menu-btn") == f"What's new · v{v}"
+    pg.click("#whatsnew-menu-btn")
+    pg.wait_for_selector("#whatsnew-dlg[open] .wn-release.current")
+    box = pg.locator("#whatsnew-dlg").bounding_box()
+    assert abs(box["x"]) < 2 and abs(box["width"] - 390) < 3 and box["height"] > 800, box
+    pg.screenshot(path="/tmp/v08-whatsnew-mobile.png")
+    pg.keyboard.press("Escape")
+    pg.wait_for_selector("#whatsnew-dlg:not([open])", state="attached")
+    assert errors == []
+    pg.close()
+
+
+def test_whatsnew_desktop_screenshot(page):
+    page.wait_for_selector("#whatsnew-chip:not([hidden])")
+    page.click("#whatsnew-chip")
+    page.wait_for_selector("#whatsnew-dlg[open] .wn-release.current h3")
+    page.wait_for_timeout(300)
+    page.screenshot(path="/tmp/v08-whatsnew-desktop.png")

@@ -64,12 +64,13 @@ bash scripts/bump-version.sh minor     # or major / patch
 ```
 
 The script bumps `__version__` and adds a dated `## [X.Y.Z]` heading under `## [Unreleased]`, then prints the next steps.
-Describe the changes under that heading (Added, Changed, Fixed) and commit both files together.
+Describe the changes under that heading (Added, Changed, Fixed). The in-app "What's new" panel reads `imvt/web/CHANGELOG.md`,
+a copy of `CHANGELOG.md`: run `bash scripts/sync-changelog.sh` after editing the changelog and commit all three files together.
 
 When the commit reaches `main` and CI passes, the `Release` workflow tags `vX.Y.Z` (annotated) and publishes a GitHub Release
 titled `IMVT vX.Y.Z`. The release notes are that version's CHANGELOG section, or the commit subjects since the previous tag if
 the section is missing. If the tag already exists nothing happens, so re-running is safe. CI fails when `__version__` and the
-newest CHANGELOG entry disagree (`bash scripts/check-version.sh` runs the same check).
+newest CHANGELOG entry disagree, or the packaged copy is out of date (`bash scripts/check-version.sh` runs the same check).
 
 ## Licence
 

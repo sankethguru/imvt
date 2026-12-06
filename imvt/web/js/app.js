@@ -14,6 +14,7 @@ import {
 import { renderJunction } from "./junction-view.js";
 import { splitGroupsFor, splitSummary, setSplit as setMovementSplit, rebalance, pruneSplits } from "./split.js";
 import { createSimCore, createSimLayer } from "./sim-layer.js";
+import { initWhatsNew } from "./whatsnew.js";
 import { designHeadline, formatClock } from "./headline.js";
 
 const STORE_KEY = "imvt.state.v1";
@@ -1653,7 +1654,7 @@ async function init() {
   buildStrip("baseline"); buildStrip("proposed");
   const [hz] = await Promise.all([api.health().catch(() => null), loadOptionalModules()]);
   if (hz) {
-    if (hz.version) $("version").textContent = `v${hz.version}`;
+    if (hz.version) { $("version").textContent = `v${hz.version}`; initWhatsNew({ version: hz.version, toast }); }
     ws.imageryUrl = hz.imagery_url ?? null;
     const opt = $("engine").querySelector("option[value=sumo]");
     if (hz.sumo) { opt.disabled = false; opt.textContent = "SUMO microsimulation"; opt.title = ""; $("engine").title = ""; }
