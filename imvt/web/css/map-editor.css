@@ -264,3 +264,7 @@
 .imb-card[hidden] { display: none; }
 @media (prefers-color-scheme: dark) { .imb-card { --ime-bg: var(--panel, #12303b); --ime-text: var(--text, #e6f0f3); --ime-muted: var(--muted, #9ab3bc); --ime-border: var(--border, #25495a); --ime-soft: var(--soft, #173a47); --ime-bad: #ff8b90; } }
 .imb-card .ime-card-head, .road-dock .imb-card .ime-card-head { display: flex; align-items: center; gap: 8px; }
+
+/* v0.8: the rail grew (Add junction, Connect), so the Control popover opens upwards from the bottom of the rail */
+.ime-rail .ime-pop { top: auto; bottom: 0; max-height: calc(100vh - 160px); overflow: auto; }
+.ime-rail.ime-fab .ime-pop { left: 0; top: calc(100% + 6px); bottom: auto; }

@@ -6,6 +6,7 @@ See ``docs/methodology.md`` for the full description, assumptions and limits.
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from imvt.engine import geometry
@@ -70,6 +71,9 @@ CLOSURE_LANE_CAP = 1900.0  # PCU/h per open lane through an upstream bottleneck
 BREAKER_LENGTH_M = 20.0
 BREAKER_PENALTY_S = 2.0  # deceleration + acceleration
 FREE_SPEED_MS = 50.0 / 3.6  # free-flow speed (matches the SUMO arm speed 13.9 m/s)
+# --- coordination (v0.8) ---
+# HCM 2000 Exhibit 16-11 platoon ratio Rp and Exhibit 16-12 progression adjustment fPA (arrival types 3 and 4).
+ARRIVAL_TYPES = {3: (1.0, 1.0), 4: (1.333, 1.15)}  # arrival type -> (Rp, fPA)
 # JSON-safe caps.
 VC_CAP = 9.99
 DELAY_CAP_S = 3600.0
@@ -124,6 +128,8 @@ class _Mov:
     los: str = "A"
     extra: dict = field(default_factory=dict)
     dests: list[tuple[str, float]] = field(default_factory=list)  # every destination road with its share
+    cap_scale: float = 1.0  # capacity factor from the network layer (spillback from a blocked link)
+    pf: float = 1.0  # HCM progression factor applied to the uniform delay (coordinated through movements)
 
 
 def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
@@ -466,13 +472,42 @@ def _apply_objects(scenario: Scenario, movs: list[_Mov], warnings: list[str]) ->
 
 
 # --------------------------------------------------------------------------
+# progression (HCM 2000: d = d1 PF + d2)
+# --------------------------------------------------------------------------
+def progression_factor(gc: float, arrival_type: int = 4) -> float:
+    """HCM 2000 progression factor PF = (1 - P) fPA / (1 - g/C), with P = min(1, Rp g/C).
+
+    Arrival type 3 (random) gives exactly 1. Arrival type 4 (favourable progression, a green wave) uses
+    Rp = 1.333 and fPA = 1.15 (Exhibits 16-11 and 16-12). The result is capped at 1: coordination never makes
+    the uniform delay worse than random arrivals (at g/C < about 0.2 the raw formula exceeds 1).
+    """
+    rp, fpa = ARRIVAL_TYPES[arrival_type]
+    gc = min(max(gc, 0.0), 0.999)
+    p = min(1.0, rp * gc)
+    return min(1.0, (1.0 - p) * fpa / (1.0 - gc))
+
+
+# --------------------------------------------------------------------------
 # evaluate
 # --------------------------------------------------------------------------
-def evaluate(scenario: Scenario) -> Results:
+def evaluate(
+    scenario: Scenario,
+    *,
+    progression: Collection[tuple[str, str]] | None = None,
+    cap_scale: dict[tuple[str, str], float] | None = None,
+) -> Results:
+    """Evaluate one junction.
+
+    The keyword arguments are used by the network layer (``imvt/network.py``); leave them out for a single junction.
+    ``progression``: (from_approach, turn) movements whose arrivals are platooned by an upstream signal (arrival
+    type 4, signal control only). ``cap_scale``: (from_approach, turn) -> factor on that movement's capacity.
+    """
     ctl = scenario.control
     t_h = scenario.analysis_period_h
     movs, warnings = _build(scenario)
     notes = ban_notes(scenario) + _apply_objects(scenario, movs, warnings)
+    for mv in movs:
+        mv.cap_scale = max(0.0, (cap_scale or {}).get((mv.from_id, mv.turn), 1.0))
     totals = _approach_totals(movs)
     table = LOS_SIGNAL if ctl.type == "signal" else LOS_UNSIG
     timing: SignalTiming | None = None
@@ -480,13 +515,13 @@ def evaluate(scenario: Scenario) -> Results:
     # ---- grade separated and free-left (independent of control) ----
     for mv in movs:
         if mv.kind == "gs":
-            mv.c = GS_CAPACITY_PER_LANE * GS_LANES
+            mv.c = GS_CAPACITY_PER_LANE * GS_LANES * mv.cap_scale
             mv.x = mv.v_pcu / mv.c
             mv.delay = GS_DELAY_S if mv.v_veh > 0 else 0.0
             mv.lane_share = 1.0
             mv.los = _los(mv.delay, mv.x, LOS_SIGNAL)
         elif mv.kind == "free":
-            mv.c = FREE_LEFT_CAPACITY
+            mv.c = FREE_LEFT_CAPACITY * mv.cap_scale
             mv.x = mv.v_pcu / mv.c
             mv.delay = _unsig_delay(mv.x, mv.c, t_h) if mv.v_veh > 0 else 0.0
             mv.lane_share = 1.0
@@ -512,7 +547,7 @@ def evaluate(scenario: Scenario) -> Results:
             if cycle <= 0:
                 mv.c = 0.0
             else:
-                mv.c = mv.sat * mv.f_turn * mv.lane_share * g / cycle
+                mv.c = mv.sat * mv.f_turn * mv.lane_share * g / cycle * mv.cap_scale
             if mv.v_veh <= 0:
                 mv.x, mv.delay, mv.los = 0.0, 0.0, "A"
                 continue
@@ -522,6 +557,13 @@ def evaluate(scenario: Scenario) -> Results:
             mv.x = mv.v_pcu / mv.c
             gc = g / cycle
             d1 = 0.5 * cycle * (1 - gc) ** 2 / max(1e-9, 1 - min(1.0, mv.x) * gc)
+            if progression and (mv.from_id, mv.turn) in progression:
+                mv.pf = progression_factor(gc, 4)
+                d1 *= mv.pf
+                notes.append(
+                    f"Coordinated movement {mv.from_id}:{mv.turn}: platoon arrival (HCM arrival type 4), "
+                    f"progression factor {mv.pf:.2f} on uniform delay (g/C {gc:.2f})"
+                )
             d2 = 900.0 * t_h * (
                 (mv.x - 1)
                 + math.sqrt((mv.x - 1) ** 2 + 8 * K_INCR * I_UPSTREAM * mv.x / (mv.c * t_h))
@@ -545,7 +587,7 @@ def evaluate(scenario: Scenario) -> Results:
                 cap = RB_ONE_LANE[0] * math.exp(-RB_ONE_LANE[1] * v_c)
             else:
                 cap = sum(a * math.exp(-b * v_c) for a, b in RB_TWO_LANE)
-            cap *= mv.f_obj
+            cap *= mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=n, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
     else:  # uncontrolled
@@ -554,7 +596,7 @@ def evaluate(scenario: Scenario) -> Results:
         )
         for mv in main:
             v_c = UNC_CONFLICT_FRACTION * sum(o.v_pcu for o in main if o.from_id != mv.from_id)
-            cap = UNC_BASE * math.exp(-UNC_B * v_c) * mv.approach.lanes * mv.f_obj
+            cap = UNC_BASE * math.exp(-UNC_B * v_c) * mv.approach.lanes * mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=mv.approach.lanes, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
 

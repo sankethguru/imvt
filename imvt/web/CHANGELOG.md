@@ -7,9 +7,27 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
 ### Added
+- **Junction networks**: up to four junctions (a 2×2 grid) joined by link roads. Add a junction on the map (blank or found
+  from OpenStreetMap), **Connect** two roads to make a link road, or **Import nearby junctions** from OpenStreetMap.
+  A junction picker switches which one you edit.
+- **Traffic panel**: enter vehicles per hour where traffic enters the network and turn percentages at every road. Traffic
+  on link roads and inside every junction is worked out for you, so what leaves one junction arrives at the next.
+- **Spillback**: when a link road's queue fills it, the queue backs into the junction upstream, in the live simulation,
+  the numbers and SUMO.
+- **Signal offsets and Green wave**: set an offset per junction, or pick a route and speed and let IMVT set a common cycle
+  and offsets. The numbers apply the standard progression benefit to coordinated traffic.
+- **Network results**: totals for the whole network, results per junction, and a Links table with volumes, queues and
+  spillback flags. Option A vs B compares whole networks.
+- SUMO runs the whole network as one simulation.
 - **What's new** panel: click the version number in the header (or "What's new" in the ⋯ menu on phones) to see every
   release's new features, changes and bug fixes. After an update, a dot and a one-time toast point to it.
+
+### Changed
+- Exported files use a new format (`version: 2`) holding networks. Older files and saved work open automatically as a
+  one-junction network.
 
 ### Fixed
 - Release notes for earlier versions now list the bug fixes each release actually shipped.

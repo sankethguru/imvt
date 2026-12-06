@@ -1,0 +1,218 @@
+// Network overlay and tools on the map (v0.8): junction rings and chips, link markers (with green-wave chevrons), the "Add junction"
+// tool (click the map) and the "Connect" tool (drag from one junction's road end to another's, or tap one then the other).
+// Pure Leaflet; all the decisions (what a link does to the arms, refusals) live in network-edit.js and the host callbacks.
+import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm } from "./network-edit.js";
+import { bearingOfXY, toLatLon } from "./geo.js";
+
+const RING_M = 34;
+const SNAP_PX = 40;
+
+/**
+ * createNetworkTools(L, map, host) -> { setNetwork(net, activeId), setMode(mode), getMode(), destroy() }
+ * host: { getNetwork(), getActive(), onSelect(id), onPlace(latlng, { blank, find }), onConnect(a, b), onMode(mode), toast(msg) }
+ * mode: null | "add" | "connect"
+ */
+export function createNetworkTools(L, map, host) {
+  const container = map.getContainer();
+  const paneName = "imvt-net";
+  const pane = map.getPane(paneName) || map.createPane(paneName);
+  pane.style.zIndex = 640; pane.style.pointerEvents = "none";
+  const group = L.layerGroup().addTo(map);
+  const handles = L.layerGroup().addTo(map);
+  let net = null, active = null, mode = null, firstTap = null, ghost = null, popup = null, drag = null;
+  let endMarkers = [];   // { marker, key, jid, arm, linked }
+
+  const ll = (o) => [o.lat, o.lon];
+  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  function draw() {
+    group.clearLayers();
+    clearHandles();
+    if (!net) return;
+    const multi = net.junctions.length > 1;
+    const onRoute = new Set(routeLinks(net));
+    if (multi) {
+      for (const j of net.junctions) {
+        const sc = j.scenario;
+        if (!Number.isFinite(sc.lat)) continue;
+        const isActive = j.id === active;
+        if (!isActive) group.addLayer(L.circle([sc.lat, sc.lon], {
+          radius: RING_M, pane: paneName, interactive: false, className: `net-ring${isActive ? " active" : ""}`,
+          color: isActive ? "#2f81f7" : "#8fa2ab", weight: isActive ? 3 : 1.5, dashArray: isActive ? null : "5 6", opacity: isActive ? 0.95 : 0.8,
+          fillColor: "#2f81f7", fillOpacity: isActive ? 0.07 : 0.02,
+        }));
+        const chip = L.marker([sc.lat, sc.lon], {
+          keyboard: true, title: `Edit ${j.id}${sc.junction_name ? ` (${sc.junction_name})` : ""}`, pane: paneName, zIndexOffset: isActive ? 500 : 0,
+          icon: L.divIcon({ className: "net-chip-wrap", iconSize: [0, 0],
+            html: `<button type="button" class="net-chip${isActive ? " active" : ""}" data-jid="${esc(j.id)}" aria-label="Select junction ${esc(j.id)}">${esc(j.id)}</button>` }),
+        });
+        chip.on("click", (e) => { L.DomEvent.stopPropagation(e); if (!mode || mode === "connect") host.onSelect(j.id); });
+        group.addLayer(chip);
+        const el = () => chip.getElement() && chip.getElement().firstElementChild;
+        chip.on("add", () => { const b = el(); if (b) b.style.pointerEvents = "auto"; });
+      }
+    }
+    for (const l of net.links || []) {
+      const ja = net.junctions.find((j) => j.id === l.a.junction), jb = net.junctions.find((j) => j.id === l.b.junction);
+      if (!ja || !jb) continue;
+      const ea = armEnd(ja.scenario, l.a.arm), eb = armEnd(jb.scenario, l.b.arm);
+      if (!ea || !eb) continue;
+      const mid = [(ea.lat + eb.lat) / 2, (ea.lon + eb.lon) / 2];
+      const o = centreOffset(net, l.a.junction, l.b.junction) || [0, 1];
+      const brg = bearingOfXY(o[0], o[1]);
+      const gw = onRoute.has(l.id);
+      const len = Math.round(linkLength(net, l));
+      group.addLayer(L.marker(mid, {
+        interactive: false, keyboard: false, pane: paneName,
+        icon: L.divIcon({ className: "net-link-wrap", iconSize: [0, 0],
+          html: `<span class="net-link${gw ? " gw" : ""}" data-link="${esc(l.id)}" title="Link ${esc(l.id)}: ${len} m">`
+            + (gw ? `<i class="gw-chev" style="--brg:${(brg - 90).toFixed(0)}deg" aria-hidden="true"><b></b><b></b><b></b></i>` : "")
+            + `<span class="net-link-label">${esc(l.id)} · ${len} m</span></span>` }),
+      }));
+    }
+    if (mode === "connect") drawHandles();
+  }
+
+  function clearHandles() { handles.clearLayers(); endMarkers = []; }
+
+  /** Arm-end handles (Connect tool): every road end of every junction. */
+  function drawHandles() {
+    for (const j of net.junctions) {
+      const sc = j.scenario;
+      for (const a of sc.approaches) {
+        if (a.role === "service") continue;
+        const end = armEnd(sc, a.id);
+        if (!end) continue;
+        const linked = !!linkOfArm(net, j.id, a.id);
+        const key = `${j.id}:${a.id}`;
+        const m = L.marker([end.lat, end.lon], {
+          draggable: !linked, keyboard: !linked, autoPan: false, zIndexOffset: 800, pane: paneName,
+          title: linked ? `${key} is already linked` : `Drag ${key} onto another junction's road end`,
+          icon: L.divIcon({ className: "ime-end-wrap", iconSize: [32, 32], iconAnchor: [16, 16],
+            html: `<div class="net-end${linked ? " linked" : ""}" data-end="${esc(key)}"><span>${esc(a.id)}</span></div>` }),
+        });
+        const rec = { marker: m, key, jid: j.id, arm: a.id, linked, home: [end.lat, end.lon] };
+        endMarkers.push(rec);
+        wireEnd(rec);
+        handles.addLayer(m);
+        m.on("add", () => { const e = m.getElement(); if (e) e.style.pointerEvents = "auto"; });
+      }
+    }
+  }
+
+  const nearest = (latlng, except) => {
+    const p = map.latLngToContainerPoint(latlng);
+    let best = null, bd = SNAP_PX;
+    for (const r of endMarkers) {
+      if (r === except) continue;
+      const d = p.distanceTo(map.latLngToContainerPoint(r.marker.getLatLng()));
+      if (d < bd) { bd = d; best = r; }
+    }
+    return best;
+  };
+  const mark = (rec, on) => { const e = rec && rec.marker.getElement(); if (e && e.firstElementChild) e.firstElementChild.classList.toggle("snap", on); };
+
+  function wireEnd(rec) {
+    const { marker } = rec;
+    marker.on("click", (e) => {
+      L.DomEvent.stopPropagation(e);
+      if (drag) return;
+      tap(rec);
+    });
+    marker.on("dragstart", () => {
+      drag = { rec, line: L.polyline([rec.home, rec.home], { pane: paneName, interactive: false, color: "#2f81f7", weight: 4, dashArray: "8 8" }).addTo(handles), target: null };
+      firstTap = null; markFirst();
+    });
+    marker.on("drag", () => {
+      if (!drag) return;
+      const t = nearest(marker.getLatLng(), rec);
+      if (drag.target !== t) { mark(drag.target, false); mark(t, true); drag.target = t; }
+      drag.line.setLatLngs([rec.home, t ? t.marker.getLatLng() : marker.getLatLng()]);
+    });
+    marker.on("dragend", () => {
+      const d = drag; drag = null;
+      if (!d) return;
+      mark(d.target, false);
+      handles.removeLayer(d.line);
+      marker.setLatLng(rec.home);
+      if (d.target) host.onConnect({ junction: rec.jid, arm: rec.arm }, { junction: d.target.jid, arm: d.target.arm });
+      else host.toast("Drop it on another junction's road end to link them.");
+    });
+  }
+
+  /** Tap-tap alternative (phones): tap one road end, then another junction's. */
+  function tap(rec) {
+    if (rec.linked && !firstTap) { host.toast(`${rec.key} is already linked.`); return; }
+    if (!firstTap) { firstTap = rec; markFirst(); host.toast(`${rec.key} selected. Now tap a road end of another junction.`); return; }
+    const a = firstTap; firstTap = null; markFirst();
+    if (a === rec) return;
+    host.onConnect({ junction: a.jid, arm: a.arm }, { junction: rec.jid, arm: rec.arm });
+  }
+  function markFirst() { for (const r of endMarkers) { const e = r.marker.getElement(); if (e && e.firstElementChild) e.firstElementChild.classList.toggle("first", r === firstTap); } }
+
+  /* ---------- Add junction: click the map ---------- */
+  function onClickCapture(e) {
+    if (mode !== "add") return;
+    if (e.target.closest(".leaflet-control, .toasts, .ime-toolbar, .ime-card, .leaflet-popup")) return;
+    e.stopImmediatePropagation(); e.preventDefault();
+    const at = map.mouseEventToLatLng(e);
+    openPlaceMenu(at);
+  }
+  container.addEventListener("click", onClickCapture, true);
+
+  function openPlaceMenu(at) {
+    closePopup();
+    const box = document.createElement("div");
+    box.className = "net-place";
+    const mk = (label, cls, fn) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; if (cls) b.className = cls; b.addEventListener("click", () => { closePopup(); fn(); }); return b; };
+    const title = document.createElement("strong"); title.textContent = "Add a junction here";
+    box.append(title,
+      mk("Find junction here", "primary", () => host.onPlace(at, { find: true })),
+      mk("Blank 4-arm junction", "", () => host.onPlace(at, { blank: 4 })),
+      mk("Blank 3-arm junction", "", () => host.onPlace(at, { blank: 3 })),
+      mk("Cancel", "ghost", () => {}));
+    popup = L.popup({ closeButton: false, className: "net-place-pop", offset: [0, -4], autoPan: true }).setLatLng(at).setContent(box).openOn(map);
+  }
+  function closePopup() { if (popup) { map.closePopup(popup); popup = null; } }
+
+  function onMove(e) {
+    if (mode !== "add") return;
+    if (!ghost) ghost = L.circle(e.latlng, { radius: RING_M, pane: paneName, interactive: false, color: "#2f81f7", weight: 2, dashArray: "6 6", fillOpacity: 0.05 });
+    ghost.setLatLng(e.latlng);
+    if (!map.hasLayer(ghost)) ghost.addTo(map);
+  }
+  map.on("mousemove", onMove);
+
+  function setMode(m) {
+    if (m === mode) return;
+    mode = m || null;
+    firstTap = null; closePopup();
+    container.classList.toggle("net-tool-add", mode === "add");
+    container.classList.toggle("net-tool-connect", mode === "connect");
+    if (mode !== "add" && ghost) { map.removeLayer(ghost); ghost = null; }
+    draw();
+    if (host.onMode) host.onMode(mode);
+  }
+
+  function onKey(e) { if (e.key === "Escape" && mode) setMode(null); }
+  document.addEventListener("keydown", onKey);
+  map.on("zoomend moveend", () => { /* handles are anchored to lat/lon: nothing to do */ });
+
+  return {
+    setNetwork(n, activeId) { net = n; active = activeId; draw(); },
+    setMode, getMode: () => mode,
+    redraw: draw,
+    closePlaceMenu: closePopup,
+    destroy() {
+      container.removeEventListener("click", onClickCapture, true);
+      document.removeEventListener("keydown", onKey);
+      map.off("mousemove", onMove);
+      closePopup();
+      for (const g of [group, handles]) map.removeLayer(g);
+      if (ghost) map.removeLayer(ghost);
+      container.classList.remove("net-tool-add", "net-tool-connect");
+    },
+  };
+}
+
+export { toLatLon };

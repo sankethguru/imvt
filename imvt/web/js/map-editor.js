@@ -562,9 +562,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   /* ---------- tools ---------- */
-  function setTool(t) {
+  function setTool(t, { quiet = false } = {}) {
     if (!["select", "add", "move", "rotate", "build"].includes(t)) return;
     tool = t; handleKey = ""; activeHandle = null;
+    if (!quiet && opts.onToolChange) opts.onToolChange(t);
     if (build) build.onToolChange(t);
     if (toolbarEl.classList.contains("ime-fab")) { toolbarEl.classList.remove("ime-open"); fabBtn.setAttribute("aria-expanded", "false"); }   // phones: collapse the tool bar once a tool is picked
     container.classList.toggle("ime-tool-add", t === "add");
@@ -651,11 +652,28 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       btns[k] = b; return b;
     });
     controlPop.append(...controlItems);
+    if (opts.controlExtra) controlPop.append(opts.controlExtra);   // host content in the Control popover (signal offset, green wave)
     return [h("span", { class: "ime-pop-wrap" }, controlBtn, controlPop)];
   };
   function toggleControl(force) {
     const open = force == null ? controlPop.hidden : force;
     controlPop.hidden = !open; controlBtn.setAttribute("aria-expanded", String(open));
+  }
+  /** Host-defined tools (the network tools: Add junction, Connect). opts.extraTools = [{ key, label, title, icon: [svg paths], onClick(active) }]. */
+  const extraBtns = {};
+  function extraToolButtons() {
+    const defs = opts.extraTools || [];
+    if (!defs.length) return [];
+    const out = defs.map((d) => {
+      const b = mkBtn("x_" + d.key, d.icon, d.label, d.title, () => d.onClick(!b.classList.contains("active")), "ime-extra");
+      b.dataset.extra = d.key; extraBtns[d.key] = b; return b;
+    });
+    out.push(h("span", { class: "ime-sep" }));
+    return out;
+  }
+  function setExtraActive(key) {
+    for (const [k, b] of Object.entries(extraBtns)) { b.classList.toggle("active", k === key); b.setAttribute("aria-pressed", String(k === key)); }
+    if (key && tool !== "select") setTool("select", { quiet: true });
   }
   const toolbarEl = h("div", { class: `ime-toolbar${rail ? " ime-rail" : ""}`, role: "toolbar", "aria-label": "Road editor", "aria-orientation": rail ? "vertical" : "horizontal" },
     fabBtn,
@@ -666,6 +684,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     h("span", { class: "ime-sep" }),
     mkBtn("build", ICONS.build, "Build", "Build: bus stops, barriers and speed breakers", () => setTool(tool === "build" ? "select" : "build")),
     h("span", { class: "ime-sep" }),
+    ...extraToolButtons(),
     ...controlGroup(),
     h("span", { class: "ime-sep" }),
     mkBtn("undo", ICONS.undo, "Undo", "Undo (Ctrl+Z)", undo),
@@ -909,7 +928,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     /** Forget undo history (call when a different junction is loaded). */
     resetHistory() { history.clear(); updateToolbar(); },
     setVisible(v) { visible = !!v; toolbarEl.style.display = v ? "" : "none"; if (!v) { hideCard(); if (tool === "build") setTool("select"); if (build) build.clearSelection(); } render(); if (v && selected) buildCard(); updateHint(); },
-    toolbarEl, cardEl,
+    toolbarEl, cardEl, setExtraActive,
     get build() { return build; },
     destroy() {
       if (build) build.destroy();

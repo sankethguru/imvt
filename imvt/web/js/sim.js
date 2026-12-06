@@ -28,6 +28,13 @@
 //      median_barrier  right turns and U-turns from that road, and right turns into it, are not simulated (sim.banned).
 //      speed_breaker   speed cap over +/-10 m (baked into each movement's speed profile with anticipatory braking).
 //    sim.objectStats() reports seen / flagged / stopped counts per stop and class (used by the tests).
+//  * Networks (v0.8, network-sim.js drives these hooks; a lone junction never uses them):
+//      signalOffset   the signal cycle position is (t - offset) mod cycle.
+//      inbound        { armId: { left, through, right, u_turn } }: arms that are link roads. They do not spawn; their vehicles arrive by
+//                     sim.inject(plan, vehicle) and pick a movement by these shares (sim.planInbound).
+//      sim.setGate(armId, gate)   exit onto a link road: vehicles see the neighbour's tail as a leader through gate.ahead(v) and are handed
+//                     over with gate.accept(v, delay) when their front reaches the end of the exit path (the neighbour has no room: they wait).
+//      idGen          { next(), release() } shared vehicle ids; onExit(v, delay) is called for vehicles leaving the network.
 
 import * as G from "./geom.js";
 import { BAY_DEPTH, BAY_TAPER, STOP_LEN_BAY, SPEED_BREAKER_ZONE, BARRICADE_TAPER, laneOffset, kerbOffset } from "./objects.js";
@@ -186,7 +193,8 @@ function sampleAt(m, s, out) {
 }
 
 /* ------------------------------------ engine ------------------------------------ */
-export function createSim(scenario, geometry, { seed = 1, timing = null, demandScale = 1, twShare = null, laneDiscipline = null } = {}) {
+export function createSim(scenario, geometry, { seed = 1, timing = null, demandScale = 1, twShare = null, laneDiscipline = null, signalOffset: signalOffset0 = 0, inbound = null, idGen = null, onExit = null } = {}) {
+  let signalOffset = Number(signalOffset0) || 0;
   let disc = Math.max(0, Math.min(1, laneDiscipline ?? scenario.lane_discipline ?? 1));
   const ctrl = scenario.control || { type: "signal", phases: [] };
   const armById = new Map(geometry.arms.map((a) => [a.id, a]));
@@ -246,7 +254,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (isBanned(gm)) { bannedKeys.push(gm.key); return; }
     // one sim movement per destination path (split carriageways / parallel roads); older geometry has a single `path`
     const paths = gm.paths && gm.paths.length ? gm.paths : [{ to: gm.to, share: 1, path: gm.path, stopS: gm.stopS, exitS: gm.exitS }];
-    const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [], from: gm.from, turn: gm.turn, salt: (hashStr(gm.key) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: null, noBus: busOverride.has(gm.from) };
+    const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [], from: gm.from, turn: gm.turn, salt: (hashStr(gm.key) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: null, noBus: busOverride.has(gm.from), noSpawn: !!(inbound && inbound[gm.from]) };
     grp.nextE = -Math.log(1 - grp.rng());
     const shareSum = paths.reduce((a, p) => a + (p.path && p.path.length >= 2 ? p.share ?? 1 : 0), 0) || 1;
     for (const gp of paths) {
@@ -396,7 +404,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   for (const [road, bph] of busOverride) { // an explicit buses/h on a stop replaces the buses of that road's mix
     const base = groups.find((g) => g.from === road && g.turn === "through") || groups.find((g) => g.from === road);
     if (!base || !(bph > 0)) continue;
-    const g = { vol: bph, rng: mulberry32((seed * 2654435761 + hashStr(`bus@${road}`)) >>> 0), acc: 0, nextE: 0, subs: base.subs, cum: base.cum, from: road, turn: base.turn, salt: (hashStr(`bus@${road}`) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: "bus", noBus: false };
+    const g = { vol: bph, rng: mulberry32((seed * 2654435761 + hashStr(`bus@${road}`)) >>> 0), acc: 0, nextE: 0, subs: base.subs, cum: base.cum, from: road, turn: base.turn, salt: (hashStr(`bus@${road}`) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: "bus", noBus: false, noSpawn: !!(inbound && inbound[road]) };
     g.nextE = -Math.log(1 - g.rng());
     groups.push(g);
   }
@@ -491,7 +499,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const sigMap = new Map();
   function updateSignal(t) {
     if (!isSignal || cycle <= 0) { for (const m of movs) m.sig = "none"; return; }
-    let tt = t % cycle;
+    let tt = (((t - signalOffset) % cycle) + cycle) % cycle;
     for (let i = 0; i < phases.length; i++) {
       const g = greens[i];
       if (tt < g) { sigIdx = i; sigSub = "green"; sigRem = g - tt; break; }
@@ -511,6 +519,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
 
   /* ---- state ---- */
   let time = 0, nextId = 1;
+  const newId = () => (idGen ? idGen.next() : nextId++), releaseId = () => { if (idGen) idGen.release(); else nextId--; };
+  const inboundW = inbound || null, gates = new Map();
   let demand = demandScale, twOverride = twShare;
   const vehicles = [];
   const entryLists = new Map(), exitLists = new Map();
@@ -521,7 +531,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const isChaos = (v) => disc < 1 && !v.gradeSeparated;
   let boxList = [];
   let slipVeh = [];
-  let spawned = 0, exited = 0, dropped = 0;
+  let spawned = 0, exited = 0, dropped = 0, injected = 0, transferred = 0, held = 0;
   const bayLists = new Map();   // per bus bay: vehicles currently out of the lane, in the lay-by
   let dwellCount = 0;           // vehicles dwelling at a stop right now
   const appr = {};
@@ -558,7 +568,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const maxJit = small ? Math.max(0.1, (laneInfo.width - T.width) / 2 + 0.1) : arr.type === "auto" ? 0.15 : arr.type === "car" ? 0.12 : 0.05;
     const jit = (arr.u1 * 2 - 1) * maxJit;
     return {
-      id: nextId++, type: arr.type, movement: m.key, s: T.length, v: 0, lateral: 0, x: 0, y: 0, angle: 0,
+      id: arr.id != null ? arr.id : newId(), type: arr.type, movement: m.key, s: T.length, v: 0, lateral: 0, x: 0, y: 0, angle: 0,
       length: T.length, width: T.width, stopped: false,
       gradeSeparated: m.gradeSep, lane: laneInfo.lane, from: m.from, to: m.to, variant: Math.floor(arr.u3 * 4),
       m, li: laneInfo, dyn: d, v0: T.vmax * arr.svf, maxJit, jit, jitT: jit, small,
@@ -635,7 +645,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   function spawnAll(dt) {
     // arrivals per movement (work accumulator so demand slider reacts immediately); a split movement draws its destination by share
     for (const grp of groups) {
-      if (grp.vol <= 0) continue;
+      if (grp.vol <= 0 || grp.noSpawn) continue;
       grp.acc += (grp.vol * demand / 3600) * dt;
       while (grp.acc >= grp.nextE) {
         grp.acc -= grp.nextE; grp.nextE = -Math.log(1 - grp.rng());
@@ -651,65 +661,97 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     }
     for (const m of movs) {
       if (!m.pending.length) continue;
-      const arr = m.pending[0];
-      const T = VEHICLE_TYPES[arr.type];
-      // bus stops: which stops will this vehicle use (deterministic per arrival)? Entry-side stops need the kerbside lane.
-      let picks = null;
-      if (m.stopObjs.length) {
-        picks = pickStops(m, arr);
-        if (picks && picks.some((p) => p.so.entry) && !m.lanes.some((l) => l.lane === 0)) picks = picks.filter((p) => !p.so.entry);
-      }
-      const needKerb = !!picks && picks.some((p) => p.so.entry);
-      // choose lane with most room
-      let bestLane = null, bestRoom = -1e9, bestLead = null;
-      for (const li of m.spawnLanes) {
-        if (needKerb && li.lane !== 0) continue;
-        const list = entryLists.get(li.key);  // slip vehicles spawn into the kerbside lane list
-        let room = 1e9, lead = null;
-        if (disc < 1 && !m.gradeSep && m.uAt) {
-          const al = apprLists.get(m.from);
-          if (al) {
-            const su = uOf(m, T.length), hw = T.width / 2, c = li.c;
-            for (let k = al.length - 1, n = 0; k >= 0 && n < 14; k--, n++) {
-              const o = al[k];
-              if (o.hi + 0.25 <= c - hw || o.lo - 0.25 >= c + hw) continue;
-              const g = o.u - o.length - su;
-              if (g < room) { room = g; lead = o; }
-            }
-          }
-        } else if (list) {
-          for (let k = list.length - 1, c = 0; k >= 0 && c < 6; k--, c++) {
-            const o = list[k];
-            const g = o.s - o.length - T.length;
-            if (g < room) { room = g; lead = o; }
-          }
-        }
-        if (room > bestRoom) { bestRoom = room; bestLane = li; bestLead = lead; }
-      }
-      if (!bestLane) continue;
-      const v0 = Math.min(0.85 * T.vmax * arr.svf, bestLead ? bestLead.v + Math.max(0, bestRoom - 2) * 0.6 : 99);
-      if (bestRoom < 2.5 + 0.9 * v0 * 0.5 + (bestLead ? 0 : -99)) continue;
-      const v = makeVehicle(m, bestLane, arr);
-      place(v);
-      if (!m.gradeSep && !spawnClear(v)) {
-        v.jit = v.jitT = 0; place(v);
-        if (!spawnClear(v)) { nextId--; continue; }
-      }
-      m.pending.shift();
-      v.v = Math.max(0, v0);
-      v.t0 = time;
-      if (m.stopObjs.length) attachStops(v, picks);
-      place(v);
-      vehicles.push(v);
-      listFor(entryLists, bestLane.key).push(v);
-      if (!m.gradeSep && m.uAt) {
-        v.u = uOf(m, v.s); v.c = v.li.c + v.jit; v.cT = v.li.c + v.jitT;
-        v.lo = Math.min(v.c, v.cT) - v.width / 2; v.hi = Math.max(v.c, v.cT) + v.width / 2;
-        const al = listFor(apprLists, m.from); v.idx2 = al.length; al.push(v);
-      }
-      v.region = 0; v.tpos = v.s;
-      spawned++;
+      if (tryPlace(m, m.pending[0], null)) m.pending.shift();
     }
+  }
+
+  /** Free room ahead of a vehicle of type T whose front would be at path position s in lane li of m: sets RoomR (gap to the leader's tail) and RoomL (the leader). */
+  let RoomR = 1e9, RoomL = null;
+  function roomFor(m, li, T, s) {
+    let room = 1e9, lead = null;
+    if (disc < 1 && !m.gradeSep && m.uAt) {
+      const al = apprLists.get(m.from);
+      if (al) {
+        const su = uOf(m, s), hw = T.width / 2, c = li.c;
+        for (let k = al.length - 1, n = 0; k >= 0 && n < 14; k--, n++) {
+          const o = al[k];
+          if (o.hi + 0.25 <= c - hw || o.lo - 0.25 >= c + hw) continue;
+          const g = o.u - o.length - su;
+          if (g < room) { room = g; lead = o; }
+        }
+      }
+    } else {
+      const list = entryLists.get(li.key);  // slip vehicles spawn into the kerbside lane list
+      if (list) {
+        for (let k = list.length - 1, c = 0; k >= 0 && c < 6; k--, c++) {
+          const o = list[k];
+          const g = o.s - o.length - s;
+          if (g < room) { room = g; lead = o; }
+        }
+      }
+    }
+    RoomR = room; RoomL = lead;
+  }
+
+  /**
+   * Put a vehicle on movement path m if there is room: a fresh arrival (inj = null, enters with its tail at the path start) or a vehicle
+   * handed over from a neighbouring junction (inj = { s, v, lane, dev, ... }: keeps id, type and carried delay; enters on the lane nearest its kerb distance).
+   */
+  function tryPlace(m, arr, inj) {
+    const T = VEHICLE_TYPES[arr.type];
+    // bus stops: which stops will this vehicle use (deterministic per arrival)? Entry-side stops need the kerbside lane.
+    let picks = null;
+    if (m.stopObjs.length) {
+      picks = pickStops(m, arr);
+      if (picks && picks.some((p) => p.so.entry) && !m.lanes.some((l) => l.lane === 0)) picks = picks.filter((p) => !p.so.entry);
+    }
+    const needKerb = !!picks && picks.some((p) => p.so.entry);
+    // choose lane with most room (a handed-over vehicle: the lane nearest its own)
+    let bestLane = null, bestRoom = -1e9, bestLead = null;
+    const s0 = inj ? inj.s : T.length;
+    if (inj) {
+      bestLane = inj.li || nearestLane(m, inj.lane);
+      if (bestLane) { roomFor(m, bestLane, T, s0); bestRoom = RoomR; bestLead = RoomL; }
+    } else for (const li of m.spawnLanes) {
+      if (needKerb && li.lane !== 0) continue;
+      roomFor(m, li, T, s0);
+      if (RoomR > bestRoom) { bestRoom = RoomR; bestLane = li; bestLead = RoomL; }
+    }
+    if (!bestLane) return null;
+    const v0 = inj ? inj.v : Math.min(0.85 * T.vmax * arr.svf, bestLead ? bestLead.v + Math.max(0, bestRoom - 2) * 0.6 : 99);
+    if (inj ? bestRoom < 0.4 : bestRoom < 2.5 + 0.9 * v0 * 0.5 + (bestLead ? 0 : -99)) return null;
+    const v = makeVehicle(m, bestLane, arr);
+    v.s = s0;
+    place(v);
+    if (!m.gradeSep && !spawnClear(v)) {
+      v.jit = v.jitT = 0; place(v);
+      if (!spawnClear(v)) { if (arr.id == null) releaseId(); return null; }
+    }
+    v.v = Math.max(0, v0);
+    v.t0 = time;
+    v.carry = arr.carry || 0;
+    if (inj) v.lcOff = inj.dev + (inj.laneShift || 0) - v.jit; // glide from where the vehicle was to its lane
+    if (m.stopObjs.length) attachStops(v, picks);
+    place(v);
+    vehicles.push(v);
+    listFor(entryLists, bestLane.key).push(v);
+    if (!m.gradeSep && m.uAt) {
+      v.u = uOf(m, v.s); v.c = v.li.c + v.jit; v.cT = v.li.c + v.jitT;
+      v.lo = Math.min(v.c, v.cT) - v.width / 2; v.hi = Math.max(v.c, v.cT) + v.width / 2;
+      const al = listFor(apprLists, m.from); v.idx2 = al.length; al.push(v);
+    }
+    v.region = 0; v.tpos = v.s;
+    if (inj) injected++; else spawned++;
+    return v;
+  }
+  function nearestLane(m, laneIdx) {
+    let best = null, bd = 1e9;
+    for (const li of m.spawnLanes) {
+      const k = typeof li.lane === "number" ? li.lane : 0;
+      const d = Math.abs(k - laneIdx);
+      if (d < bd) { bd = d; best = li; }
+    }
+    return best;
   }
 
   /** Chaos mode: past the stop line a vehicle belongs to the lane it is physically in (its exit lane follows from that). */
@@ -919,6 +961,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (!m.gradeSep && (v.region >= 1 || m.stopS - v.s < 6)) tunnelLeader(v);
     if (disc < 1 && v.region >= 1 && !m.gradeSep && !m.freeLeft) worldLeader(v);
     if (!m.gradeSep && !m.freeLeft && (v.region === 1 || (v.region === 0 && m.stopS - v.s < 3))) swingYield(v);
+    if (v.region === 2 && gates.size && m.L - v.s < 80) { // exit onto a link road: the tail of the queue in the neighbouring junction is my leader
+      const gt = gates.get(m.to);
+      const ah = gt ? gt.ahead(v) : null;
+      if (ah && ah.gap < Lgap) { Lgap = ah.gap; Lv = ah.v; Lo = null; }
+    }
     if (m.gradeSep || v.region === 2) return;
     if (v.region === 0 && m.stopS - v.s > 30 && Lo) return;
     const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
@@ -1448,12 +1495,28 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     let w = 0;
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i];
-      if (v.s - v.length / 2 >= v.m.L) {
-        exited++;
+      const m = v.m, gate = gates.size ? gates.get(m.to) : null;
+      if (gate ? v.s >= m.L : v.s - v.length / 2 >= m.L) {
         const a = appr[v.from];
+        const dl = Math.max(0, time - v.tArr - m.L / v.v0);
+        if (gate) {
+          if (gate.accept(v, dl)) { // handed over to the neighbouring junction
+            transferred++;
+            a.delaySum += dl; a.count++; a.exits.push(time);
+            binCount++;
+            continue;
+          }
+          held++;
+          v.s = Math.max(v.s - 0.0, m.L - 0.05); v.s = m.L - 0.05; v.v = 0; v.acc = 0; v.stopped = true;
+          place(v);
+          vehicles[w++] = v;
+          continue;
+        }
+        exited++;
         const tt = time - v.tArr;
-        const dl = Math.max(0, tt - v.m.L / v.v0);
+        void tt;
         a.delaySum += dl; a.count++; a.exits.push(time);
+        if (onExit) onExit(v, dl);
         binCount++;
       } else vehicles[w++] = v;
     }
@@ -1495,6 +1558,40 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     phaseIndex() { return isSignal ? sigIdx : null; },
     phaseInfo() { return isSignal ? { index: sigIdx, sub: sigSub, remaining: sigRem } : null; },
     setDemandScale(x) { demand = Math.max(0, x); },
+    /** Network hooks (see the header): an exit onto a link road, the plan of a vehicle that is about to arrive on an inbound arm, and handing it over. */
+    setSignalOffset(x) { signalOffset = Number(x) || 0; },
+    get signalOffset() { return signalOffset; },
+    setGate(armId, gate) { if (gate) gates.set(armId, gate); else gates.delete(armId); },
+    /** Choose the movement path (by the arm's turn shares) and lane a vehicle arriving on inbound arm `armId` will use. `uid` seeds the choice (deterministic). */
+    planInbound(armId, uid, laneIdx = 0) {
+      const gs = groups.filter((g) => g.from === armId && !g.fixed && g.subs.length);
+      if (!gs.length) return null;
+      const W = inboundW && inboundW[armId];
+      let ws = gs.map((g) => (W && Number(W[g.turn]) > 0 ? Number(W[g.turn]) : 0));
+      let tot = ws.reduce((a, b) => a + b, 0);
+      if (!(tot > 0)) { ws = gs.map((g) => g.vol); tot = ws.reduce((a, b) => a + b, 0); }
+      if (!(tot > 0)) { ws = gs.map(() => 1); tot = gs.length; }
+      let x = hash2(uid, 91) * tot, gi = 0;
+      for (; gi < gs.length - 1; gi++) { if (x < ws[gi]) break; x -= ws[gi]; }
+      const g = gs[gi];
+      let m = g.subs[0];
+      if (g.subs.length > 1) { const u = hash2(uid, 92); m = g.subs[Math.max(0, g.cum.findIndex((c) => u < c))] || g.subs[g.subs.length - 1]; }
+      return { m, li: nearestLane(m, laneIdx), key: m.key };
+    },
+    /** Room ahead of a vehicle of type `type` entering by `plan` with its front at the path start: { gap, v } of the nearest leader's tail, or null. */
+    inboundLeader(plan, type) {
+      if (!plan || !plan.li) return null;
+      roomFor(plan.m, plan.li, VEHICLE_TYPES[type] || VEHICLE_TYPES.car, 0);
+      return RoomL ? { gap: RoomR, v: RoomL.v } : null;
+    },
+    /** Hand a vehicle over: { id, type, svf, u1, u3, carry, v, s, dev, laneShift } onto plan.m. Returns the new vehicle or null (no room). */
+    inject(plan, x) {
+      if (!plan) return null;
+      const arr = { t: time, id: x.id, type: x.type, n: ++plan.m.grp.n, salt: plan.m.grp.salt, svf: x.svf, u1: x.u1, u3: x.u3, carry: x.carry || 0 };
+      const v = tryPlace(plan.m, arr, { s: x.s, v: x.v, li: plan.li, dev: x.dev || 0, laneShift: x.laneShift || 0 });
+      if (v) v.tArr = time;
+      return v;
+    },
     setLaneDiscipline(x) {
       const nx = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 1));
       if (nx >= 1 && disc < 1) for (const v of vehicles) v.jitT = Math.max(-v.maxJit, Math.min(v.maxJit, v.jit)); // pull back into lane
@@ -1535,7 +1632,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const span = bins.length * HIST_BIN + (time - binStart);
       const vpm = span > 0 ? ((last6 + binCount) * 60) / span : 0;
       return {
-        time, spawned, exited, dropped, inNetwork: vehicles.length, queue: queueTot, jammed,
+        time, spawned, exited, injected, transferred, held, dropped, inNetwork: vehicles.length, queue: queueTot, jammed,
         perApproach: per, avg_delay_s: dcnt ? dsum / dcnt : 0, throughput_vpm: vpm,
         history: history.map((h) => ({ ...h })),
       };

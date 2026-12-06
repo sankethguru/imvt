@@ -1,0 +1,178 @@
+{
+ "version": 0.6,
+ "generator": "synthetic 2x2 grid, 250 m spacing, generic names",
+ "elements": [
+  {
+   "type": "node",
+   "id": 1,
+   "lat": 12.9716,
+   "lon": 77.5946,
+   "tags": {
+    "highway": "traffic_signals"
+   }
+  },
+  {
+   "type": "node",
+   "id": 2,
+   "lat": 12.9738458,
+   "lon": 77.5946,
+   "tags": {
+    "highway": "traffic_signals"
+   }
+  },
+  {
+   "type": "node",
+   "id": 3,
+   "lat": 12.9716,
+   "lon": 77.5969046,
+   "tags": {
+    "highway": "traffic_signals"
+   }
+  },
+  {
+   "type": "node",
+   "id": 4,
+   "lat": 12.9738458,
+   "lon": 77.5969046,
+   "tags": {
+    "highway": "traffic_signals"
+   }
+  },
+  {
+   "type": "node",
+   "id": 5,
+   "lat": 12.9716,
+   "lon": 77.5932172
+  },
+  {
+   "type": "node",
+   "id": 6,
+   "lat": 12.9702525,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 7,
+   "lat": 12.9738458,
+   "lon": 77.5932172
+  },
+  {
+   "type": "node",
+   "id": 8,
+   "lat": 12.9751932,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 9,
+   "lat": 12.9716,
+   "lon": 77.5982873
+  },
+  {
+   "type": "node",
+   "id": 10,
+   "lat": 12.9702525,
+   "lon": 77.5969046
+  },
+  {
+   "type": "node",
+   "id": 11,
+   "lat": 12.9738458,
+   "lon": 77.5982873
+  },
+  {
+   "type": "node",
+   "id": 12,
+   "lat": 12.9751932,
+   "lon": 77.5969046
+  },
+  {
+   "type": "node",
+   "id": 13,
+   "lat": 12.9716,
+   "lon": 77.5957523
+  },
+  {
+   "type": "node",
+   "id": 14,
+   "lat": 12.9738458,
+   "lon": 77.5957523
+  },
+  {
+   "type": "node",
+   "id": 15,
+   "lat": 12.9727229,
+   "lon": 77.5946
+  },
+  {
+   "type": "node",
+   "id": 16,
+   "lat": 12.9727229,
+   "lon": 77.5969046
+  },
+  {
+   "type": "way",
+   "id": 2001,
+   "nodes": [
+    5,
+    1,
+    13,
+    3,
+    9
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Alpha Street",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 2002,
+   "nodes": [
+    7,
+    2,
+    14,
+    4,
+    11
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Beta Street",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 2003,
+   "nodes": [
+    6,
+    1,
+    15,
+    2,
+    8
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "First Avenue",
+    "lanes": "4"
+   }
+  },
+  {
+   "type": "way",
+   "id": 2004,
+   "nodes": [
+    10,
+    3,
+    16,
+    4,
+    12
+   ],
+   "tags": {
+    "highway": "primary",
+    "name": "Second Avenue",
+    "lanes": "4"
+   }
+  }
+ ]
+}

@@ -4,6 +4,7 @@ Exit codes: 0 success, 1 evaluation failed, 2 usage or invalid input file.
 """
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -15,7 +16,8 @@ from pydantic import ValidationError
 
 from imvt import __version__
 from imvt import engine as engine_pkg
-from imvt.models import Comparison, Results, Scenario
+from imvt import network as network_pkg
+from imvt.models import Comparison, Network, NetworkComparison, NetworkResults, Results, Scenario
 
 ENGINES = ("analytic", "sumo")
 EXIT_OK = 0
@@ -45,6 +47,25 @@ def load_scenario(path_str: str) -> Scenario:
         return Scenario.model_validate_json(text)
     except ValidationError as exc:
         raise InvalidInput(f"invalid scenario file {path}:\n{_format_validation_error(exc)}") from exc
+
+
+def load_any(path_str: str) -> Scenario | Network:
+    """Load a Scenario or a Network file (a network has a top-level ``junctions`` list)."""
+    path = Path(path_str)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InvalidInput(f"cannot read scenario file {path}: {exc.strerror or exc}") from exc
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None  # let the Scenario validator report the syntax error
+    if isinstance(data, dict) and isinstance(data.get("junctions"), list):
+        try:
+            return Network.model_validate(data)
+        except ValidationError as exc:
+            raise InvalidInput(f"invalid network file {path}:\n{_format_validation_error(exc)}") from exc
+    return load_scenario(path_str)
 
 
 def _table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
@@ -122,6 +143,64 @@ def format_results(results: Results) -> str:
     return "\n".join(parts)
 
 
+def format_network_results(res: NetworkResults) -> str:
+    parts = [
+        f"Network: {res.network_name} (engine: {res.engine}, {len(res.junctions)} junctions)",
+        (
+            f"Overall: avg delay {_fmt(res.avg_delay_s)} s, LOS {res.los}, total delay {_fmt(res.total_delay_veh_h)} "
+            f"veh-h, throughput {_fmt(res.throughput_vph, 0)} veh/h, worst v/c {_fmt(res.worst_v_c, 2)}"
+        ),
+        "",
+        "Junctions:",
+        _table(
+            ["Junction", "Offset(s)", "Avg delay(s)", "LOS", "Worst v/c", "Throughput"],
+            [
+                [jid, _fmt(res.offsets_s.get(jid, 0.0), 0), _fmt(r.avg_delay_s), r.los, _fmt(r.worst_v_c, 2),
+                 _fmt(r.throughput_vph, 0)]
+                for jid, r in res.junctions.items()
+            ],
+        ),
+    ]
+    if res.links:
+        parts += [
+            "",
+            "Links:",
+            _table(
+                ["Link", "Length(m)", "A>B veh/h", "B>A veh/h", "Queue A>B(m)", "Queue B>A(m)", "Spillback"],
+                [
+                    [
+                        lk.id,
+                        _fmt(lk.length_m, 0),
+                        _fmt(lk.volume_ab_vph, 0),
+                        _fmt(lk.volume_ba_vph, 0),
+                        _fmt(lk.queue_ab_m),
+                        _fmt(lk.queue_ba_m),
+                        ("A>B " if lk.spillback_ab else "") + ("B>A" if lk.spillback_ba else "") or "-",
+                    ]
+                    for lk in res.links
+                ],
+            ),
+        ]
+    if res.warnings:
+        parts += ["", "Warnings:", *[f"  - {w}" for w in res.warnings]]
+    return "\n".join(parts)
+
+
+def format_network_comparison(comp: NetworkComparison) -> str:
+    base, prop = comp.baseline, comp.proposed
+    pct = "n/a" if comp.delta_avg_delay_pct is None else f"{comp.delta_avg_delay_pct:+.1f}%"
+    rows = [
+        ["avg delay (s)", _fmt(base.avg_delay_s), _fmt(prop.avg_delay_s), f"{comp.delta_avg_delay_s:+.1f} ({pct})"],
+        ["total delay (veh-h)", _fmt(base.total_delay_veh_h), _fmt(prop.total_delay_veh_h),
+         f"{comp.delta_total_delay_veh_h:+.1f}"],
+        ["throughput (veh/h)", _fmt(base.throughput_vph, 0), _fmt(prop.throughput_vph, 0),
+         f"{prop.throughput_vph - base.throughput_vph:+.0f}"],
+        ["LOS", base.los, prop.los, "-" if base.los == prop.los else f"{base.los} -> {prop.los}"],
+    ]
+    names = f"{base.network_name} (baseline) vs {prop.network_name} (proposed)"
+    return "\n".join([names, "", _table(["Metric", "Baseline", "Proposed", "Delta"], rows), "", comp.summary])
+
+
 def format_comparison(comp: Comparison) -> str:
     base, prop = comp.baseline, comp.proposed
     pct = "n/a" if comp.delta_avg_delay_pct is None else f"{comp.delta_avg_delay_pct:+.1f}%"
@@ -146,7 +225,7 @@ def format_comparison(comp: Comparison) -> str:
     return "\n".join([names, "", _table(["Metric", "Baseline", "Proposed", "Delta"], rows), "", comp.summary])
 
 
-def _write_json(model: Results | Comparison, stdout: TextIO) -> None:
+def _write_json(model: Results | Comparison | NetworkResults | NetworkComparison, stdout: TextIO) -> None:
     stdout.write(model.model_dump_json(indent=2) + "\n")
 
 
@@ -161,11 +240,18 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     try:
-        scenario = load_scenario(args.scenario)
+        scenario = load_any(args.scenario)
     except InvalidInput as exc:
         _error(str(exc))
         return EXIT_USAGE
     try:
+        if isinstance(scenario, Network):
+            net_results = network_pkg.evaluate_network(scenario, engine=args.engine)
+            if args.json:
+                _write_json(net_results, sys.stdout)
+            else:
+                print(format_network_results(net_results))
+            return EXIT_OK
         results = engine_pkg.evaluate(scenario, engine=args.engine)
     except (ValueError, RuntimeError) as exc:
         _error(f"evaluation failed: {exc}")
@@ -179,12 +265,23 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
 
 def _cmd_compare(args: argparse.Namespace) -> int:
     try:
-        baseline = load_scenario(args.baseline)
-        proposed = load_scenario(args.proposed)
+        baseline = load_any(args.baseline)
+        proposed = load_any(args.proposed)
     except InvalidInput as exc:
         _error(str(exc))
         return EXIT_USAGE
+    if isinstance(baseline, Network) != isinstance(proposed, Network):
+        _error("cannot compare a network file with a single-junction scenario file")
+        return EXIT_USAGE
     try:
+        if isinstance(baseline, Network) and isinstance(proposed, Network):
+            net_comp = network_pkg.compare_networks(baseline, proposed, engine=args.engine)
+            if args.json:
+                _write_json(net_comp, sys.stdout)
+            else:
+                print(format_network_comparison(net_comp))
+            return EXIT_OK
+        assert isinstance(baseline, Scenario) and isinstance(proposed, Scenario)
         comp = engine_pkg.compare(baseline, proposed, engine=args.engine)
     except (ValueError, RuntimeError) as exc:
         _error(f"comparison failed: {exc}")
@@ -218,8 +315,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--reload", action="store_true", help="reload on code changes (development)")
     serve.set_defaults(func=_cmd_serve)
 
-    evaluate = sub.add_parser("evaluate", help="evaluate one scenario JSON file")
-    evaluate.add_argument("scenario", help="path to a Scenario JSON file")
+    evaluate = sub.add_parser("evaluate", help="evaluate one scenario or network JSON file")
+    evaluate.add_argument("scenario", help="path to a Scenario or Network JSON file")
     evaluate.add_argument("--engine", choices=ENGINES, default="analytic")
     evaluate.add_argument("--json", action="store_true", help="print the Results model as JSON")
     evaluate.set_defaults(func=_cmd_evaluate)

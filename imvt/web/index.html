@@ -64,6 +64,7 @@
 
   <main class="layout" id="workspace" data-mode="single">
     <div id="candidates" class="candidates" hidden></div>
+    <div id="nearby-bar" class="candidates nearby-bar" hidden></div>
 
     <div class="ws-bar">
       <span class="ws-title">Junction design</span>
@@ -81,6 +82,11 @@
       <span class="grow"></span>
       <button type="button" id="zoomj-btn" class="outline" title="Fit the map to the junction"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M1 5V1h4M13 5V1H9M1 9v4h4M13 9v4H9" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>Zoom to junction</button>
       <span class="sim-clock" id="sim-clock" aria-live="off">0:00</span>
+    </div>
+
+    <div class="jpicker-row" id="jpicker-row" hidden>
+      <div class="jpicker" id="jpicker" role="tablist" aria-label="Junctions in this network"></div>
+      <span class="jp-hint" id="jp-hint"></span>
     </div>
 
     <section id="workspace-card" class="stage-wrap" aria-label="Junction workspace">
@@ -142,6 +148,13 @@
     </div>
 
     <div class="disclosures">
+      <details id="traffic" class="collapse">
+        <summary><span class="ttl">Traffic</span><span class="sub" id="traffic-sub">entry volumes and turn percentages</span></summary>
+        <div class="collapse-body" id="traffic-body">
+          <p class="hint">Find a junction on the map or start from a blank template to begin.</p>
+        </div>
+      </details>
+
       <details id="numbers" class="collapse">
         <summary><span class="ttl">Numbers (analytic engine)</span><span class="sub" id="numbers-sub">delay, v/c and level of service</span></summary>
         <div class="collapse-body">
@@ -184,6 +197,24 @@
       <div class="dlg-actions">
         <button type="submit" value="cancel" id="confirm-cancel">Cancel</button>
         <button type="submit" value="ok" id="confirm-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="gw-dlg" class="dlg gw-dlg" aria-labelledby="gw-title">
+    <form method="dialog" id="gw-form">
+      <h2 id="gw-title">Green wave</h2>
+      <p class="hint">Offset the signals along a corridor so a platoon released at the first junction meets green at the next ones.</p>
+      <div class="gw-route" id="gw-route" role="group" aria-label="Route, in travel order"></div>
+      <div class="field-grid">
+        <label class="field"><span class="lbl">Speed (km/h)</span><input type="number" id="gw-speed" min="10" max="80" step="1" value="30"></label>
+        <label class="field"><span class="lbl">Direction</span>
+          <select id="gw-dir"><option value="both">Both directions</option><option value="forward">Forward only</option></select></label>
+      </div>
+      <div class="dlg-actions">
+        <button type="button" id="gw-clear" class="ghost">Turn off</button>
+        <button type="submit" value="cancel" id="gw-cancel">Cancel</button>
+        <button type="button" id="gw-apply" class="primary">Apply</button>
       </div>
     </form>
   </dialog>

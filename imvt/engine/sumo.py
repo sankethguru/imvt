@@ -39,17 +39,30 @@ Modelling notes / simplifications (also surfaced as result warnings):
   (so it is ~1.0 when unconstrained and grows when vehicles cannot clear);
   ``queue_m`` uses the analytic Little's-law approximation from the measured delay.
   Vehicles still in the network at the end are not counted.
+
+Networks (:func:`evaluate_network`, v0.8): every junction is built exactly as above (same layout, objects,
+signals) with ids prefixed by the junction id (``J1_C``, ``J1_in_N``, ...) and placed in one metric frame (local
+metres from the first junction's lat/lon; without coordinates the links place the junctions). A link joins two
+arms at one shared node ``M_<link>``: the two arms' shapes are joined at the meeting point (the midpoint of their
+far ends), so ``out_A`` of one junction continues into ``in_B`` of the other and vice versa. Boundary arms keep
+their stub edges. Signal offsets go into ``tlLogic offset``. Routes are enumerated: each boundary arm's inflow is
+split along every path (up to ``MAX_PATH_JUNCTIONS`` junctions deep) with the products of the solved turn shares
+(``imvt.network.solve_volumes``), as explicit-route flows (so built objects' stops work on any path). Delay per
+junction is read from the vehicles' per-edge exit times (time on the approach edges, and on the upstream part of
+a link, above free flow), link queues come from lane-area (e2) detectors over the link edges, and spillback is
+flagged when the jam reaches the link's far end (length minus 10 m).
 """
 
 from __future__ import annotations
 
 import math
 import os
+import random
 import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from imvt.engine import analytic
@@ -58,7 +71,11 @@ from imvt.models import (
     DEFAULT_VEHICLE_MIX,
     Approach,
     ApproachResult,
+    Link,
+    LinkResult,
     MovementResult,
+    Network,
+    NetworkResults,
     Placement,
     Results,
     Scenario,
@@ -834,4 +851,721 @@ def _assemble(
         avg_delay_s=cap(avg, analytic.DELAY_CAP_S), total_delay_veh_h=cap(total_delay, 1e9),
         throughput_vph=cap(thr, 1e9), worst_v_c=cap(worst, analytic.VC_CAP),
         los=analytic._los(avg, 0.0, table), signal_timing=timing, warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# networks (v0.8)
+# ---------------------------------------------------------------------------
+EARTH_R_M = 6371000.0
+LINK_MARGIN_M = 10.0  # spillback: the jam reaches within this distance of the link's far end
+MAX_PATH_JUNCTIONS = 4  # routes are enumerated this many junctions deep; longer paths end at the next link
+MAX_PATHS_PER_ARM = 60
+PATH_MASS_KEPT = 0.995
+MIN_PATH_VPH = 0.25
+DETECTOR_PERIOD_S = 60
+MAX_GAP_WARN_M = 20.0
+
+
+@dataclass
+class _NJ:
+    """One junction of a network, ready to build."""
+
+    jid: str
+    sc: Scenario  # copy with the linked arms' shapes ending at the meeting point
+    offset: float
+    origin: tuple[float, float]
+    keep: list[analytic._Mov]
+    links: list[_Link]
+    lay: _Layout
+    warnings: list[str]
+    arm_total: dict[str, float]  # veh/h on each arm over every movement (flyover ones included)
+    linked: dict[str, tuple[str, str]]  # arm -> (other junction, other arm)
+    link_id: dict[str, str]  # arm -> link id
+
+
+@dataclass
+class _LinkInfo:
+    link: Link
+    meeting: tuple[float, float]
+    gap_m: float
+    length_m: float
+    ab: list[str]  # edges in travel order from a's junction to b's
+    ba: list[str]
+    n_out_ab: int = 0  # how many of ``ab`` are a's exit edges (the rest are b's entry edges)
+    n_out_ba: int = 0
+
+
+@dataclass
+class _NetPlan:
+    njs: dict[str, _NJ]
+    links: list[_LinkInfo]
+    entries: dict[tuple[str, str], float]  # boundary arm -> veh/h
+    warnings: list[str]
+
+
+def _link_end(a: Approach) -> tuple[float, float]:
+    """Far end of a linked arm (local metres): its shape's last point, else along the bearing for length_m."""
+    if a.shape:
+        return float(a.shape[-1][0]), float(a.shape[-1][1])
+    b = math.radians(a.bearing_deg)
+    return a.length_m * math.sin(b), a.length_m * math.cos(b)
+
+
+def _origins(network: Network, warnings: list[str]) -> dict[str, tuple[float, float]]:
+    """Junction centres in the common metric frame (x east, y north, metres)."""
+    js = network.junctions
+    if all(j.scenario.lat is not None and j.scenario.lon is not None for j in js):
+        lat0 = js[0].scenario.lat or 0.0
+        lon0 = js[0].scenario.lon or 0.0
+        out = {}
+        for j in js:
+            x = math.radians((j.scenario.lon or 0.0) - lon0) * EARTH_R_M * math.cos(math.radians(lat0))
+            y = math.radians((j.scenario.lat or 0.0) - lat0) * EARTH_R_M
+            out[j.id] = (round(x, 3), round(y, 3))
+        return out
+    arms = {j.id: {a.id: a for a in j.scenario.approaches} for j in js}
+    out = {js[0].id: (0.0, 0.0)}
+    changed = True
+    while changed:
+        changed = False
+        for ln in network.links:
+            ja, jb = ln.a.junction, ln.b.junction
+            ea, eb = _link_end(arms[ja][ln.a.arm]), _link_end(arms[jb][ln.b.arm])
+            if ja in out and jb not in out:
+                out[jb] = (out[ja][0] + ea[0] - eb[0], out[ja][1] + ea[1] - eb[1])
+                changed = True
+            elif jb in out and ja not in out:
+                out[ja] = (out[jb][0] + eb[0] - ea[0], out[jb][1] + eb[1] - ea[1])
+                changed = True
+    for k, j in enumerate(js):
+        if j.id not in out:
+            out[j.id] = (1500.0 * (k + 1), 0.0)
+            warnings.append(f"junction {j.id} is not connected to the others and has no coordinates; placed apart")
+    return out
+
+
+def _prepare_network(network: Network) -> _NetPlan:
+    """Place the junctions, join the linked arms and enumerate nothing yet: geometry, movements, layouts."""
+    warnings: list[str] = []
+    origins = _origins(network, warnings)
+    scs = {j.id: j.scenario.model_copy(deep=True) for j in network.junctions}
+    arms = {jid: {a.id: a for a in sc.approaches} for jid, sc in scs.items()}
+    linked: dict[str, dict[str, tuple[str, str]]] = {jid: {} for jid in scs}
+    link_id: dict[str, dict[str, str]] = {jid: {} for jid in scs}
+    meetings: dict[str, tuple[tuple[float, float], float]] = {}
+    for ln in network.links:
+        (ja, aa), (jb, ab) = (ln.a.junction, ln.a.arm), (ln.b.junction, ln.b.arm)
+        oa, ob = origins[ja], origins[jb]
+        ea, eb = _link_end(arms[ja][aa]), _link_end(arms[jb][ab])
+        pa, pb = (oa[0] + ea[0], oa[1] + ea[1]), (ob[0] + eb[0], ob[1] + eb[1])
+        meet = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
+        gap = math.dist(pa, pb)
+        if gap > MAX_GAP_WARN_M:
+            warnings.append(
+                f"link {ln.id}: the far ends of {ja}:{aa} and {jb}:{ab} are {gap:.0f} m apart; joined at their midpoint"
+            )
+        meetings[ln.id] = (meet, gap)
+        for jid, aid, o in ((ja, aa, oa), (jb, ab, ob)):
+            arm = arms[jid][aid]
+            local = (meet[0] - o[0], meet[1] - o[1])
+            pts = [(float(x), float(y)) for x, y in arm.shape] or [_link_end(arm)]
+            if math.dist(pts[-1], local) < 3.0:
+                pts[-1] = local
+            else:
+                pts.append(local)
+            arm.shape = [(round(x, 3), round(y, 3)) for x, y in pts]
+        linked[ja][aa] = (jb, ab)
+        linked[jb][ab] = (ja, aa)
+        link_id[ja][aa] = ln.id
+        link_id[jb][ab] = ln.id
+
+    njs: dict[str, _NJ] = {}
+    for j in network.junctions:
+        sc = scs[j.id]
+        keep, lks, warn = _plan(sc)
+        if not lks:
+            raise ValueError(f"junction {j.id} has no simulable at-grade movements")
+        lay = _layout(sc)
+        totals: dict[str, float] = {}
+        for m in analytic._build(sc)[0]:
+            totals[m.from_id] = totals.get(m.from_id, 0.0) + m.v_veh
+        njs[j.id] = _NJ(
+            j.id, sc, j.offset_s, origins[j.id], keep, lks, lay, warn + lay.warnings, totals,
+            linked[j.id], link_id[j.id],
+        )
+
+    infos: list[_LinkInfo] = []
+    for ln in network.links:
+        (ja, aa), (jb, ab) = (ln.a.junction, ln.a.arm), (ln.b.junction, ln.b.arm)
+        la, lb = njs[ja], njs[jb]
+        arm_a = next(a for a in la.sc.approaches if a.id == aa)
+        arm_b = next(a for a in lb.sc.approaches if a.id == ab)
+
+        def chain(src: _NJ, sarm: str, dst: _NJ, darm: str) -> list[str]:
+            out_c, in_c = src.lay.chains.get((sarm, "out")), dst.lay.chains.get((darm, "in"))
+            if not out_c or not in_c:
+                return []
+            return [f"{src.jid}_{g.edge}" for g in out_c] + [f"{dst.jid}_{g.edge}" for g in in_c]
+
+        meet, gap = meetings[ln.id]
+        length = _path_len(_arm_path(arm_a)) + _path_len(_arm_path(arm_b))
+        c_ab, c_ba = chain(la, aa, lb, ab), chain(lb, ab, la, aa)
+        n_ab = len(la.lay.chains.get((aa, "out"), [])) if c_ab else 0
+        n_ba = len(lb.lay.chains.get((ab, "out"), [])) if c_ba else 0
+        infos.append(_LinkInfo(ln, meet, gap, length, c_ab, c_ba, n_ab, n_ba))
+
+    entries: dict[tuple[str, str], float] = {}
+    for jid, nj in njs.items():
+        for a in nj.sc.approaches:
+            if a.id in nj.linked or a.lanes <= 0:
+                continue
+            if network.inflows:
+                rate = network.inflows.get(f"{jid}:{a.id}", 0.0)
+            else:
+                rate = nj.arm_total.get(a.id, 0.0)
+            if rate > 0:
+                entries[(jid, a.id)] = rate
+    return _NetPlan(njs, infos, entries, warnings)
+
+
+@dataclass
+class _Path:
+    entry: tuple[str, str]
+    steps: list[tuple[str, str, str, int]]  # (junction, from arm, destination arm, keep index)
+    prob: float
+    rate: float = 0.0
+
+
+def _enumerate_paths(plan: _NetPlan) -> list[_Path]:
+    """Every route from each boundary arm, with the product of turn shares along it (routes keep the top mass)."""
+    paths: list[_Path] = []
+    for entry, rate in plan.entries.items():
+        found: list[tuple[float, list[tuple[str, str, str, int]]]] = []
+
+        def rec(jid: str, arm: str, prob: float, steps: list[tuple[str, str, str, int]],
+                rate: float = rate, found: list = found) -> None:  # noqa: B023
+            nj = plan.njs[jid]
+            tot = nj.arm_total.get(arm, 0.0)
+            if tot <= 0:
+                return
+            for i, m in enumerate(nj.keep):
+                if m.from_id != arm or m.v_veh <= 0:
+                    continue
+                for dest, share in m.dests:
+                    p = prob * m.v_veh / tot * share
+                    if p * rate < 0.02:
+                        continue
+                    st = [*steps, (jid, arm, dest, i)]
+                    nxt = nj.linked.get(dest)
+                    if nxt is None or len(st) >= MAX_PATH_JUNCTIONS:
+                        found.append((p, st))
+                    else:
+                        rec(nxt[0], nxt[1], p, st)
+
+        rec(entry[0], entry[1], 1.0, [])
+        found.sort(key=lambda t: -t[0])
+        mass = sum(p for p, _ in found)
+        acc = 0.0
+        for p, st in found[:MAX_PATHS_PER_ARM]:
+            if acc >= PATH_MASS_KEPT * mass:
+                break
+            acc += p
+            if p * rate >= MIN_PATH_VPH:
+                paths.append(_Path(entry, st, p, p * rate))
+    return paths
+
+
+def _path_edges(plan: _NetPlan, path: _Path) -> list[str]:
+    edges: list[str] = []
+    for jid, arm, dest, _i in path.steps:
+        lay = plan.njs[jid].lay
+        edges += [f"{jid}_{g.edge}" for g in lay.chains[(arm, "in")]]
+        edges += [f"{jid}_{g.edge}" for g in lay.chains[(dest, "out")]]
+    return edges
+
+
+def _path_stops(plan: _NetPlan, path: _Path) -> list[_StopObj]:
+    out: list[_StopObj] = []
+    for jid, arm, dest, _i in path.steps:
+        lay = plan.njs[jid].lay
+        for so in [*lay.stops.get((arm, "in"), []), *lay.stops.get((dest, "out"), [])]:
+            out.append(replace(so, bus_stop_id=f"{jid}_{so.bus_stop_id}", lane_id=f"{jid}_{so.lane_id}"))
+    return out[:MAX_STOPS_PER_ROUTE]
+
+
+def build_network_files(
+    network: Network, outdir: Path, sim_seconds: int = 3600, seed: int = 42, _plan_in: _NetPlan | None = None
+) -> dict[str, Path]:
+    """Write the SUMO plain-XML inputs of a whole network (volumes must already be solved)."""
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    plan = _plan_in or _prepare_network(network)
+    njs = plan.njs
+
+    # ---- nodes ----
+    nodes = ET.Element("nodes")
+    for jid, nj in njs.items():
+        ox, oy = nj.origin
+        ctl = nj.sc.control
+        ntype = {"signal": "traffic_light", "roundabout": "priority", "uncontrolled": "right_before_left"}[ctl.type]
+        c = ET.SubElement(nodes, "node", id=f"{jid}_C", x=f"{ox:.3f}", y=f"{oy:.3f}", type=ntype)
+        if ctl.type == "signal":
+            c.set("tl", f"{jid}_C")
+        for a in nj.sc.approaches:
+            path = _arm_path(a)
+            if a.id not in nj.linked:
+                x, y = path[-1]
+                ET.SubElement(nodes, "node", id=f"{jid}_n_{a.id}", x=f"{ox + x:.3f}", y=f"{oy + y:.3f}",
+                              type="priority")
+            for k, b in enumerate(nj.lay.cuts.get(a.id, []), start=1):
+                px, py = _point_at(path, b + MOUTH_M)
+                ET.SubElement(nodes, "node", id=f"{jid}_x_{a.id}_{k}", x=f"{ox + px:.3f}", y=f"{oy + py:.3f}",
+                              type="priority")
+    for li in plan.links:
+        ET.SubElement(nodes, "node", id=f"M_{li.link.id}", x=f"{li.meeting[0]:.3f}", y=f"{li.meeting[1]:.3f}",
+                      type="priority")
+    nod = outdir / "imvt.nod.xml"
+    _write(nodes, nod)
+
+    # ---- edges ----
+    edges = ET.Element("edges")
+    nlanes: dict[str, int] = {}
+    for jid, nj in njs.items():
+        ox, oy = nj.origin
+        for a in nj.sc.approaches:
+            ncut = len(nj.lay.cuts.get(a.id, []))
+            far_node = f"M_{nj.link_id[a.id]}" if a.id in nj.linked else f"{jid}_n_{a.id}"
+            curved = bool(a.shape)
+            for side in ("in", "out"):
+                chain = nj.lay.chains.get((a.id, side))
+                if not chain:
+                    continue
+                n = _lane_count(a, side)
+                for g in chain:
+                    k = g.k
+                    near = f"{jid}_C" if k == 0 else f"{jid}_x_{a.id}_{k}"
+                    far = far_node if k == ncut else f"{jid}_x_{a.id}_{k + 1}"
+                    attrs = {"from": far, "to": near} if side == "in" else {"from": near, "to": far}
+                    if curved:
+                        pts = [(ox + x, oy + y) for x, y in _shape_for(a, g.lo, g.hi)]
+                        attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
+                    speed = f"{g.speed:.3f}" if g.speed != KERB_SPEED else "13.9"
+                    ne = n + 1 if g.bay else n
+                    nlanes[f"{jid}_{g.edge}"] = ne
+                    el = ET.SubElement(edges, "edge", attrs, id=f"{jid}_{g.edge}", numLanes=str(ne),
+                                       width=str(a.lane_width_m), speed=speed, priority="1")
+                    for ln in sorted(g.closed):
+                        ET.SubElement(el, "lane", index=str(ln), disallow="all")
+    edg = outdir / "imvt.edg.xml"
+    _write(edges, edg)
+
+    # ---- connections ----
+    cons = ET.Element("connections")
+    for jid, nj in njs.items():
+        signal = nj.sc.control.type == "signal"
+        for lk in nj.links:
+            attrs = {"from": f"{jid}_in_{lk.from_id}", "to": f"{jid}_out_{lk.to_id}",
+                     "fromLane": str(lk.from_lane), "toLane": str(lk.to_lane)}
+            if signal:
+                attrs["tl"] = f"{jid}_C"
+                attrs["linkIndex"] = str(lk.index)
+            if lk.free:
+                attrs["pass"] = "true"
+            ET.SubElement(cons, "connection", attrs)
+    for li in plan.links:
+        for chain, half in ((li.ab, li.n_out_ab), (li.ba, li.n_out_ba)):
+            if not chain:
+                continue
+            src, dst = chain[half - 1], chain[half]
+            ns, nd = nlanes[src], nlanes[dst]
+            pairs = {(i, min(i, nd - 1)) for i in range(ns)} | {(ns - 1, j) for j in range(ns, nd)}
+            for fl, tl_ in sorted(pairs):
+                ET.SubElement(cons, "connection", {"from": src, "to": dst, "fromLane": str(fl), "toLane": str(tl_)})
+    con = outdir / "imvt.con.xml"
+    _write(cons, con)
+
+    # ---- traffic lights (with offsets) ----
+    tll = outdir / "imvt.tll.xml"
+    tls = ET.Element("additional")
+    for jid, nj in njs.items():
+        ctl = nj.sc.control
+        if ctl.type != "signal":
+            continue
+        if not ctl.phases:
+            raise ValueError(f"junction {jid}: signal control has no phases")
+        served_all = {(r.from_approach, r.turn) for p in ctl.phases for r in p.movements}
+        for m in nj.keep:
+            if m.kind == "main" and m.v_veh > 0 and (m.from_id, m.turn) not in served_all:
+                raise ValueError(f"junction {jid}: movement {m.from_id}:{m.turn} not served by any phase")
+        logic = ET.SubElement(tls, "tlLogic", id=f"{jid}_C", type="static", programID="0",
+                              offset=f"{nj.offset:g}")
+        for dur, state in _phase_states(nj.sc, nj.links, _greens(nj.sc)):
+            ET.SubElement(logic, "phase", duration=f"{dur:g}", state=state)
+    _write(tls, tll)
+
+    # ---- routes: every enumerated path, per vehicle class (and stop variant) ----
+    paths = _enumerate_paths(plan)
+    through: dict[tuple[str, str, str], float] = {}
+    for p in paths:
+        for jid, arm, dest, _i in p.steps:
+            through[(jid, arm, "in")] = through.get((jid, arm, "in"), 0.0) + p.rate
+            through[(jid, dest, "out")] = through.get((jid, dest, "out"), 0.0) + p.rate
+    overrides = {(jid, road, side): bph for jid, nj in njs.items()
+                 for (road, side), bph in _bus_overrides(nj.lay, nj.keep).items()}
+    all_classes: list[str] = []
+    for nj in njs.values():
+        for cls, f in (nj.sc.vehicle_mix or DEFAULT_VEHICLE_MIX).items():
+            if f > 0 and cls not in all_classes:
+                all_classes.append(cls)
+    if overrides and "bus" not in all_classes:
+        all_classes.append("bus")
+    rou = outdir / "imvt.rou.xml"
+    routes = ET.Element("routes")
+    for cls in all_classes:
+        ET.SubElement(routes, "vType", id=cls, **VTYPES[cls])
+    rng = random.Random(seed)
+    flows: list[tuple[float, ET.Element]] = []
+    for pi, p in enumerate(paths):
+        rid = f"r{pi}"
+        ET.SubElement(routes, "route", id=rid, edges=" ".join(_path_edges(plan, p)))
+        mix = njs[p.entry[0]].sc.vehicle_mix or DEFAULT_VEHICLE_MIX
+        stops = _path_stops(plan, p)
+        for cls in all_classes:
+            rate = p.rate * mix.get(cls, 0.0)
+            if cls == "bus" and overrides:
+                for jid, arm, dest, _i in p.steps:
+                    key = next((k for k in ((jid, arm, "in"), (jid, dest, "out")) if k in overrides), None)
+                    if key is not None:
+                        rate = overrides[key] * p.rate / through[key] if through[key] > 0 else 0.0
+                        break
+            if rate <= 0:
+                continue
+            for suffix, prob, chosen in _stop_variants(stops, cls):
+                r = rate * prob
+                if r <= 1e-9:
+                    continue
+                # exactly `number` vehicles, evenly spaced from a random start (unbiased rounding): a vehsPerHour
+                # flow would round every small flow up and inflate the demand
+                x = r * sim_seconds / 3600.0
+                number = int(x) + (1 if rng.random() < x - int(x) else 0)
+                if number <= 0:
+                    continue
+                begin = round(rng.uniform(0.0, sim_seconds / number), 1)
+                fl = ET.Element("flow", id=f"p{pi}_{cls}{suffix}", type=cls, route=rid, begin=str(begin),
+                                end=str(sim_seconds), number=str(number), departLane="best", departSpeed="max")
+                for so in chosen:
+                    dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
+                    ET.SubElement(fl, "stop", {"busStop": so.bus_stop_id, "duration": f"{dur:g}"})
+                flows.append((begin, fl))
+    for _b, fl in sorted(flows, key=lambda t: t[0]):
+        routes.append(fl)
+    _write(routes, rou)
+
+    # ---- bus stops ----
+    add = outdir / "imvt.add.xml"
+    additional = ET.Element("additional")
+    for jid, nj in njs.items():
+        for items in nj.lay.stops.values():
+            for so in items:
+                ET.SubElement(additional, "busStop", id=f"{jid}_{so.bus_stop_id}", lane=f"{jid}_{so.lane_id}",
+                              startPos=f"{so.start:.2f}", endPos=f"{so.end:.2f}", friendlyPos="true")
+    _write(additional, add)
+
+    net = outdir / "imvt.net.xml"
+    cfg = outdir / "imvt.sumocfg"
+    conf = ET.Element("configuration")
+    inp = ET.SubElement(conf, "input")
+    ET.SubElement(inp, "net-file", value=net.name)
+    ET.SubElement(inp, "route-files", value=rou.name)
+    ET.SubElement(inp, "additional-files", value=add.name)
+    tm = ET.SubElement(conf, "time")
+    ET.SubElement(tm, "begin", value="0")
+    ET.SubElement(tm, "end", value=str(sim_seconds))
+    pr = ET.SubElement(conf, "processing")
+    ET.SubElement(pr, "lateral-resolution", value=str(LATERAL_RESOLUTION))
+    ET.SubElement(conf, "random_number").append(ET.Element("seed", value=str(seed)))
+    _write(conf, cfg)
+    return {"nod": nod, "edg": edg, "con": con, "tll": tll, "rou": rou, "add": add, "net": net, "sumocfg": cfg}
+
+
+def _read_net(path: Path) -> dict[str, tuple[float, float, int]]:
+    """edge id -> (length m, speed m/s, lanes) of every normal edge in a SUMO net file."""
+    out: dict[str, tuple[float, float, int]] = {}
+    for _ev, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "edge" and el.get("function") != "internal":
+            lanes = el.findall("lane")
+            if lanes:
+                out[el.get("id", "")] = (float(lanes[0].get("length", "0")), float(lanes[0].get("speed", "13.9")),
+                                         len(lanes))
+        if el.tag in ("edge", "junction"):
+            el.clear()
+    return out
+
+
+def _write_detectors(add: Path, plan: _NetPlan, netinfo: dict[str, tuple[float, float, int]]) -> None:
+    """Append one e2 lane-area detector per lane of every link edge to the additional file."""
+    root = ET.parse(add).getroot()
+    for li_i, li in enumerate(plan.links):
+        for d, chain in (("ab", li.ab), ("ba", li.ba)):
+            for si, edge in enumerate(reversed(chain)):  # downstream edge first
+                length, _spd, n = netinfo[edge]
+                for lane in range(n):
+                    ET.SubElement(
+                        root, "laneAreaDetector", id=f"q|{li_i}|{d}|{si}|{lane}", lane=f"{edge}_{lane}", pos="0",
+                        length=f"{max(length - 0.5, 1.0):.2f}", freq=str(DETECTOR_PERIOD_S),
+                        file="e2.xml", friendlyPos="true",
+                    )
+    _write(root, add)
+
+
+def _parse_queues(
+    path: Path, plan: _NetPlan, netinfo: dict[str, tuple[float, float, int]]
+) -> list[dict[str, tuple[float, bool]]]:
+    """Per link and direction: (mean queue m, spilled back) from the e2 jam lengths."""
+    jam: dict[tuple[int, str, int, float], float] = {}
+    if path.exists():
+        for _ev, el in ET.iterparse(path, events=("end",)):
+            if el.tag == "interval":
+                _q, li, d, si, _lane = (el.get("id") or "|||").split("|")
+                key = (int(li), d, int(si), float(el.get("begin", "0")))
+                jam[key] = max(jam.get(key, 0.0), float(el.get("maxJamLengthInMeters", "0")))
+            el.clear()
+    out: list[dict[str, tuple[float, bool]]] = []
+    for li_i, li in enumerate(plan.links):
+        res: dict[str, tuple[float, bool]] = {}
+        for d, chain in (("ab", li.ab), ("ba", li.ba)):
+            if not chain:
+                res[d] = (0.0, False)
+                continue
+            begins = sorted({k[3] for k in jam if k[0] == li_i and k[1] == d})
+            qs: list[float] = []
+            for b in begins:
+                q = 0.0
+                for si, edge in enumerate(reversed(chain)):
+                    j = jam.get((li_i, d, si, b), 0.0)
+                    q += j
+                    if j < netinfo[edge][0] - 5.0:
+                        break
+                qs.append(q)
+            mean_q = sum(qs) / len(qs) if qs else 0.0
+            # the detectors cover the link's edges (the junction boxes are not part of them), so compare with that
+            reach = sum(netinfo[e][0] for e in chain)
+            spilled = any(q >= min(li.length_m, reach) - LINK_MARGIN_M for q in qs)
+            res[d] = (mean_q, spilled)
+        out.append(res)
+    return out
+
+
+@dataclass
+class _Event:
+    jid: str
+    frm: str
+    to: str
+    delay: float
+
+
+def _read_events(
+    path: Path, tripinfo: Path, plan: _NetPlan, netinfo: dict[str, tuple[float, float, int]]
+) -> tuple[list[_Event], int]:
+    """Movements completed per junction (with their delay, s) from the vehicles' trips.
+
+    A vehicle's delay is its tripinfo delay (timeLoss - stopTime + departDelay, as for a single junction). It is
+    split over the junctions it crossed by the time spent on each edge above free flow (edge exit times from the
+    route output); departure delay goes to the first junction.
+    """
+    info: dict[str, tuple[str, str, str]] = {}  # edge -> (junction, in|out, arm)
+    for jid, nj in plan.njs.items():
+        for (arm, side), chain in nj.lay.chains.items():
+            for g in chain:
+                info[f"{jid}_{g.edge}"] = (jid, side, arm)
+    total: dict[str, tuple[float, float]] = {}  # vehicle -> (delay excluding departure delay, departure delay)
+    for _ev, el in ET.iterparse(tripinfo, events=("end",)):
+        if el.tag == "tripinfo":
+            loss = max(0.0, float(el.get("timeLoss", "0")) - float(el.get("stopTime", "0")))
+            total[el.get("id", "")] = (loss, max(0.0, float(el.get("departDelay", "0"))))
+            el.clear()
+    events: list[_Event] = []
+    completed = 0
+    for _ev, el in ET.iterparse(path, events=("end",)):
+        if el.tag != "vehicle":
+            continue
+        rt = el.find("route")
+        vid = el.get("id", "")
+        if rt is not None and rt.get("exitTimes") and vid in total:
+            edges = (rt.get("edges") or "").split()
+            times = [float(t) for t in (rt.get("exitTimes") or "").split()]
+            if len(edges) == len(times):
+                completed += 1
+                vmax = float(VTYPES[el.get("type", "car")]["maxSpeed"]) if el.get("type") in VTYPES else 13.9
+                excess: list[float] = []
+                prev = float(el.get("depart", "0"))
+                for e, t in zip(edges, times, strict=True):
+                    length, spd, _n = netinfo.get(e, (0.0, 13.9, 1))
+                    excess.append(max(0.0, (t - prev) - length / max(min(vmax, spd), 1.0)))
+                    prev = t
+                loss, dep_delay = total[vid]
+                tot_ex = sum(excess)
+                delays = [loss * x / tot_ex if tot_ex > 0 else 0.0 for x in excess]
+                events += _vehicle_events(edges, delays, dep_delay, info, plan)
+        el.clear()
+    return events, completed
+
+
+def _vehicle_events(
+    edges: list[str], delays: list[float], dep_delay: float, info: dict[str, tuple[str, str, str]], plan: _NetPlan
+) -> list[_Event]:
+    out: list[_Event] = []
+    for i, e in enumerate(edges):
+        cur = info.get(e)
+        if cur is None or cur[1] != "in" or e != f"{cur[0]}_in_{cur[2]}" or i + 1 >= len(edges):
+            continue
+        nxt = info.get(edges[i + 1])
+        if nxt is None or nxt[1] != "out" or nxt[0] != cur[0] or edges[i + 1] != f"{nxt[0]}_out_{nxt[2]}":
+            continue
+        d = 0.0
+        j = i
+        while j >= 0 and info.get(edges[j]) == cur:
+            d += delays[j]
+            j -= 1
+        # the upstream part of a link road belongs to the junction whose queue it is
+        while j >= 0:
+            up = info.get(edges[j])
+            if up is None or up[1] != "out" or plan.njs[up[0]].linked.get(up[2]) != (cur[0], cur[2]):
+                break
+            d += delays[j]
+            j -= 1
+        if j < 0:
+            d += dep_delay
+        out.append(_Event(cur[0], cur[2], nxt[2], d))
+    return out
+
+
+def _network_trips(plan: _NetPlan, events: list[_Event]) -> dict[str, dict[int, tuple[int, float]]]:
+    trips: dict[str, dict[int, list[float]]] = {jid: {} for jid in plan.njs}
+    for ev in events:
+        nj = plan.njs[ev.jid]
+        cands = [(i, m.v_veh * sh) for i, m in enumerate(nj.keep) if m.from_id == ev.frm
+                 for d, sh in m.dests if d == ev.to]
+        tot = sum(w for _, w in cands)
+        for i, w in cands:
+            f = w / tot if tot > 0 else 1.0 / len(cands)
+            a = trips[ev.jid].setdefault(i, [0.0, 0.0])
+            a[0] += f
+            a[1] += f * ev.delay
+    return {jid: {i: (int(round(v[0])), v[1]) for i, v in t.items()} for jid, t in trips.items()}
+
+
+def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) -> NetworkResults:
+    """Simulate a whole network in SUMO (engine="sumo"). Entry point used by ``imvt.network.evaluate_network``.
+
+    Volumes come from ``imvt.network.solve_volumes`` (entry volumes + turn percentages); each junction's
+    ``offset_s`` becomes its ``tlLogic`` offset; objects apply per junction exactly as in :func:`evaluate`.
+    """
+    if not is_available():
+        raise RuntimeError("SUMO is not available (sumo/netconvert not found on PATH or $SUMO_HOME/bin)")
+    if sim_seconds < 60:
+        raise ValueError("sim_seconds must be at least 60")
+    net_in = network.model_copy(deep=True)
+    if net_in.inflows or net_in.links:
+        from imvt.network import solve_volumes
+
+        net_in = solve_volumes(net_in)
+    plan = _prepare_network(net_in)
+    if not plan.entries:
+        raise ValueError("the network has no traffic entering from outside (set entry volumes)")
+
+    with tempfile.TemporaryDirectory(prefix="imvt-sumo-net-") as tmp:
+        d = Path(tmp)
+        files = build_network_files(net_in, d, sim_seconds=sim_seconds, seed=seed, _plan_in=plan)
+        has_u = any(m.turn == "u_turn" for nj in plan.njs.values() for m in nj.keep)
+        nc = [_find_binary("netconvert") or "netconvert",
+              "--node-files", files["nod"].name, "--edge-files", files["edg"].name,
+              "--connection-files", files["con"].name, "--output-file", files["net"].name,
+              "--lefthand", "true", "--no-warnings", "true"]
+        if any(nj.sc.control.type == "signal" for nj in plan.njs.values()):
+            nc += ["--tllogic-files", files["tll"].name]
+        if not has_u:
+            nc += ["--no-turnarounds", "true"]
+        _run(nc, NETCONVERT_TIMEOUT_S, d)
+        netinfo = _read_net(files["net"])
+        _write_detectors(files["add"], plan, netinfo)
+        sm = [_find_binary("sumo") or "sumo", "-c", files["sumocfg"].name,
+              "--lateral-resolution", str(LATERAL_RESOLUTION), "--seed", str(seed),
+              "--end", str(sim_seconds), "--vehroute-output", "vehroute.xml",
+              "--vehroute-output.exit-times", "true", "--tripinfo-output", "tripinfo.xml",
+              "--stop-output", "stopinfo.xml",
+              "--statistic-output", "stats.xml", "--no-step-log", "true", "--no-warnings", "true"]
+        _run(sm, SUMO_TIMEOUT_S, d)
+        events, completed = _read_events(d / "vehroute.xml", d / "tripinfo.xml", plan, netinfo)
+        queues = _parse_queues(d / "e2.xml", plan, netinfo)
+        stopped = _count_stops(d / "stopinfo.xml")
+        teleports = 0
+        if (d / "stats.xml").exists():
+            tp = ET.parse(d / "stats.xml").getroot().find("teleports")
+            teleports = int(float(tp.get("total", "0"))) if tp is not None else 0
+
+    trips = _network_trips(plan, events)
+    warnings = list(plan.warnings)
+    results: dict[str, Results] = {}
+    for jid, nj in plan.njs.items():
+        jw = list(nj.warnings)
+        ctl = nj.sc.control
+        if ctl.type == "roundabout":
+            jw.append("roundabout approximated by a priority node in SUMO (no circulating ring)")
+        elif ctl.type == "uncontrolled":
+            jw.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
+        jw.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
+        res = _assemble(nj.sc, nj.keep, trips.get(jid, {}), sim_seconds, jw)
+        own = {k[len(jid) + 1:]: v for k, v in stopped.items() if k.startswith(f"{jid}_")}
+        res.notes = _sumo_notes(nj.lay, own, sim_seconds)
+        results[jid] = res
+
+    scale = 3600.0 / sim_seconds
+    counts: dict[tuple[str, str], int] = {}
+    for ev in events:
+        link = plan.njs[ev.jid].link_id.get(ev.to)
+        if link:
+            li = next(x for x in plan.links if x.link.id == link)
+            side = "ab" if (li.link.a.junction, li.link.a.arm) == (ev.jid, ev.to) else "ba"
+            counts[(link, side)] = counts.get((link, side), 0) + 1
+    link_results: list[LinkResult] = []
+    for li_i, li in enumerate(plan.links):
+        q = queues[li_i]
+        lr = LinkResult(
+            id=li.link.id, length_m=round(li.length_m, 1),
+            volume_ab_vph=counts.get((li.link.id, "ab"), 0) * scale,
+            volume_ba_vph=counts.get((li.link.id, "ba"), 0) * scale,
+            queue_ab_m=round(q["ab"][0], 1), queue_ba_m=round(q["ba"][0], 1),
+            spillback_ab=q["ab"][1], spillback_ba=q["ba"][1],
+        )
+        link_results.append(lr)
+        for flag, up, down in ((lr.spillback_ab, li.link.a.junction, li.link.b.junction),
+                               (lr.spillback_ba, li.link.b.junction, li.link.a.junction)):
+            if flag:
+                warnings.append(
+                    f"Queue on {li.link.id} towards {down} reaches {up}: {up}'s exits towards {down} are blocked"
+                )
+    if teleports:
+        warnings.append(f"{teleports} vehicles were teleported by SUMO after waiting too long (gridlock)")
+    warnings.append(f"SUMO network run: {sim_seconds} s, seed {seed}; delay is measured per junction approach")
+
+    vol = sum(r.throughput_vph for r in results.values())
+    vol_w = sum(m.volume_vph for r in results.values() for m in r.movements)
+    wsum = sum(r.avg_delay_s * sum(m.volume_vph for m in r.movements) for r in results.values())
+    avg = wsum / vol_w if vol_w else 0.0
+    table = analytic.LOS_SIGNAL
+    notes = [
+        "Delay is measured per junction (approach edges plus the upstream part of its link roads), "
+        "averaged by movement volume; throughput is the vehicles that completed their trip, per hour",
+    ]
+    return NetworkResults(
+        network_name=network.name, engine="sumo", junctions=results, links=link_results,
+        avg_delay_s=analytic._finite(avg, analytic.DELAY_CAP_S),
+        total_delay_veh_h=analytic._finite(sum(r.total_delay_veh_h for r in results.values()), 1e9),
+        throughput_vph=completed * scale if completed else vol,
+        worst_v_c=max((r.worst_v_c for r in results.values()), default=0.0),
+        los=analytic._los(avg, 0.0, table),
+        offsets_s={j.id: j.offset_s for j in network.junctions},
+        warnings=warnings, notes=notes,
     )

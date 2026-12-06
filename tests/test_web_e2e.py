@@ -284,7 +284,7 @@ def test_delete_road_on_map_updates_sim(page):
     assert page.evaluate("window.__imvt.state.scenarios.baseline.movements.every(m => m.from_approach !== 'N')")
     assert canvas_changes(page, "#map .imvt-sim-canvas"), "sim stopped after deleting a road"
     # autosaved and propagated to the table editor
-    saved = page.evaluate("JSON.parse(localStorage.getItem('imvt.state.v1')).scenarios.baseline.approaches.length")
+    saved = page.evaluate("JSON.parse(localStorage.getItem('imvt.state.v1')).networks.baseline.junctions[0].scenario.approaches.length")
     assert saved == 3
     open_advanced(page)
     assert page.locator("#editor table").first.locator("tbody tr").count() == 3
@@ -520,10 +520,12 @@ def test_import_export_and_autosave(page, tmp_path):
     path = tmp_path / "x.json"
     dl.value.save_as(str(path))
     data = json.loads(path.read_text())
-    assert len(data["baseline"]["approaches"]) == 4 and data["proposed"] is None  # single design
-    data["baseline"]["approaches"] = data["baseline"]["approaches"][:3]
-    data["baseline"]["movements"] = [m for m in data["baseline"]["movements"] if m["from_approach"] != "W"]
-    data["baseline"]["control"]["phases"] = []
+    assert data["version"] == 2 and data["proposed"] is None  # single design, v0.8 network file
+    sc = data["baseline"]["junctions"][0]["scenario"]
+    assert len(sc["approaches"]) == 4 and data["baseline"]["links"] == []
+    sc["approaches"] = sc["approaches"][:3]
+    sc["movements"] = [m for m in sc["movements"] if m["from_approach"] != "W"]
+    sc["control"]["phases"] = []
     path.write_text(json.dumps(data))
     page.set_input_files("#import-file", str(path))
     confirm_ok(page)
@@ -709,8 +711,9 @@ def test_compare_on_request_and_remove(page):
 
 
 def test_old_saved_state_with_both_designs_opens_in_compare(page):
-    page.evaluate("""(() => { const d = JSON.parse(localStorage.getItem('imvt.state.v1')); delete d.compare;
-        d.scenarios.proposed = JSON.parse(JSON.stringify(d.scenarios.baseline)); localStorage.setItem('imvt.state.v1', JSON.stringify(d)); })()""")
+    page.evaluate("""(() => { const d = JSON.parse(localStorage.getItem('imvt.state.v1')); delete d.compare; delete d.networks; delete d.version;
+        d.scenarios = { baseline: window.__imvt.state.networks.baseline.junctions[0].scenario }; d.scenarios.proposed = JSON.parse(JSON.stringify(d.scenarios.baseline));
+        localStorage.setItem('imvt.state.v1', JSON.stringify(d)); })()""")
     page.reload()
     wait_sim(page)
     assert page.evaluate("window.__imvt.state.compare") is True
@@ -755,7 +758,7 @@ def test_pick_on_map_runs_find_at_click(page):
     menu_item(page, "#new-btn", "#new-pick")
     assert "Click the map" in toast_text(page)
     box = page.locator("#map").bounding_box()
-    px, py = 60, box["height"] - 120  # empty ground, away from the rail, right stack and sim pill
+    px, py = 130, box["height"] - 120  # empty ground, away from the rail, right stack and sim pill
     expected = page.evaluate(f"(() => {{ const l = window.__imvt.ws.maps.baseline.containerPointToLatLng([{px}, {py}]); return [l.lat, l.lng]; }})()")
     page.mouse.click(box["x"] + px, box["y"] + py)
     confirm_ok(page)
@@ -964,3 +967,294 @@ def test_whatsnew_desktop_screenshot(page):
     page.wait_for_selector("#whatsnew-dlg[open] .wn-release.current h3")
     page.wait_for_timeout(300)
     page.screenshot(path="/tmp/v08-whatsnew-desktop.png")
+
+
+# =====================================================================================================================
+# v0.8: networks (a 2x2 grid of junctions), picker, Add junction, Connect, Traffic panel, Green wave, Links, import/export
+# =====================================================================================================================
+BUILD_GRID = """async () => {
+  const I = window.__imvt, s = I.state.networks.baseline.junctions[0].scenario;
+  const dLat = 260 / 111132, dLon = 260 / (111320 * Math.cos(s.lat * Math.PI / 180));
+  await I.addJunctionAt({ lat: s.lat, lng: s.lon + dLon }, { blank: 4 });
+  await I.addJunctionAt({ lat: s.lat - dLat, lng: s.lon }, { blank: 4 });
+  await I.addJunctionAt({ lat: s.lat - dLat, lng: s.lon + dLon }, { blank: 4 });
+  for (const [a, b] of [["J1:E", "J2:W"], ["J3:E", "J4:W"], ["J1:S", "J3:N"], ["J2:S", "J4:N"]]) {
+    const [ja, aa] = a.split(":"), [jb, ab] = b.split(":");
+    I.doConnect({ junction: ja, arm: aa }, { junction: jb, arm: ab });
+  }
+  return I.state.networks.baseline.links.length;
+}"""
+
+
+def build_grid(pg):
+    assert pg.evaluate(BUILD_GRID) == 4
+    pg.wait_for_function("window.__imvt.ws.cores.baseline.kind === 'net'")
+    pg.wait_for_function("window.__imvt.ws.cores.baseline.stats().inNetwork > 0", timeout=20000)
+
+
+def net_json(pg, design="baseline"):
+    return pg.evaluate(f"JSON.parse(JSON.stringify(window.__imvt.state.networks.{design}))")
+
+
+def test_network_picker_add_and_connect_by_hand(page):
+    assert page.locator("#jpicker .jchip").count() == 1
+    page.evaluate("window.__imvt.ws.maps.baseline.setZoom(17, { animate: false })")
+    page.click("#jpicker-add")
+    assert "Click the map" in toast_text(page)
+    spot = page.evaluate("""(() => { const s = window.__imvt.state.networks.baseline.junctions[0].scenario, m = window.__imvt.ws.maps.baseline;
+      const p = m.latLngToContainerPoint([s.lat, s.lon + 260 / (111320 * Math.cos(s.lat * Math.PI / 180))]); return [p.x, p.y]; })()""")
+    box = page.locator("#map").bounding_box()
+    page.mouse.click(box["x"] + spot[0], box["y"] + spot[1])
+    page.click(".net-place button:has-text('Blank 4-arm junction')")
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 2")
+    page.wait_for_function("window.__imvt.ws.cores.baseline.kind === 'net'")
+    assert [c.inner_text() for c in page.locator("#jpicker .jchip-main").all()] == ["J1", "J2"]
+    assert page.locator("#jpicker .jchip.on .jchip-main").inner_text() == "J2"
+    # Connect: tap J1's east road end, then J2's west road end
+    page.click(".ime-btn[data-extra=connect]")
+    page.wait_for_selector(".net-end[data-end='J1:E']")
+    page.locator(".net-end[data-end='J1:E']").dispatch_event("click")   # (the two ends are close at this zoom, so click the elements directly)
+    page.locator(".net-end[data-end='J2:W']").dispatch_event("click")
+    page.wait_for_function("window.__imvt.state.networks.baseline.links.length === 1")
+    net = net_json(page)
+    assert net["links"][0]["a"] == {"junction": "J1", "arm": "E"} and net["links"][0]["b"] == {"junction": "J2", "arm": "W"}
+    assert "J1:E" not in net["inflows"] and "J2:W" not in net["inflows"] and "J1:N" in net["inflows"]
+    # refusals: the same arm again, and a road of the same junction
+    page.evaluate("window.__imvt.doConnect({ junction: 'J1', arm: 'E' }, { junction: 'J2', arm: 'N' })")
+    assert "already linked" in toast_text(page)
+    page.evaluate("window.__imvt.doConnect({ junction: 'J1', arm: 'N' }, { junction: 'J1', arm: 'S' })")
+    assert "different junction" in toast_text(page)
+    page.evaluate("window.__imvt.doConnect({ junction: 'J1', arm: 'N' }, { junction: 'J2', arm: 'N' })")
+    assert page.evaluate("window.__imvt.state.networks.baseline.links.length") == 2
+    assert page.errors == []
+
+
+def test_network_four_junction_limit_and_delete(page):
+    build_grid(page)
+    assert page.locator("#jpicker .jchip").count() == 4
+    assert page.locator("#jpicker-add").is_disabled()
+    page.evaluate("window.__imvt.addJunctionAt({ lat: 12.9, lng: 77.5 }, { blank: 4 })")
+    assert "up to 4" in toast_text(page)
+    page.click("#jpicker .jchip:has(.jchip-main[data-jid=J4]) .jchip-menu")
+    page.click(".jchip-pop button.danger")
+    confirm_ok(page)
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 3")
+    net = net_json(page)
+    assert len(net["links"]) == 2 and all("J4" not in (lk["a"]["junction"], lk["b"]["junction"]) for lk in net["links"])
+    assert not any(k.startswith("J4:") for k in net["inflows"])
+    assert "J2:S" in net["inflows"] and "J3:E" in net["inflows"]  # freed roads are entry roads again
+    assert page.errors == []
+
+
+def test_network_traffic_panel_turns_and_derived_volumes(page):
+    build_grid(page)
+    page.evaluate("window.__imvt.setActiveJunction('J1')")
+    page.evaluate("document.getElementById('traffic').open = true")
+    page.wait_for_selector("#traffic-body .tr-arm")
+    assert "Traffic at J1" in page.inner_text("#traffic-body")
+    # boundary arms have an entry volume, link arms show the derived flow
+    assert page.locator("#traffic-body input[data-inflow='J1:N']").count() == 1
+    assert page.locator("#traffic-body input[data-inflow='J1:E']").count() == 0
+    assert "from the link" in page.locator("#traffic-body [data-arm='J1:E']").inner_text()
+    page.fill("#traffic-body input[data-inflow='J1:N']", "1200")
+    page.wait_for_function("window.__imvt.state.networks.baseline.inflows['J1:N'] === 1200")
+    r = page.locator("#traffic-body [data-arm='J1:N'] input[type=range][data-t=left]")
+    r.evaluate("(el) => { el.value = 50; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+    net = net_json(page)
+    t = net["turns"]["J1:N"]
+    assert t["left"] == 50 and abs(sum(t.values()) - 100) < 0.5
+    mv = {m["turn"]: m["volume_vph"] for m in net["junctions"][0]["scenario"]["movements"] if m["from_approach"] == "N"}
+    assert abs(mv["left"] - 600) < 1 and abs(sum(mv.values()) - 1200) < 1
+    # the same numbers from the server's solver (parity with the JS mirror)
+    solved = page.evaluate("""async (net) => (await fetch('/api/network/solve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ network: net }) })).json()""", net)
+    for j, sj in zip(net["junctions"], solved["network"]["junctions"], strict=True):
+        for m, sm in zip(j["scenario"]["movements"], sj["scenario"]["movements"], strict=True):
+            assert abs(m["volume_vph"] - sm["volume_vph"]) < 2, (j["id"], m["from_approach"], m["turn"], m["volume_vph"], sm["volume_vph"])
+    assert page.locator("#tr-links tbody tr").count() == 4
+    # the advanced table shows the volumes read-only in a network
+    open_advanced(page)
+    assert page.locator("#editor table").nth(1).locator("tbody tr input[type=number]").first.is_disabled()
+    assert page.errors == []
+
+
+def test_network_use_counts_converts_to_percentages(page):
+    page.evaluate("document.getElementById('traffic').open = true")
+    page.wait_for_selector("#traffic-body .tr-arm")
+    page.check("#traffic-body .tr-counts input")
+    page.wait_for_selector("#traffic-body [data-arm='J1:N'] input[data-t=left]")
+    page.fill("#traffic-body [data-arm='J1:N'] input[data-t=left]", "300")
+    page.fill("#traffic-body [data-arm='J1:N'] input[data-t=through]", "300")
+    page.fill("#traffic-body [data-arm='J1:N'] input[data-t=right]", "0")
+    net = net_json(page)
+    assert net["inflows"]["J1:N"] == 600 and net["turns"]["J1:N"]["left"] == 50 and net["turns"]["J1:N"]["right"] == 0
+    assert page.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario.movements.filter(m => m.from_approach === 'N').every(m => m.volume_source === 'counted')")
+
+
+def test_network_vehicles_transfer_and_green_wave(page):
+    build_grid(page)
+    page.evaluate("window.__imvt.ws.cores.baseline.setSpeed(10)")
+    page.wait_for_function("window.__imvt.ws.cores.baseline.stats().transferred > 0", timeout=30000)
+    assert canvas_changes(page, "#map .imvt-sim-canvas")
+    # Control popover: offset field + Green wave dialog
+    page.click(".ime-control-btn")
+    page.wait_for_selector("#offset-input", state="visible")
+    page.click("#gw-open")
+    page.wait_for_selector("#gw-dlg[open]")
+    route = page.evaluate("[...document.querySelectorAll('#gw-route select')].map(s => s.value)")
+    assert len([r for r in route if r]) >= 2  # defaults to a straight line of junctions
+    page.fill("#gw-speed", "36")
+    page.click("#gw-apply")
+    page.wait_for_function("window.__imvt.state.networks.baseline.green_wave.enabled === true", timeout=10000)
+    assert "Offsets set: J1 0 s" in toast_text(page)
+    net = net_json(page)
+    assert net["green_wave"]["speed_kmh"] == 36 and net["green_wave"]["route"][:1] == ["J1"] and len(net["green_wave"]["route"]) >= 2
+    page.wait_for_selector(".net-link.gw .gw-chev", state="attached")
+    assert page.errors == []
+
+
+def test_network_compare_links_table_and_headline(page):
+    build_grid(page)
+    enter_compare(page)
+    page.wait_for_function("window.__imvt.ws.cores.proposed.kind === 'net'")
+    # Option B: a shorter link road makes no difference to the entry volumes; change one junction's lanes in B only
+    page.evaluate("window.__imvt.setActiveJunction('J2')")
+    select_road(page, "N")
+    page.click(".ime-card .ime-step[aria-label='Lanes in: more']")
+    page.wait_for_function("window.__imvt.state.networks.proposed.junctions[1].scenario.approaches.find(a => a.id === 'N').lanes === 3")
+    page.wait_for_function("document.querySelector('#headline').textContent.length > 0")
+    assert page.evaluate("window.__imvt.state.networks.baseline.junctions[1].scenario.approaches.find(a => a.id === 'N').lanes") == 2
+    page.click("#compare-btn")
+    page.wait_for_selector("#results .cards")
+    assert page.locator("#results .rj-picker button").count() == 4
+    page.click("#rtab-links")
+    page.wait_for_selector(".links-table tbody tr")
+    assert page.locator(".links-table tbody tr").count() == 8  # 4 links x 2 directions
+    page.click("#results .rj-picker button[data-rj='J3']")
+    assert "J3" in page.inner_text("#rpanel-summary")
+    page.click("#rtab-flow")
+    page.wait_for_selector("#rpanel-flow .fd-host svg")
+    assert page.errors == []
+
+
+def test_network_export_import_round_trip_and_old_files(page, tmp_path):
+    build_grid(page)
+    before = net_json(page)
+    with page.expect_download() as dl:
+        menu_item(page, "#more-btn", "#export-btn")
+    path = tmp_path / "grid.json"
+    dl.value.save_as(str(path))
+    data = json.loads(path.read_text())
+    assert data["version"] == 2 and len(data["baseline"]["junctions"]) == 4 and len(data["baseline"]["links"]) == 4
+    # a fresh blank junction, then import the grid back
+    new_blank(page, 3)
+    assert page.evaluate("window.__imvt.state.networks.baseline.junctions.length") == 1
+    page.set_input_files("#import-file", str(path))
+    confirm_ok(page)
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 4")
+    after = net_json(page)
+    assert after["links"] == before["links"] and after["inflows"] == before["inflows"]
+    page.reload()
+    wait_sim(page)
+    assert page.evaluate("window.__imvt.state.networks.baseline.links.length") == 4  # autosave keeps the network
+    # a v0.7 file: {baseline: Scenario, proposed: Scenario|null} opens as a one-junction network
+    old = {"baseline": before["junctions"][0]["scenario"], "proposed": None}
+    p2 = tmp_path / "old.json"
+    p2.write_text(json.dumps(old))
+    page.set_input_files("#import-file", str(p2))
+    confirm_ok(page)
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 1")
+    assert page.locator("#jpicker .jchip").count() == 1
+    n = net_json(page)
+    assert n["links"] == [] and n["inflows"]["J1:N"] > 0
+    # a bare scenario
+    p3 = tmp_path / "bare.json"
+    p3.write_text(json.dumps(before["junctions"][0]["scenario"]))
+    page.set_input_files("#import-file", str(p3))
+    confirm_ok(page)
+    page.wait_for_function("window.__imvt.ws.cores.baseline.geometry.arms.length === 4")
+    assert page.errors == []
+
+
+def test_network_import_nearby_with_osm_fixture(page, monkeypatch):
+    from pathlib import Path
+
+    from imvt import osm
+
+    doc = json.loads((Path(__file__).parent / "fixtures" / "grid_2x2.json").read_text())
+
+    async def fake_fetch(lat, lon, radius_m=120, client=None):
+        return doc
+
+    monkeypatch.setattr(osm, "fetch_osm", fake_fetch)
+    page.fill("#locate-input", "12.9716, 77.5946")
+    page.click("#go-btn")
+    page.wait_for_selector("#nearby-btn")
+    page.click("#nearby-btn")
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length >= 3", timeout=15000)
+    net = net_json(page)
+    assert len(net["links"]) >= 2
+    page.wait_for_function("window.__imvt.ws.cores.baseline.kind === 'net'")
+    assert page.locator("#nearby-bar").is_hidden()
+    assert page.errors == []
+
+
+def test_network_nearby_mocked_response(page):
+    """A response in the API's shape (junctions[0] = the loaded one, links by index) is merged without the real endpoint."""
+    tpl = page.request.get(page.url + "api/template?arms=4").json()
+    s = page.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario")
+    east = {**tpl, "lat": s["lat"], "lon": s["lon"] + 260 / (111320 * 0.9747)}
+    resp = {"junctions": [s, east], "links": [{"a": {"index": 0, "arm": "E"}, "b": {"index": 1, "arm": "W"}, "length_m": 260}]}
+    page.route("**/api/network/nearby*", lambda r: r.fulfill(json=resp))
+    page.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario")
+    page.evaluate("document.getElementById('nearby-bar').hidden = false")
+    page.evaluate("""() => { const b = document.getElementById('nearby-bar'); b.replaceChildren(); const x = document.createElement('button'); x.id = 'nearby-btn'; x.textContent = 'go'; b.append(x); }""")
+    # drive the same code path the button uses
+    page.evaluate("window.__imvt.importNearby(window.__imvt.state.networks.baseline.junctions[0].scenario)")
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 2", timeout=10000)
+    assert len(net_json(page)["links"]) == 1
+
+
+def test_network_screenshots(page):
+    page.evaluate("window.__imvt.ws.maps.baseline.setZoom(17, { animate: false })")
+    build_grid(page)
+    page.evaluate("window.__imvt.ws.layers.baseline.fit({ radius: 100 })")
+    page.evaluate("document.getElementById('traffic').open = true")
+    page.wait_for_selector("#traffic-body .tr-arm")
+    page.wait_for_timeout(1500)
+    page.screenshot(path="/tmp/v08-ui-grid.png")
+    page.locator("#traffic").scroll_into_view_if_needed()
+    page.locator("#traffic").screenshot(path="/tmp/v08-ui-traffic.png")
+    page.evaluate("window.scrollTo(0, 0)")
+    page.click(".ime-control-btn")
+    page.click("#gw-open")
+    page.wait_for_selector("#gw-dlg[open]")
+    page.screenshot(path="/tmp/v08-ui-greenwave.png")
+    page.click("#gw-apply")
+    page.wait_for_function("window.__imvt.state.networks.baseline.green_wave.enabled === true", timeout=10000)
+    page.evaluate("document.getElementById('numbers').open = true")
+    page.click("#evaluate-btn")
+    page.wait_for_selector("#results .cards")
+    page.click("#rtab-links")
+    page.wait_for_selector(".links-table tbody tr")
+    page.locator("#results").screenshot(path="/tmp/v08-ui-links.png")
+    assert page.errors == []
+
+
+def test_network_mobile(browser, base_url):
+    pg = browser.new_page(viewport={"width": 390, "height": 800})
+    pg.errors = []
+    pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.evaluate("localStorage.clear()")
+    pg.reload()
+    wait_sim(pg)
+    build_grid(pg)
+    row = pg.locator("#jpicker")
+    assert row.evaluate("(el) => getComputedStyle(el).overflowX") in ("auto", "scroll")
+    assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+    pg.click(".ime-fab-btn")
+    assert pg.locator(".ime-btn[data-extra=connect]").is_visible()
+    pg.screenshot(path="/tmp/v08-ui-mobile.png")
+    assert pg.errors == []
+    pg.close()

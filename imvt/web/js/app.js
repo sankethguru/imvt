@@ -16,6 +16,9 @@ import { splitGroupsFor, splitSummary, setSplit as setMovementSplit, rebalance, 
 import { createSimCore, createSimLayer } from "./sim-layer.js";
 import { initWhatsNew } from "./whatsnew.js";
 import { designHeadline, formatClock } from "./headline.js";
+import * as NE from "./network-edit.js";
+import { createNetworkTools } from "./network-tools.js";
+import { createNetCore, createNetLayer } from "./network-view.js";
 
 const STORE_KEY = "imvt.state.v1";
 const DEFAULT_CENTRE = [12.9716, 77.5946];
@@ -23,7 +26,10 @@ const DESIGN_LABEL = { baseline: "Option A", proposed: "Option B" };
 const DESIGN_COLOUR = { baseline: "#4c8dff", proposed: "#f5a623" };
 
 const state = {
-  scenarios: { baseline: null, proposed: null },
+  // v0.8: every design is a Network (up to 4 junctions joined by links). A single junction is a one-junction network.
+  networks: { baseline: null, proposed: null },
+  activeJ: "J1",  // the junction the map editor, the advanced table and the Traffic panel work on
+  scenarios: null, // accessor view: scenarios.baseline / .proposed = the ACTIVE junction's Scenario of that design (set below)
   compare: false, // false = one design ("single"); true = Option A | Option B
   pick: false,    // "pick a spot on the map" mode
   active: "baseline",
@@ -39,6 +45,24 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+/** The active junction of a design (falls back to the first when that design has no junction with the active id). */
+const junctionOfDesign = (key) => { const n = state.networks[key]; return n ? (n.junctions.find((j) => j.id === state.activeJ) || n.junctions[0]) : null; };
+/** state.scenarios.baseline / .proposed read and write the active junction's Scenario, so single-junction code paths are unchanged. */
+state.scenarios = {
+  get baseline() { const j = junctionOfDesign("baseline"); return j ? j.scenario : null; },
+  set baseline(sc) { setActiveScenario("baseline", sc); },
+  get proposed() { const j = junctionOfDesign("proposed"); return j ? j.scenario : null; },
+  set proposed(sc) { setActiveScenario("proposed", sc); },
+};
+function setActiveScenario(key, sc) {
+  if (!sc) { state.networks[key] = null; return; }
+  if (!state.networks[key]) { state.networks[key] = NE.scenarioToNetwork(sc); return; }
+  junctionOfDesign(key).scenario = sc;
+}
+const netOf = (key) => state.networks[key];
+const isNetKey = (key) => !!state.networks[key] && state.networks[key].junctions.length > 1;
+const hasLinks = (key) => !!state.networks[key] && state.networks[key].links.length > 0;
 
 /** Tiny element builder. attrs: className, text, on<Event>, other -> attributes. */
 function h(tag, attrs = {}, ...kids) {
@@ -107,7 +131,7 @@ function confirmDialog({ title, text, ok = "OK" }) {
 function save() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify({
-      scenarios: state.scenarios, active: state.active, pin: state.pin, engine: state.engine,
+      version: 2, networks: state.networks, activeJ: state.activeJ, active: state.active, pin: state.pin, engine: state.engine,
       split: state.split, compare: state.compare, speed: state.speed, opacity: state.opacity,
     }));
   } catch { /* storage unavailable or full: ignore */ }
@@ -117,20 +141,24 @@ function load() {
     const raw = localStorage.getItem(STORE_KEY);
     if (!raw) return false;
     const d = JSON.parse(raw);
-    if (d.scenarios?.baseline?.approaches) {
-      state.scenarios.baseline = d.scenarios.baseline;
-      const hasB = !!d.scenarios.proposed?.approaches;
+    // v0.8 saves networks; older saves hold single-junction scenarios, which are wrapped as one-junction networks
+    const nets = NE.migrateSaved(d);
+    if (nets) {
+      state.networks.baseline = nets.baseline;
+      const hasB = !!nets.proposed;
       // saved before v0.5 (no `compare` key): both designs always existed, so reopen them in compare mode
       state.compare = d.compare === undefined ? hasB : !!d.compare;
-      state.scenarios.proposed = state.compare ? (hasB ? d.scenarios.proposed : cloneScenario(d.scenarios.baseline)) : null;
+      state.networks.proposed = state.compare ? (hasB ? nets.proposed : NE.cloneNetwork(nets.baseline)) : null;
     }
+    if (typeof d.activeJ === "string") state.activeJ = d.activeJ;
+    if (state.networks.baseline && !state.networks.baseline.junctions.some((j) => j.id === state.activeJ)) state.activeJ = state.networks.baseline.junctions[0].id;
     if (d.active === "proposed" && state.compare) state.active = "proposed";
     if (d.pin && Number.isFinite(d.pin.lat) && Number.isFinite(d.pin.lon)) state.pin = d.pin;
     if (d.engine === "sumo") state.engine = "sumo";
     state.split = !!d.split && state.compare;
     if ([1, 2, 5, 10].includes(d.speed)) state.speed = d.speed;
     if (d.opacity >= 0.35 && d.opacity <= 1) state.opacity = d.opacity;
-    return !!state.scenarios.baseline;
+    return !!state.networks.baseline;
   } catch { return false; /* corrupted: ignore */ }
 }
 
@@ -148,19 +176,40 @@ function markStale() {
 }
 
 /**
+ * Bring the derived traffic of a network back in line after an edit. A network without links: the movement volumes are the truth
+ * (entry volumes and turn percentages follow them). With links: volumes are derived from entry volumes + turn percentages.
+ */
+function reconcileTraffic(net) {
+  NE.repairNetwork(net);
+  if (!net.links.length) NE.syncFromVolumes(net);
+  else { NE.syncFromVolumes(net, { force: false }); NE.applySolve(net); }
+}
+
+/** Push the current network of a design to its sim (single junction: a Scenario; several: the whole network). */
+function syncCore(key) {
+  const core = ws.cores[key], net = state.networks[key];
+  if (!core || !net) return;
+  if (core.kind === "net") core.setNetwork(net);
+  else core.setScenario(net.junctions[0].scenario);
+}
+
+/**
  * The one place a scenario change lands. Every edit (map editor, table editor, import, templates) ends here:
  * autosave, sim rebuild (debounced in the sim core), junction preview, estimated-volume badge, stale banner.
+ * `traffic: true` = the Traffic panel already updated the entry volumes / turn percentages and the derived volumes.
  */
-function commit(key, sc, { table = false, rerender = false } = {}) {
+function commit(key, sc, { table = false, rerender = false, traffic = false } = {}) {
   if (sc) pruneSplits(sc);   // a split may not name a road that was deleted
   state.scenarios[key] = sc;
-  if (ws.cores[key]) ws.cores[key].setScenario(sc);
+  const net = state.networks[key];
+  if (net && !traffic) reconcileTraffic(net);
+  syncCore(key);
   if (sc && Number.isFinite(sc.lat) && Number.isFinite(sc.lon)) {
     // both designs describe the same site: moving the junction moves both
     const o = state.scenarios[other(key)];
     if (o && (o.lat !== sc.lat || o.lon !== sc.lon)) {
       o.lat = sc.lat; o.lon = sc.lon;
-      if (ws.cores[other(key)]) ws.cores[other(key)].setScenario(o);
+      syncCore(other(key));
     }
     if (!state.pin || state.pin.lat !== sc.lat || state.pin.lon !== sc.lon) {
       state.pin = { lat: sc.lat, lon: sc.lon };
@@ -172,6 +221,8 @@ function commit(key, sc, { table = false, rerender = false } = {}) {
   if (key === state.active) {
     updatePreview();
     if (rerender && advancedOpen()) renderEditor();
+    if (!traffic) renderTrafficIfOpen();
+    if (net && net.junctions.length > 1) { refreshNetworkChrome(); }
   }
   if (!table) uiTick(true);
 }
@@ -396,28 +447,51 @@ function setPin(lat, lon, recentre) {
 }
 
 /* ---------- sim cores, layers, editors ---------- */
+/** One core per design: a plain sim core for a single junction, a net core (every junction on one clock) for a network. */
+function makeCore(key, linkedTo) {
+  const net = state.networks[key];
+  const base = { seed: 1, speed: state.speed, linkedTo: linkedTo || undefined };
+  if (net.junctions.length > 1) return createNetCore(net, base);
+  return createSimCore({ ...base, scenario: net.junctions[0].scenario });
+}
+function dropCore(key) {
+  const core = ws.cores[key];
+  if (!core) return;
+  for (const p of ["baseline", "proposed"]) {
+    if (ws.layers[p] && ws.layers[p].core === core) { ws.layers[p].destroy(); ws.layers[p] = null; }
+  }
+  core.destroy(); ws.cores[key] = null;
+}
 function ensureCores() {
-  const { baseline, proposed } = state.scenarios;
+  const { baseline, proposed } = state.networks;
   if (!baseline) { destroyCores(); return; }
+  const want = (key) => (state.networks[key].junctions.length > 1 ? "net" : "single");
+  const kindOf = (core) => (core && core.kind === "net" ? "net" : "single");
+  // a core of the wrong kind (a junction was added or removed) or with a different set of junctions is rebuilt from scratch
+  const sig = (key) => state.networks[key].junctions.map((j) => j.id).join(",");
+  for (const key of ["proposed", "baseline"]) {
+    const core = ws.cores[key];
+    if (core && (kindOf(core) !== (state.networks[key] ? want(key) : "x") || (core.kind === "net" && core._sig !== sig(key)))) {
+      if (key === "baseline" && ws.cores.proposed && ws.cores.proposed.clock === core.clock) dropCore("proposed");
+      dropCore(key);
+    }
+  }
   if (!ws.cores.baseline) {
-    ws.cores.baseline = createSimCore({ scenario: baseline, seed: 1, speed: state.speed });
+    ws.cores.baseline = makeCore("baseline");
+    if (ws.cores.baseline.kind === "net") ws.cores.baseline._sig = sig("baseline");
     ws.cores.baseline.onTick(() => uiTick(false));
     const reduced = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!reduced) ws.cores.baseline.play();
-  } else ws.cores.baseline.setScenario(baseline);
+  } else syncCore("baseline");
   if (state.compare && proposed) {
-    if (!ws.cores.proposed) ws.cores.proposed = createSimCore({ scenario: proposed, seed: 1, linkedTo: ws.cores.baseline });
-    else ws.cores.proposed.setScenario(proposed);
+    if (!ws.cores.proposed) {
+      ws.cores.proposed = makeCore("proposed", ws.cores.baseline);
+      if (ws.cores.proposed.kind === "net") ws.cores.proposed._sig = sig("proposed");
+    } else syncCore("proposed");
   } else dropProposedCore();
 }
 /** Single mode has no Option B sim: tear down its layer/editor/core (and the main pane's layer if it was showing B). */
-function dropProposedCore() {
-  const core = ws.cores.proposed;
-  if (!core) return;
-  if (ws.layers.proposed) { ws.layers.proposed.destroy(); ws.layers.proposed = null; }
-  if (ws.layers.baseline && ws.layers.baseline.core === core) { ws.layers.baseline.destroy(); ws.layers.baseline = null; }
-  core.destroy(); ws.cores.proposed = null;
-}
+function dropProposedCore() { dropCore("proposed"); }
 function destroyCores() {
   for (const p of ["baseline", "proposed"]) { ws.layers[p] && ws.layers[p].destroy(); ws.layers[p] = null; }
   for (const k of ["proposed", "baseline"]) { ws.cores[k] && ws.cores[k].destroy(); ws.cores[k] = null; }
@@ -435,9 +509,13 @@ function mountPane(pane) {
   }
   if (!layer || layer.core !== core) {
     if (layer) layer.destroy();
-    ws.layers[pane] = createSimLayer(L, map, { core, asphaltOpacity: state.opacity });
+    ws.layers[pane] = core.kind === "net"
+      ? createNetLayer(L, map, core, { asphaltOpacity: state.opacity })
+      : createSimLayer(L, map, { core, asphaltOpacity: state.opacity });
   }
+  if (core.kind === "net") core.setActive(state.activeJ);
   mountEditor(pane);
+  if (pane === "baseline") mountNetworkTools();
 }
 
 function mountEditor(pane) {
@@ -450,6 +528,9 @@ function mountEditor(pane) {
       (sc) => onMapEdit(designFor(pane), sc),
       {
         L, toolbarPosition: "left-rail", cardParent: $("road-dock"),
+        extraTools: pane === "baseline" ? NETWORK_TOOLS : [],
+        controlExtra: pane === "baseline" ? buildControlExtra() : null,
+        onToolChange: (t) => { if (pane === "baseline" && t !== "select" && ws.tools) ws.tools.setMode(null); },
         // one docked panel: selecting a road on one map clears the other map's selection
         onSelect: (id) => {
           splitSel = id ? { pane, id } : (splitSel && splitSel.pane === pane ? null : splitSel);
@@ -459,6 +540,524 @@ function mountEditor(pane) {
       },
     );
   } catch (e) { console.warn("map editor unavailable", e); }
+}
+
+/* =====================================================================================================================
+   Networks (v0.8): junction picker, Add junction / Connect tools, Import nearby, Offset + Green wave, Traffic panel
+   ===================================================================================================================== */
+const NETWORK_TOOLS = [
+  { key: "addj", label: "Add junction", title: "Add a junction: click the map where it goes", icon: ["M4 4h16v16H4z", "M12 8v8", "M8 12h8"], onClick: (on) => setNetMode(on ? "add" : null) },
+  { key: "connect", label: "Connect", title: "Connect two junctions: drag from one road end to another (or tap one, then the other)", icon: ["M5 8a3 3 0 106 0 3 3 0 10-6 0", "M13 16a3 3 0 106 0 3 3 0 10-6 0", "M10.4 10.4l3.2 3.2"], onClick: (on) => setNetMode(on ? "connect" : null) },
+];
+/** The design shown on the main map: the one the network tools change. */
+const netKey = () => designFor("baseline");
+const activeNet = () => state.networks[netKey()];
+const junctionLabel = (j) => (j.scenario.junction_name ? `${j.id} (${j.scenario.junction_name})` : j.id);
+
+function mountNetworkTools() {
+  const map = ws.maps.baseline;
+  if (!map || typeof L === "undefined") return;
+  if (!ws.tools) {
+    ws.tools = createNetworkTools(L, map, {
+      onSelect: (id) => setActiveJunction(id),
+      onPlace: (at, how) => addJunctionAt(at, how),
+      onConnect: (a, b) => doConnect(a, b),
+      onMode: (m) => onNetMode(m),
+      toast: (msg) => toast(msg, { kind: "info", key: "net" }),
+    });
+  }
+  refreshNetworkChrome();
+}
+function setNetMode(mode) {
+  if (!ws.tools) return;
+  if (mode === "add" && activeNet() && activeNet().junctions.length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); mode = null; }
+  if (mode === "connect" && activeNet() && activeNet().junctions.length < 2) { toast("Add a second junction first, then connect them.", { kind: "info", key: "net" }); mode = null; }
+  stopPick();
+  ws.tools.setMode(mode);
+}
+function onNetMode(mode) {
+  const ed = ws.editors.baseline;
+  if (ed && ed.setExtraActive) ed.setExtraActive(mode === "add" ? "addj" : mode === "connect" ? "connect" : null);
+  const add = $("jpicker-add");
+  if (add) add.setAttribute("aria-pressed", mode === "add" ? "true" : "false");
+  document.querySelectorAll('.toast[data-key="nettool"]').forEach((n) => n.remove());
+  if (mode === "add") toast("Click the map where the new junction goes.", { kind: "info", key: "nettool", sticky: true, actions: [{ label: "Cancel", onClick: () => setNetMode(null) }] });
+  if (mode === "connect") toast("Drag from one junction's road end to another's. Both ends snap to the middle.", { kind: "info", key: "nettool", sticky: true, actions: [{ label: "Done", onClick: () => setNetMode(null) }] });
+}
+
+/** Everything that shows the network (picker, rings, links, traffic panel, control popover) after the network or the active junction changed. */
+function refreshNetworkChrome() {
+  renderPicker();
+  const net = activeNet();
+  if (ws.tools) ws.tools.setNetwork(net, junctionOfDesign(netKey()) ? junctionOfDesign(netKey()).id : null);
+  refreshControlExtra();
+}
+
+/* ---------- junction picker ---------- */
+let chipMenu = null;
+function closeChipMenu() { if (chipMenu) { chipMenu.remove(); chipMenu = null; } }
+function renderPicker() {
+  const row = $("jpicker-row"), box = $("jpicker");
+  if (!row || !box) return;
+  const net = activeNet();
+  row.hidden = !net;
+  if (!net) { box.replaceChildren(); return; }
+  const act = junctionOfDesign(netKey());
+  const multi = net.junctions.length > 1;
+  const full = net.junctions.length >= NE.MAX_JUNCTIONS;
+  const chips = net.junctions.map((j) => {
+    const on = act && act.id === j.id;
+    return h("div", { className: `jchip${on ? " on" : ""}` },
+      h("button", { type: "button", role: "tab", className: "jchip-main", "data-jid": j.id, "aria-selected": on ? "true" : "false", title: junctionLabel(j) + (on ? " (editing)" : ""), text: j.id, onclick: () => setActiveJunction(j.id) }),
+      multi ? h("button", { type: "button", className: "jchip-menu", "aria-label": `${j.id} menu`, "aria-haspopup": "menu", title: `${j.id} menu`, text: "⋯", onclick: (e) => { e.stopPropagation(); openChipMenu(j.id, e.currentTarget); } }) : null);
+  });
+  const mode = ws.tools ? ws.tools.getMode() : null;
+  const add = h("button", { type: "button", id: "jpicker-add", className: "jchip-add", "aria-pressed": mode === "add" ? "true" : "false", disabled: full,
+    title: full ? `A network can have up to ${NE.MAX_JUNCTIONS} junctions` : "Add a junction: click the map where it goes", text: "+ Add", onclick: () => setNetMode(ws.tools && ws.tools.getMode() === "add" ? null : "add") });
+  box.replaceChildren(...chips, add);
+  $("jp-hint").textContent = multi ? `${net.junctions.length} junctions, ${net.links.length} link${net.links.length === 1 ? "" : "s"}${net.links.length ? "" : ". Use Connect to join their roads."}` : "";
+}
+function openChipMenu(id, anchor) {
+  closeChipMenu();
+  const net = activeNet();
+  const r = anchor.getBoundingClientRect();
+  const item = (label, cls, fn) => h("button", { type: "button", role: "menuitem", className: cls || "", text: label, onclick: () => { closeChipMenu(); fn(); } });
+  chipMenu = h("div", { className: "jchip-pop", role: "menu", "aria-label": `${id} menu`, style: `left:${Math.max(8, Math.min(window.innerWidth - 230, r.left))}px;top:${r.bottom + 6}px` },
+    item(`Zoom to ${id}`, "", () => { setActiveJunction(id, { pan: false }); const l = ws.layers.baseline; if (l && l.fit) l.fit({ radius: fitRadius(), junction: id }); }),
+    item(`Delete ${id} and its links`, "danger", () => deleteJunction(id)));
+  document.body.append(chipMenu);
+  chipMenu.querySelector("button").focus();
+  const away = (e) => { if (chipMenu && !chipMenu.contains(e.target)) { closeChipMenu(); document.removeEventListener("pointerdown", away, true); } };
+  setTimeout(() => document.addEventListener("pointerdown", away, true), 0);
+  chipMenu.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeChipMenu(); anchor.focus(); } });
+  void net;
+}
+
+function setActiveJunction(id, { pan = true } = {}) {
+  const net = activeNet();
+  if (!net || !net.junctions.some((j) => j.id === id)) return;
+  const changed = state.activeJ !== id;
+  state.activeJ = id;
+  for (const p of ["baseline", "proposed"]) {
+    const ed = ws.editors[p];
+    if (ed && changed) { try { ed.select(null); ed.resetHistory && ed.resetHistory(); } catch { /* ignore */ } }
+  }
+  for (const p of ["baseline", "proposed"]) {
+    const l = ws.layers[p];
+    if (l && l.setActiveJunction) l.setActiveJunction(id);
+    if (l && l.core && l.core.setActive) l.core.setActive(id);
+  }
+  for (const k of ["baseline", "proposed"]) if (ws.cores[k] && ws.cores[k].setActive) ws.cores[k].setActive(id);
+  save();
+  refreshEditors();
+  refreshNetworkChrome();
+  if (changed) {
+    const sc = cur();
+    if (pan && sc && ws.maps.baseline && Number.isFinite(sc.lat)) ws.maps.baseline.panTo([sc.lat, sc.lon], { animate: false });
+    if (advancedOpen()) renderEditor();
+    renderTrafficIfOpen();
+    updatePreview(); renderSplitPanel();
+    if (state.comparison) renderResults();
+  }
+  uiTick(true);
+}
+
+/* ---------- network edits that change the set of junctions or links ---------- */
+/** The network of design `key` was replaced (add / delete / connect / import / green wave): rebuild what depends on it. */
+function networkChanged(key, { fit = false, quiet = false } = {}) {
+  const net = state.networks[key];
+  if (!net) return;
+  if (!net.junctions.some((j) => j.id === state.activeJ)) state.activeJ = net.junctions[0].id;
+  reconcileTraffic(net);
+  state.comparison = state.comparison && state.compared ? state.comparison : null;
+  ensureCores();
+  for (const c of Object.values(ws.cores)) c && c.flush && c.flush();
+  applyMode();
+  mountPane("baseline"); mountPane("proposed");
+  for (const p of ["baseline", "proposed"]) {
+    const ed = ws.editors[p];
+    if (ed) { try { ed.select(null); ed.resetHistory && ed.resetHistory(); } catch { /* ignore */ } }
+  }
+  refreshEditors();
+  save(); updateButtons(); updateBadge(); markStale();
+  refreshNetworkChrome();
+  if (advancedOpen()) renderEditor();
+  renderTrafficIfOpen();
+  updatePreview(); renderSplitPanel();
+  if (fit) fitMaps();
+  if (!quiet) uiTick(true);
+}
+
+async function addJunctionAt(at, { find = false, blank = 4 } = {}) {
+  const key = netKey(), net = state.networks[key];
+  if (!net) return;
+  if (net.junctions.length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); return; }
+  const near = (lat, lon) => net.junctions.find((j) => Math.hypot((j.scenario.lat - lat) * 111000, (j.scenario.lon - lon) * 108000) < 40);
+  const hit = near(at.lat, at.lng);
+  if (hit) { toast(`That spot is on ${hit.id}. Click an empty spot for the new junction.`, { kind: "error", key: "net" }); return; }
+  let sc;
+  try {
+    toast(find ? "Fetching the junction from OpenStreetMap..." : "Adding a junction...", { kind: "busy", key: "net" });
+    if (find) sc = await api.junction(at.lat, at.lng);
+    else { sc = await api.template(blank); sc.lat = Number(at.lat.toFixed(6)); sc.lon = Number(at.lng.toFixed(6)); }
+  } catch (e) {
+    toast((e && e.message) || "Could not get a junction there.", { kind: "error", key: "net", actions: [{ label: "Add blank here", onClick: () => addJunctionAt(at, { blank: 4 }) }] });
+    return;
+  }
+  if (sc.lat == null || sc.lon == null) { sc.lat = at.lat; sc.lon = at.lng; }
+  const dup = near(sc.lat, sc.lon);
+  if (dup) { toast(`${dup.id} is already that junction.`, { kind: "error", key: "net" }); return; }
+  sc.name = state.networks[key].junctions[0].scenario.name || "Baseline";
+  const r = NE.addJunction(net, sc);
+  if (r.error) { toast(r.error, { kind: "error", key: "net" }); return; }
+  state.networks[key] = r.network;
+  state.activeJ = r.id;
+  setNetMode(null);
+  networkChanged(key);
+  toast(`Added ${r.id}. Use Connect to join its roads to a neighbour.`, { kind: "ok", key: "net" });
+}
+
+function doConnect(a, b) {
+  const key = netKey(), net = state.networks[key];
+  if (!net) return;
+  const r = NE.connectArms(net, a, b);
+  if (r.error) { toast(r.error, { kind: "error", key: "net" }); return; }
+  const prev = NE.cloneNetwork(net);
+  state.networks[key] = r.network;
+  networkChanged(key);
+  toast(`Linked ${a.junction}:${a.arm} to ${b.junction}:${b.arm} (${r.link.id}, ${r.length_m} m).`, { kind: "ok", key: "net",
+    actions: [{ label: "Undo", onClick: () => { state.networks[key] = prev; networkChanged(key); } }] });
+}
+
+async function deleteJunction(id) {
+  const key = netKey(), net = state.networks[key];
+  if (!net) return;
+  if (net.junctions.length <= 1) { toast("A network needs at least one junction.", { kind: "error", key: "net" }); return; }
+  const links = net.links.filter((l) => l.a.junction === id || l.b.junction === id).length;
+  if (!(await confirmDialog({ title: `Delete ${id}?`, text: `${id} and its ${links} link${links === 1 ? "" : "s"} are removed. The roads that were linked to it become ordinary entry roads again.`, ok: "Delete" }))) return;
+  const prev = NE.cloneNetwork(net);
+  const r = NE.removeJunction(net, id);
+  if (r.error) { toast(r.error, { kind: "error", key: "net" }); return; }
+  state.networks[key] = r.network;
+  networkChanged(key, { fit: true });
+  toast(`${id} deleted.`, { kind: "info", key: "net", actions: [{ label: "Undo", onClick: () => { state.networks[key] = prev; networkChanged(key, { fit: true }); } }] });
+}
+
+/* ---------- Import nearby junctions (2x2) ---------- */
+function showNearbyBar(sc) {
+  const bar = $("nearby-bar");
+  if (!bar) return;
+  const net = state.networks.baseline;
+  if (!sc || !net || net.junctions.length !== 1 || state.compare) { bar.hidden = true; bar.replaceChildren(); return; }
+  bar.hidden = false;
+  bar.replaceChildren(
+    h("span", { className: "cand-lead", text: "Part of a grid? Bring in the junctions next to this one and the roads between them." }),
+    h("button", { type: "button", id: "nearby-btn", className: "cand nearby", text: "+ Import nearby junctions (2×2)", onclick: () => importNearby(sc) }));
+}
+async function importNearby(sc) {
+  const key = "baseline";
+  await guarded("Looking for nearby junctions...", async () => {
+    const res = await api.networkNearby(sc.lat, sc.lon, 400, 3);
+    const added = applyNearby(key, res);
+    if (!added) { toast("No adjacent junctions found within 400 m. Use + Add to place one yourself.", { kind: "info", key: "status" }); return; }
+    $("nearby-bar").hidden = true;
+    networkChanged(key, { fit: true });
+    toast(`Imported ${added} nearby junction${added === 1 ? "" : "s"}. Check the links and the traffic.`, { kind: "ok", key: "status" });
+  });
+}
+/** Merge the /api/network/nearby response: junctions[0] is the junction already loaded, the rest are neighbours; links name junctions by index. */
+function applyNearby(key, res) {
+  let net = state.networks[key];
+  const list = (res && res.junctions) || [];
+  const idOf = new Map([[0, net.junctions[0].id]]);
+  let added = 0;
+  list.forEach((scn, i) => {
+    if (i === 0 || !scn || !Array.isArray(scn.approaches) || net.junctions.length >= NE.MAX_JUNCTIONS) return;
+    scn.name = net.junctions[0].scenario.name || "Baseline";
+    const r = NE.addJunction(net, scn);
+    if (r.error) return;
+    net = r.network; idOf.set(i, r.id); added++;
+  });
+  for (const l of (res && res.links) || []) {
+    const a = idOf.get(l.a.index), b = idOf.get(l.b.index);
+    if (!a || !b) continue;
+    const r = NE.connectArms(net, { junction: a, arm: l.a.arm }, { junction: b, arm: l.b.arm });
+    if (!r.error) net = r.network;
+  }
+  state.networks[key] = net;
+  return added;
+}
+
+/* ---------- Control popover: signal offset and Green wave (network mode) ---------- */
+function buildControlExtra() {
+  const off = h("input", { type: "number", id: "offset-input", min: 0, max: 300, step: 1, "aria-label": "Signal offset in seconds" });
+  off.addEventListener("change", () => {
+    const key = netKey(), j = junctionOfDesign(key);
+    if (!j || off.value === "") return;
+    j.offset_s = Math.max(0, Math.min(300, Math.round(Number(off.value) || 0)));
+    state.networks[key].green_wave.enabled = false;   // a hand-set offset is no longer the computed wave
+    networkParamsChanged(key);
+  });
+  const gw = h("button", { type: "button", id: "gw-open", className: "ime-pop-item", onclick: () => openGreenWave() }, h("span", { text: "Green wave…" }));
+  const wrap = h("div", { className: "net-pop-extra", id: "net-pop-extra", hidden: true },
+    h("div", { className: "net-pop-title", text: "NETWORK SIGNALS" }),
+    h("label", { className: "net-offset" }, h("span", { text: "Offset (s)" }), off),
+    gw, h("span", { id: "gw-state", className: "gw-state" }));
+  return wrap;
+}
+function refreshControlExtra() {
+  const wrap = $("net-pop-extra");
+  if (!wrap) return;
+  const key = netKey(), net = state.networks[key], j = junctionOfDesign(key);
+  const show = !!net && net.junctions.length > 1 && !!j;
+  wrap.hidden = !show;
+  if (!show) return;
+  const inp = $("offset-input");
+  const signal = j.scenario.control && j.scenario.control.type === "signal";
+  if (inp !== document.activeElement) inp.value = String(Math.round(j.offset_s || 0));
+  inp.disabled = !signal;
+  inp.title = signal ? "Seconds this junction's signal cycle starts after the network clock" : "Only signals have an offset";
+  $("gw-state").textContent = net.green_wave.enabled ? `On: ${net.green_wave.route.join(" → ")} at ${net.green_wave.speed_kmh} km/h` : "Off";
+}
+/** Offsets, green-wave settings or other network-level numbers changed (not the road layout). */
+function networkParamsChanged(key) {
+  save(); syncCore(key); markStale(); refreshNetworkChrome(); updateButtons();
+}
+
+function openGreenWave() {
+  const key = netKey(), net = state.networks[key];
+  if (!net || net.junctions.length < 2) { toast("Add and connect a second junction to use a green wave.", { kind: "info", key: "net" }); return; }
+  const dlg = $("gw-dlg");
+  if (!dlg || !dlg.showModal) return;
+  const gwv = net.green_wave;
+  const route = gwv.route.length >= 2 ? gwv.route.slice() : NE.defaultRoute(net);
+  const slots = $("gw-route");
+  slots.replaceChildren(...net.junctions.map((_, i) => {
+    const sel = h("select", { "aria-label": `Route stop ${i + 1}`, "data-slot": i },
+      h("option", { value: "", text: i < 2 ? "Choose" : "None" }),
+      ...net.junctions.map((j) => h("option", { value: j.id, text: j.id, ...(route[i] === j.id ? { selected: true } : {}) })));
+    return h("label", { className: "gw-slot" }, h("span", { text: i === 0 ? "Start" : i === net.junctions.length - 1 ? "Last" : `Then` }), sel);
+  }));
+  $("gw-speed").value = String(gwv.speed_kmh || 30);
+  $("gw-dir").value = gwv.direction || "both";
+  $("gw-clear").hidden = !gwv.enabled;
+  dlg.returnValue = "";
+  dlg.showModal();
+  $("gw-apply").onclick = async () => {
+    const picked = [...slots.querySelectorAll("select")].map((s) => s.value).filter(Boolean);
+    const problem = (() => {
+      if (new Set(picked).size !== picked.length) return "Each junction can appear once in the route.";
+      if (picked.length < 2) return "Choose at least two junctions for the route.";
+      for (let i = 0; i + 1 < picked.length; i++) if (!net.links.some((l) => [l.a.junction, l.b.junction].sort().join() === [picked[i], picked[i + 1]].sort().join())) return `${picked[i]} and ${picked[i + 1]} are not joined by a link. Connect them first, or choose another route.`;
+      return "";
+    })();
+    if (problem) { toast(problem, { kind: "error", key: "net" }); return; }
+    const settings = { route: picked, speed_kmh: Math.max(10, Math.min(80, Number($("gw-speed").value) || 30)), direction: $("gw-dir").value === "forward" ? "forward" : "both" };
+    dlg.close("apply");
+    await applyGreenWave(key, settings);
+  };
+  $("gw-clear").onclick = () => {
+    dlg.close("off");
+    NE.clearGreenWave(net);
+    networkChanged(key);
+    toast("Green wave turned off. Offsets are back to 0 s.", { kind: "info", key: "net" });
+  };
+}
+async function applyGreenWave(key, settings) {
+  const net = state.networks[key];
+  const probe = NE.cleanNetwork(net);
+  probe.green_wave = { ...probe.green_wave, ...settings, enabled: true };
+  await guarded("Computing offsets...", async () => {
+    let res = null;
+    try { res = await api.networkGreenwave(probe); }
+    catch (e) {
+      if (!(e && e.network)) throw e;
+      const mod = await import("./greenwave.js").catch(() => null);
+      if (!mod || !(mod.greenWaveOffsets || mod.green_wave_offsets)) throw e;
+      res = { offsets: (mod.greenWaveOffsets || mod.green_wave_offsets)(probe) };
+    }
+    const offsets = res.offsets || res.offsets_s || {};
+    NE.applyGreenWave(net, { offsets, network: res.network || null, settings });
+    networkChanged(key);
+    const twoWay = settings.direction === "both" && settings.route.length === 2;
+    toast(NE.toastOffsets(net) + (twoWay
+      ? ". Both directions: a perfect two-way wave is only possible when travel time is half a cycle, so these offsets balance the two directions. Choose one direction for a full wave one way."
+      : ""), { kind: "ok", key: "status" });
+  });
+}
+
+/* ---------- Traffic panel: entry volumes at boundary arms, turn percentages at every arm ---------- */
+let trafficBusy = false;     // true while an input is being edited (the panel is updated in place, never rebuilt under the cursor)
+let trafficCounts = false;   // "Use counts": enter movement counts, the panel converts them to entry volume + turn %
+const TURN_ORDER = ["left", "through", "right", "u_turn"];
+const fmtInt = (n) => Math.round(n).toLocaleString("en-US");
+function renderTrafficIfOpen() { updateTrafficSub(); if ($("traffic") && $("traffic").open && !trafficBusy) renderTraffic(); }
+function updateTrafficSub() {
+  const el = $("traffic-sub");
+  if (!el) return;
+  const net = state.networks[state.active];
+  el.textContent = net ? `${fmtInt(NE.totalInflow(net))} veh/h enter the network` : "entry volumes and turn percentages";
+}
+const armTurnsAllowed = (sc, armId) => TURN_ORDER.filter((t) => (sc.movements || []).some((m) => m.from_approach === armId && m.turn === t && m.allowed !== false));
+const pctShares = (net, jid, armId) => { const sh = NE.armShares(net, jid, armId); return Object.fromEntries(Object.entries(sh).map(([t, v]) => [t, Math.round(v * 1000) / 10])); };
+
+function renderTraffic() {
+  const body = $("traffic-body");
+  if (!body) return;
+  const key = state.active, net = state.networks[key], j = junctionOfDesign(key);
+  if (!net || !j) { body.replaceChildren(h("p", { className: "hint", text: "Find a junction on the map or start from a blank template to begin." })); return; }
+  const sc = j.scenario, multi = net.junctions.length > 1;
+  const solved = NE.solveVolumes(net);
+  const toolbar = h("div", { className: "tr-head" },
+    h("h3", { text: multi ? `Traffic at ${j.id}${sc.junction_name ? ` · ${sc.junction_name}` : ""}` : "Traffic" }),
+    h("label", { className: "tr-counts", title: "Type movement counts (veh/h) instead of percentages. They are converted to an entry volume and turn percentages." },
+      checkbox("Use counts", trafficCounts, (v) => { trafficCounts = v; renderTraffic(); }), "Use counts"),
+    h("button", { type: "button", id: "tr-from-counts", className: "small", text: "Set from current volumes", title: "Turn the movement volumes now in this junction into entry volumes and turn percentages",
+      onclick: () => { NE.syncFromVolumes(net, { only: j.id }); trafficEdited(key); renderTraffic(); toast(`Entry volumes and turn percentages of ${j.id} were set from its movement volumes.`, { kind: "ok", key: "status" }); } }));
+  const summary = h("p", { className: "hint", id: "tr-summary" });
+  const grid = h("div", { className: "tr-grid", id: "tr-grid" });
+  for (const a of sc.approaches) {
+    if (!NE.hasEntry(a) || a.role === "service") continue;
+    grid.append(trafficArmCard(key, net, j, a, solved));
+  }
+  if (!grid.children.length) grid.append(h("p", { className: "hint", text: "This junction has no entry roads." }));
+  const linkBox = h("div", { id: "tr-links", className: "tr-links" });
+  body.replaceChildren(toolbar,
+    h("p", { className: "hint", text: multi
+      ? "Enter how many vehicles per hour come in at each outer road, and what share turns where at every road. Volumes on link roads, and inside every junction, are worked out for you."
+      : "Enter how many vehicles per hour come in on each road and what share turns left, goes through or turns right. The movement volumes in the table are worked out from these." }),
+    summary, grid, linkBox);
+  paintTrafficDerived(key, solved);
+}
+
+function trafficArmCard(key, net, j, a, solved) {
+  const sc = j.scenario, ak = NE.armKey(j.id, a.id);
+  const link = NE.linkOfArm(net, j.id, a.id), far = link ? NE.farEnd(net, j.id, a.id) : null;
+  const turns = armTurnsAllowed(sc, a.id);
+  const card = h("section", { className: "tr-arm", "data-arm": ak, "aria-label": `Traffic on ${a.id}` });
+  const title = h("div", { className: "tr-arm-head" },
+    h("strong", { className: "tr-id", text: a.id }),
+    h("span", { className: "tr-name", text: `${a.name ? a.name + " · " : ""}${compassLabel(a.bearing_deg)} ${Math.round(a.bearing_deg)}°` }),
+    h("span", { className: `tr-kind ${link ? "link" : "edge"}`, text: link ? `link ${link.id} to ${far.junction}:${far.arm}` : "entry road" }));
+  let entry;
+  if (link) {
+    entry = h("div", { className: "tr-entry" }, h("span", { className: "tr-lbl", text: "Arrives from the link" }),
+      h("b", { className: "tr-derived-entry", "data-entry": ak, text: `${fmtInt(solved.entry[ak] || 0)} veh/h` }), h("small", { text: "worked out" }));
+  } else {
+    const inp = numField(`Entry volume veh/h, ${j.id} ${a.id}`, Math.round(net.inflows[ak] || 0), (v) => {
+      trafficBusy = true;
+      try { net.inflows[ak] = Math.max(0, v); markCounted(sc, a.id); trafficEdited(key); } finally { trafficBusy = false; }
+    }, { min: 0, step: 50 });
+    inp.dataset.inflow = ak;
+    entry = h("label", { className: "tr-entry" }, h("span", { className: "tr-lbl", text: "Entry volume" }), inp, h("small", { text: "veh/h" }));
+  }
+  card.append(title, entry);
+  if (!turns.length) { card.append(h("p", { className: "hint", text: "No movement is allowed from this road." })); return card; }
+
+  if (trafficCounts) {
+    const wrap = h("div", { className: "tr-counts-row" });
+    for (const t of turns) {
+      const mv = sc.movements.find((m) => m.from_approach === a.id && m.turn === t);
+      const inp = numField(`${TURN_LABELS[t]} count veh/h, ${j.id} ${a.id}`, Math.round(mv.volume_vph || 0), () => {
+        trafficBusy = true;
+        try {
+          const counts = Object.fromEntries(turns.map((x) => [x, Number(wrap.querySelector(`[data-t="${x}"]`).value) || 0]));
+          const total = Object.values(counts).reduce((x, y) => x + y, 0);
+          const full = { left: 0, through: 0, right: 0, u_turn: 0 };
+          if (total > 0) for (const x of turns) full[x] = Math.round((counts[x] / total) * 10000) / 100; else Object.assign(full, NE.defaultShares(sc, a.id));
+          net.turns[ak] = full;
+          if (!link) net.inflows[ak] = Math.round(total);
+          markCounted(sc, a.id); trafficEdited(key);
+        } finally { trafficBusy = false; }
+      }, { min: 0, step: 10 });
+      inp.dataset.t = t;
+      if (link) inp.title = "On a link road the entry volume is worked out; typing counts sets the turn percentages only.";
+      wrap.append(h("label", { className: "tr-turn" }, h("span", { text: TURN_LABELS[t] }), inp));
+    }
+    card.append(wrap);
+  } else {
+    const shares = pctShares(net, j.id, a.id);
+    const sliders = new Map(), outs = new Map();
+    const row = h("div", { className: "tr-turns" });
+    for (const t of turns) {
+      const r = h("input", { type: "range", min: 0, max: 100, step: 1, value: Math.round(shares[t] || 0), "aria-label": `${TURN_LABELS[t]} percent, ${j.id} ${a.id}`, "data-t": t });
+      const out = h("output", { className: "tr-pct", text: `${Math.round(shares[t] || 0)}%` });
+      sliders.set(t, r); outs.set(t, out);
+      r.addEventListener("input", () => {
+        trafficBusy = true;
+        try {
+          const cur = turns.map((x) => ({ to: x, share: Number(sliders.get(x).value) / 100 }));
+          // the others take what is left, in proportion; unchanged ones keep their ratio
+          const base = pctShares(net, j.id, a.id);
+          const next = rebalance(turns.map((x) => ({ to: x, share: (base[x] || 0) / 100 })), t, Number(r.value));
+          void cur;
+          const full = { left: 0, through: 0, right: 0, u_turn: 0 };
+          for (const x of turns) { full[x] = Math.round(next[x] * 10) / 10; sliders.get(x).value = Math.round(next[x]); outs.get(x).textContent = `${Math.round(next[x])}%`; }
+          net.turns[ak] = full;
+          markCounted(sc, a.id); trafficEdited(key);
+        } finally { trafficBusy = false; }
+      });
+      row.append(h("label", { className: "tr-turn" }, h("span", { text: TURN_LABELS[t] }), r, out));
+    }
+    card.append(row);
+  }
+  card.append(h("div", { className: "tr-derived", "data-derived": ak }));
+  return card;
+}
+
+/** Typing a volume or a percentage makes the road's numbers "counted" (the estimated badge goes when none are estimated). */
+function markCounted(sc, armId) { for (const m of sc.movements) if (m.from_approach === armId && m.allowed !== false) m.volume_source = "counted"; }
+
+/** The Traffic panel changed entry volumes or turn percentages: re-derive every volume and push it to the sim. */
+function trafficEdited(key) {
+  const net = state.networks[key];
+  NE.applySolve(net);
+  commit(key, state.scenarios[key], { traffic: true, table: true });
+  // every junction's movements changed: the other design is unaffected
+  paintTrafficDerived(key);
+  if (advancedOpen() && !trafficBusy) renderEditor();
+}
+
+/** Update the read-only numbers (derived volumes per road, link flows, summary) in place. */
+function paintTrafficDerived(key, solvedIn = null) {
+  const net = state.networks[key], j = junctionOfDesign(key);
+  if (!net || !j || !$("tr-grid")) return;
+  const solved = solvedIn || NE.solveVolumes(net);
+  const sc = j.scenario;
+  for (const a of sc.approaches) {
+    const ak = NE.armKey(j.id, a.id);
+    const box = document.querySelector(`[data-derived="${ak}"]`);
+    if (box) {
+      const parts = armTurnsAllowed(sc, a.id).map((t) => {
+        const m = sc.movements.find((x) => x.from_approach === a.id && x.turn === t);
+        return `${TURN_LABELS[t]} ${fmtInt(m ? m.volume_vph : 0)}`;
+      });
+      box.textContent = `Derived (veh/h): ${parts.join(" · ")}`;
+    }
+    const en = document.querySelector(`[data-entry="${ak}"]`);
+    if (en) en.textContent = `${fmtInt(solved.entry[ak] || 0)} veh/h`;
+  }
+  const total = NE.totalInflow(net);
+  $("tr-summary").textContent = net.junctions.length > 1
+    ? `${fmtInt(total)} veh/h enter the network at ${Object.keys(net.inflows).length} outer road${Object.keys(net.inflows).length === 1 ? "" : "s"}.`
+    : `${fmtInt(total)} veh/h enter this junction.`;
+  updateTrafficSub();
+  const lb = $("tr-links");
+  if (lb) {
+    if (!net.links.length) lb.replaceChildren();
+    else {
+      lb.replaceChildren(h("h4", { text: "Link roads (veh/h, derived)" }),
+        h("div", { className: "table-wrap" }, h("table", { className: "tr-link-table" },
+          h("thead", {}, h("tr", {}, ...["Link", "Joins", "Length", "Each way (veh/h)"].map((t) => h("th", { scope: "col", text: t })))),
+          h("tbody", {}, ...net.links.map((l) => {
+            const f = solved.linkFlows[l.id] || { ab: 0, ba: 0 };
+            return h("tr", { "data-link": l.id }, h("th", { scope: "row", text: l.id }),
+              h("td", { text: `${l.a.junction}:${l.a.arm} ⇄ ${l.b.junction}:${l.b.arm}` }),
+              h("td", { className: "num", text: `${Math.round(NE.linkLength(net, l))} m` }),
+              h("td", { className: "num", text: `${l.a.junction} → ${l.b.junction} ${fmtInt(f.ab)}  ·  ${l.b.junction} → ${l.a.junction} ${fmtInt(f.ba)}` }));
+          })))));
+    }
+  }
 }
 
 /* ---------- Traffic split (road panel, under the docked card) ---------- */
@@ -618,6 +1217,7 @@ function ldApply(row, v) {
   const key = ldKey(row), sc = state.scenarios[key];
   if (!sc || !Number.isFinite(v)) return;
   sc.lane_discipline = Math.max(0, Math.min(1, v));
+  if (state.networks[key]) for (const j of state.networks[key].junctions) j.scenario.lane_discipline = sc.lane_discipline;
   if (ws.cores[key]) ws.cores[key].setLaneDiscipline(sc.lane_discipline); // live: no rebuild, the clock keeps running
   save(); syncBar();
 }
@@ -672,7 +1272,7 @@ function paintStrip(pane, key, st) {
   const s = ws.strips[pane];
   if (!s || !st) return;
   const set = (k, v) => { const n = s.el.querySelector(`[data-v="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
-  set("name", state.compare ? DESIGN_LABEL[key] : "Current design");
+  set("name", state.compare ? DESIGN_LABEL[key] + (isNetKey(key) ? " \u00b7 network" : "") : isNetKey(key) ? "Whole network" : "Current design");
   s.el.querySelector(".m-name .dot").className = "dot " + (key === "baseline" || !state.compare ? "a" : "b");
   set("tp", String(Math.round(st.throughput_vpm)));
   set("q", String(st.queue));
@@ -696,9 +1296,9 @@ function paintStrip(pane, key, st) {
 }
 
 function sameDesign() {
-  const a = state.scenarios.baseline, b = state.scenarios.proposed;
+  const a = state.networks.baseline, b = state.networks.proposed;
   if (!a || !b) return true;
-  const strip = (s) => JSON.stringify({ ...s, name: "", junction_name: "" });
+  const strip = (n) => JSON.stringify({ ...n, name: "", junctions: n.junctions.map((j) => ({ ...j, scenario: { ...j.scenario, name: "", junction_name: "" } })) });
   return strip(a) === strip(b);
 }
 
@@ -756,12 +1356,12 @@ function applyMode() {
 
 /** "+ Compare with another option": Option B = a deep copy of A, then edit B. */
 function enableCompare(restore = null) {
-  const a = state.scenarios.baseline;
+  const a = state.networks.baseline;
   if (!a || state.compare) return;
-  const p = restore || cloneScenario(a);
-  if (!restore) p.name = "Option B";
+  const p = restore || NE.cloneNetwork(a);
+  if (!restore) for (const j of p.junctions) j.scenario.name = "Option B";
   state.compare = true;
-  state.scenarios.proposed = p;
+  state.networks.proposed = p;
   state.comparison = null; state.stale = false; state.compared = null;
   $("numbers").classList.remove("is-stale");
   ensureCores();
@@ -775,9 +1375,9 @@ function enableCompare(restore = null) {
 /** "x Remove option B": back to a single design. Offers Undo. */
 function disableCompare() {
   if (!state.compare) return;
-  const removed = state.scenarios.proposed;
+  const removed = state.networks.proposed;
   state.compare = false;
-  state.scenarios.proposed = null;
+  state.networks.proposed = null;
   state.active = "baseline"; state.split = false;
   state.comparison = null; state.stale = false; state.compared = null;
   $("numbers").classList.remove("is-stale");
@@ -792,18 +1392,26 @@ function disableCompare() {
 }
 
 /* ---------- scenario loading ---------- */
-function installScenario(sc, { note = "" } = {}) {
-  sc.movements = sc.movements || [];
-  if (sc.lat == null || sc.lon == null) {
-    const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] };
-    sc.lat = p.lat; sc.lon = p.lon;
+function installScenario(sc, opts = {}) { return installNetwork(NE.scenarioToNetwork(sc), { ...opts, scenario: sc }); }
+/** Replace the whole work with a network (a found junction, a template, an import): one design, junction J1 active. */
+function installNetwork(net, { note = "", nearby = false } = {}) {
+  for (const j of net.junctions) {
+    j.scenario.movements = j.scenario.movements || [];
+    if (j.scenario.lat == null || j.scenario.lon == null) {
+      const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] };
+      j.scenario.lat = p.lat; j.scenario.lon = p.lon;
+    }
   }
-  const filled = ensureTraffic(sc);
+  let filled = false;
+  for (const j of net.junctions) filled = ensureTraffic(j.scenario) || filled;
+  if (filled) NE.syncFromVolumes(net);
   state.comparison = null; state.stale = false; state.compared = null;
   $("numbers").classList.remove("is-stale");
-  state.scenarios.baseline = sc;
-  state.scenarios.proposed = null; state.compare = false; state.split = false;  // a fresh junction starts as a single design
+  state.networks.baseline = net;
+  state.networks.proposed = null; state.compare = false; state.split = false;  // a fresh junction starts as a single design
   state.active = "baseline";
+  state.activeJ = net.junctions[0].id;
+  const sc = net.junctions[0].scenario;
   if (ws.pinMarker && ws.maps.baseline) { ws.maps.baseline.removeLayer(ws.pinMarker); ws.pinMarker = null; }
   state.pin = { lat: sc.lat, lon: sc.lon };
   $("pin-info").textContent = `Junction at ${sc.lat.toFixed(6)}, ${sc.lon.toFixed(6)}`;
@@ -813,12 +1421,15 @@ function installScenario(sc, { note = "" } = {}) {
   save(); updateButtons(); updateBadge();
   renderAll();
   mountPane("baseline"); mountPane("proposed");
+  for (const p of ["baseline", "proposed"]) { const ed = ws.editors[p]; if (ed) { try { ed.select(null); ed.resetHistory && ed.resetHistory(); } catch { /* ignore */ } } }
   refreshEditors();
+  refreshNetworkChrome();
   fitMaps();
   uiTick(true);
-  if (filled && note) toast(`${note} Volumes are estimated for the road class: enter counts under Advanced table editor.`, { kind: "ok", key: "status" });
+  if (!nearby) showNearbyBar(null);
+  if (filled && note) toast(`${note} Volumes are estimated for the road class: enter counts under Traffic.`, { kind: "ok", key: "status" });
   else if (note) toast(note, { kind: "ok", key: "status" });
-  return sc;
+  return net;
 }
 
 async function guarded(label, fn) {
@@ -887,6 +1498,7 @@ async function findAt(lat, lon) {
     const sc = scRes.value;
     installScenario(sc, { note: `Loaded ${sc.junction_name || "junction"} with ${sc.approaches.length} approaches.` });
     showCandidates(candRes.status === "fulfilled" ? candRes.value : [], sc);
+    showNearbyBar(sc);
   } finally { finding = false; }
 }
 function findFailed(err, lat, lon) {
@@ -929,6 +1541,7 @@ async function pickCandidate(c) {
     const sc = await api.junction(c.lat, c.lon);
     installScenario(sc, { note: `Loaded ${sc.junction_name || c.name || "junction"} with ${sc.approaches.length} approaches.` });
     showCandidates(state.candidates, sc);
+    showNearbyBar(sc);
   });
 }
 
@@ -977,6 +1590,7 @@ function renderEditor() {
     return;
   }
   root.append(
+    isNetKey(state.active) ? h("p", { className: "hint net-ed", text: `Editing junction ${junctionOfDesign(state.active).id}. Pick another junction above the map.` }) : null,
     h("div", { className: "field-grid" },
       field("Design name", textInput("Design name", s.name, (v) => { s.name = v; save(); })),
       field("Junction name", textInput("Junction name", s.junction_name, (v) => { s.junction_name = v; save(); })),
@@ -1110,7 +1724,9 @@ function movementSection(s) {
       upsertMovement(s, r.from_approach, r.turn, { volume_vph: Math.max(0, v), volume_source: "counted" }); // typing a count makes it a count
       tr.querySelector(".src").replaceChildren(sourceBadge(false)); touch();
     }, { min: 0, step: 10 });
-    if (!r.allowed) vol.disabled = true;
+    const derived = hasLinks(state.active);
+    if (!r.allowed || derived) vol.disabled = true;
+    if (derived) vol.title = "Worked out from the entry volumes and turn percentages (see Traffic)";
     tr.append(
       h("th", { scope: "row", text: r.from_approach }),
       h("td", { text: TURN_LABELS[r.turn] }),
@@ -1124,7 +1740,9 @@ function movementSection(s) {
   }
   return h("section", {},
     h("h3", { id: "volumes", tabindex: "-1", text: "Movements (veh/h)" }),
-    h("p", { className: "hint", text: "Enter counted volumes from your survey: rows marked estimated are typical values for the road class. Un-tick Allowed to ban a turn. Flyover movements bypass the junction." }),
+    h("p", { className: "hint", text: hasLinks(state.active)
+      ? "These volumes are worked out from the entry volumes and turn percentages under Traffic, so what leaves one junction arrives at the next. Un-tick Allowed to ban a turn."
+      : "Enter counted volumes from your survey: rows marked estimated are typical values for the road class. Un-tick Allowed to ban a turn. Flyover movements bypass the junction." }),
     h("div", { className: "table-wrap" }, h("table", {},
       h("thead", {}, h("tr", {}, ...["From", "Turn", "Volume (veh/h)", "Source", "Allowed", "Flyover", "Split (%)"].map((t) => h("th", { scope: "col", text: t })))),
       body)));
@@ -1215,18 +1833,25 @@ function mixSection(s) {
 
 /* ---------- compare + results ---------- */
 const cleanCopy = (sc) => { const c = cloneScenario(sc); for (const m of c.movements) if (!m.allowed) m.volume_vph = 0; return c; };
+const validateNet = (net, label) => net.junctions.flatMap((j) => validateScenario(j.scenario).map((p) => `${label}${net.junctions.length > 1 ? ` ${j.id}` : ""}: ${p}`));
+const anyNet = () => isNetKey("baseline") || isNetKey("proposed");
 
 async function onCompare() {
-  const { baseline, proposed } = state.scenarios;
+  const { baseline, proposed } = state.networks;
   if (!baseline || !proposed || !state.compare) return;
-  const problems = [...validateScenario(baseline).map((p) => `Option A: ${p}`), ...validateScenario(proposed).map((p) => `Option B: ${p}`)];
+  const problems = [...validateNet(baseline, "Option A"), ...validateNet(proposed, "Option B")];
   if (problems.length) { toast(problems.join(" "), { kind: "error", key: "status" }); return; }
   $("compare-btn").disabled = true;
   $("numbers").open = true;
   const ok = await guarded("Evaluating both options...", async () => {
-    const cmp = await api.compare(cleanCopy(baseline), cleanCopy(proposed), state.engine);
+    const A = NE.cleanNetwork(baseline), B = NE.cleanNetwork(proposed);
+    const asNet = anyNet();
+    const cmp = asNet ? await api.networkCompare(A, B, state.engine)
+      : await api.compare(A.junctions[0].scenario, B.junctions[0].scenario, state.engine);
+    cmp.network = asNet;
     state.comparison = cmp; state.stale = false; $("numbers").classList.remove("is-stale");
-    state.compared = { baseline: cleanCopy(baseline), proposed: cleanCopy(proposed) };
+    state.compared = { baseline: A, proposed: B };
+    resultJ = defaultResultJunction();
     renderResults();
     toast("Comparison complete.", { kind: "ok", key: "status" });
     $("results").scrollIntoView({ behavior: "auto", block: "start" });
@@ -1237,17 +1862,20 @@ async function onCompare() {
 
 /** Single design: evaluate only (no Option B). The result has the same shape as a comparison with proposed = null. */
 async function onEvaluate() {
-  const sc = state.scenarios.baseline;
-  if (!sc || state.compare) return;
-  const problems = validateScenario(sc);
+  const net = state.networks.baseline;
+  if (!net || state.compare) return;
+  const problems = validateNet(net, "Design");
   if (problems.length) { toast(problems.join(" "), { kind: "error", key: "status" }); return; }
   $("evaluate-btn").disabled = true;
   $("numbers").open = true;
   const ok = await guarded("Evaluating the design...", async () => {
-    const res = await api.evaluate(cleanCopy(sc), state.engine);
-    state.comparison = { single: true, baseline: res, proposed: null, summary: null };
+    const A = NE.cleanNetwork(net);
+    const asNet = net.junctions.length > 1;
+    const res = asNet ? await api.networkEvaluate(A, state.engine) : await api.evaluate(A.junctions[0].scenario, state.engine);
+    state.comparison = { single: true, network: asNet, baseline: res, proposed: null, summary: null };
     state.stale = false; $("numbers").classList.remove("is-stale");
-    state.compared = { baseline: cleanCopy(sc), proposed: null };
+    state.compared = { baseline: A, proposed: null };
+    resultJ = defaultResultJunction();
     renderResults();
     toast("Numbers ready.", { kind: "ok", key: "status" });
     $("results").scrollIntoView({ behavior: "auto", block: "start" });
@@ -1272,13 +1900,17 @@ function metricCard(title, baseTxt, propTxt, delta, up) {
 const dirOf = (d) => (d > 0 ? "up" : d < 0 ? "down" : "same");
 const f1 = (n) => (Number.isFinite(n) ? n.toFixed(1) : "n/a");
 
-function renderResults() {
+function renderResults(keepTab = null) {
   const box = $("results");
   const cmp = state.comparison;
   box.replaceChildren();
   if (!cmp) { box.hidden = true; return; }
   box.hidden = false;
   const b = cmp.baseline, p = cmp.proposed;
+  const netRes = !!cmp.network;
+  if (netRes && !(state.compared && state.compared.baseline.junctions.some((j) => j.id === resultJ))) resultJ = defaultResultJunction();
+  const bj = netRes ? b.junctions[resultJ] : b;
+  const pj = netRes ? (p && p.junctions[resultJ]) || null : p;
   const staleBanner = h("div", { id: "stale-banner", className: "problem", role: "status", hidden: !state.stale, text: `Inputs changed — re-run ${p ? "Compare" : "the numbers"} to update these numbers.` });
   if (!p) {
     box.append(h("h2", { text: "Results: current design" }), staleBanner,
@@ -1305,20 +1937,27 @@ function renderResults() {
   }
 
   const summary = h("div", { className: "rpanel", role: "tabpanel", id: "rpanel-summary", "aria-labelledby": "rtab-summary" });
-  summary.append(h("h3", { text: "Average delay per approach (s)" }), delayChart(b, p));
-  summary.append(h("h3", { text: "Per-movement results" }), movementTable(b, p));
+  const where = netRes ? ` at ${resultJ}` : "";
+  if (netRes) box.append(resultJunctionPicker());
+  if (bj) {
+    summary.append(h("h3", { text: `Average delay per approach${where} (s)` }), delayChart(bj, pj));
+    summary.append(h("h3", { text: `Per-movement results${where}` }), movementTable(bj, pj));
+  }
   const warns = [...(b.warnings || []).map((w) => (p ? `Option A: ${w}` : w)), ...((p && p.warnings) || []).map((w) => `Option B: ${w}`)];
   if (warns.length) {
     summary.append(h("h3", { text: "Warnings" }), h("ul", { className: "warnings" }, warns.map((w) => h("li", { text: w }))));
   }
+  const notes = [...(b.notes || []), ...((p && p.notes) || [])];
+  if (netRes && notes.length) summary.append(h("h3", { text: "Notes" }), h("ul", { className: "warnings" }, notes.map((w) => h("li", { text: w }))));
   summary.append(h("p", { className: "hint", text: `Engine: ${b.engine}. Planning-level estimate; verify with real counts and a site visit.` }));
 
   const panels = { summary };
-  for (const [key, label] of RESULT_TABS.slice(1)) {
+  const TABS = netRes ? [...RESULT_TABS, ["links", "Links"]] : RESULT_TABS;
+  for (const [key, label] of TABS.slice(1)) {
     panels[key] = h("div", { className: "rpanel", role: "tabpanel", id: `rpanel-${key}`, "aria-labelledby": `rtab-${key}`, hidden: true },
       h("p", { className: "hint", text: `Loading ${label.toLowerCase()}...` }));
   }
-  const tabBtns = RESULT_TABS.map(([key, label]) => h("button", {
+  const tabBtns = TABS.map(([key, label]) => h("button", {
     type: "button", role: "tab", id: `rtab-${key}`, "data-rtab": key, "aria-controls": `rpanel-${key}`,
     "aria-selected": key === "summary" ? "true" : "false", tabindex: key === "summary" ? "0" : "-1", text: label,
   }));
@@ -1330,7 +1969,7 @@ function renderResults() {
     resultTab = key;
     if (!built.has(key)) {
       built.add(key);
-      const build = { flow: buildFlowPanel, junction: buildJunctionPanel }[key];
+      const build = { flow: buildFlowPanel, junction: buildJunctionPanel, links: buildLinksPanel }[key];
       build(panels[key]).catch((e) => { panels[key].replaceChildren(h("p", { className: "unavailable", text: `This view could not be drawn: ${e.message}` })); });
     }
   };
@@ -1344,7 +1983,46 @@ function renderResults() {
     });
   });
   box.append(list, ...Object.values(panels));
-  resultTab = "summary";
+  if (keepTab && keepTab !== "summary" && panels[keepTab]) select(keepTab); else resultTab = "summary";
+}
+
+/* ---------- network results: junction picker + Links table ---------- */
+let resultJ = "J1";
+const defaultResultJunction = () => {
+  const ids = state.compared ? state.compared.baseline.junctions.map((j) => j.id) : [];
+  return ids.includes(state.activeJ) ? state.activeJ : ids[0] || "J1";
+};
+function resultJunctionPicker() {
+  const ids = state.compared.baseline.junctions.map((j) => j.id);
+  return h("div", { className: "rj-picker", role: "group", "aria-label": "Junction shown in Summary, Flow diagram and Junction" },
+    h("span", { className: "rj-lbl", text: "Junction" }),
+    ...ids.map((id) => h("button", { type: "button", className: `jchip-main rj${id === resultJ ? " on" : ""}`, "data-rj": id, "aria-pressed": id === resultJ ? "true" : "false", text: id,
+      onclick: () => { resultJ = id; renderResults(resultTab); } })));
+}
+async function buildLinksPanel(panel) {
+  const cmp = state.comparison, b = cmp.baseline, p = cmp.proposed;
+  const net = state.compared.baseline;
+  const find = (r, id) => (r && r.links || []).find((l) => l.id === id);
+  const ids = [...new Set([...(b.links || []).map((l) => l.id), ...((p && p.links) || []).map((l) => l.id)])];
+  const cell = (r, l, ab) => {
+    if (!l) return h("td", { className: "num", text: "-" });
+    const q = ab ? l.queue_ab_m : l.queue_ba_m, v = ab ? l.volume_ab_vph : l.volume_ba_vph, sp = ab ? l.spillback_ab : l.spillback_ba;
+    return h("td", { className: `num${sp ? " spill" : ""}`, title: sp ? "Queue reaches the upstream junction" : "" }, `${fmtInt(v)} veh/h \u00b7 ${Math.round(q)} m`, sp ? h("span", { className: "spill-flag", text: " spillback" }) : null);
+  };
+  const rows = ids.map((id) => {
+    const lb = find(b, id), lp = find(p, id), ln = net.links.find((l) => l.id === id);
+    const dir = (ab) => (ln ? (ab ? `${ln.a.junction} \u2192 ${ln.b.junction}` : `${ln.b.junction} \u2192 ${ln.a.junction}`) : ab ? "A \u2192 B" : "B \u2192 A");
+    return [true, false].map((ab) => h("tr", { "data-link": id, "data-dir": ab ? "ab" : "ba" },
+      h("th", { scope: "row", text: ab ? id : "" }), h("td", { text: dir(ab) }),
+      h("td", { className: "num", text: ab && (lb || lp) ? `${Math.round((lb || lp).length_m)} m` : "" }),
+      cell(b, lb, ab), p ? cell(p, lp, ab) : null));
+  }).flat();
+  const heads = ["Link", "Direction", "Length", p ? "Option A: volume, queue" : "Volume, queue", ...(p ? ["Option B: volume, queue"] : [])];
+  panel.replaceChildren(
+    h("p", { className: "hint", text: "Traffic on each link road in each direction, and the queue at its downstream end. Spillback means the queue reaches back into the upstream junction." }),
+    ids.length ? h("div", { className: "table-wrap" }, h("table", { className: "links-table" },
+      h("thead", {}, h("tr", {}, ...heads.map((t) => h("th", { scope: "col", text: t })))), h("tbody", {}, ...rows)))
+      : h("p", { className: "hint", text: "No link roads yet. Use Connect on the map to join two junctions." }));
 }
 
 
@@ -1364,8 +2042,10 @@ function download(blob, name) {
 }
 const sides = () => {
   const cmp = state.comparison, sc = state.compared;
-  const out = [[cmp.proposed ? "Option A" : "Current design", sc.baseline, cmp.baseline, "baseline"]];
-  if (cmp.proposed) out.push(["Option B", sc.proposed, cmp.proposed, "proposed"]);
+  const pickSc = (n) => (n ? (n.junctions.find((j) => j.id === resultJ) || n.junctions[0]).scenario : null);
+  const pickRes = (r) => (cmp.network ? (r && r.junctions[resultJ]) : r);
+  const out = [[cmp.proposed ? "Option A" : "Current design", pickSc(sc.baseline), pickRes(cmp.baseline), "baseline"]];
+  if (cmp.proposed && pickRes(cmp.proposed)) out.push(["Option B", pickSc(sc.proposed), pickRes(cmp.proposed), "proposed"]);
   return out;
 };
 
@@ -1460,9 +2140,9 @@ function movementTable(b, p) {
 
 /* ---------- import / export ---------- */
 function onExport({ quiet = false } = {}) {
-  if (!state.scenarios.baseline) { toast("Nothing to export yet.", { kind: "error", key: "status" }); return; }
-  // `proposed` is null in single-design mode (import accepts null or a missing key)
-  const blob = new Blob([JSON.stringify({ baseline: state.scenarios.baseline, proposed: state.compare ? state.scenarios.proposed : null }, null, 2)], { type: "application/json" });
+  if (!state.networks.baseline) { toast("Nothing to export yet.", { kind: "error", key: "status" }); return; }
+  // v0.8 file: { version: 2, baseline: Network, proposed: Network|null } (import also reads the older scenario formats)
+  const blob = new Blob([JSON.stringify(NE.exportNetworks(state.networks.baseline, state.compare ? state.networks.proposed : null), null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = h("a", { href: url, download: "imvt-scenarios.json" });
   document.body.append(a); a.click(); a.remove();
@@ -1475,31 +2155,40 @@ async function onImportFile(ev) {
   if (!file) return;
   let obj;
   try {
-    obj = normalizeImport(JSON.parse(await file.text()));
+    obj = NE.normalizeNetworkImport(JSON.parse(await file.text()));
   } catch (e) {
     toast(`Import failed: ${e.message}`, { kind: "error", key: "status" });
     return;
   }
   await startOver(() => {
-    state.scenarios = obj; state.comparison = null; state.stale = false; state.compared = null;
+    state.networks = { baseline: obj.baseline, proposed: obj.proposed };
+    state.comparison = null; state.stale = false; state.compared = null;
     state.compare = !!obj.proposed; state.split = false;  // both designs in the file: open in compare mode
     $("numbers").classList.remove("is-stale");
     state.active = "baseline";
-    if (obj.baseline.lat == null || obj.baseline.lon == null) {
-      const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] };
-      for (const k of ["baseline", "proposed"]) if (obj[k]) { obj[k].lat = p.lat; obj[k].lon = p.lon; }
+    state.activeJ = obj.baseline.junctions[0].id;
+    const p0 = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] };
+    let filled = false;
+    for (const n of [obj.baseline, obj.proposed]) {
+      if (!n) continue;
+      for (const j of n.junctions) {
+        if (j.scenario.lat == null || j.scenario.lon == null) { j.scenario.lat = p0.lat; j.scenario.lon = p0.lon; }
+        filled = ensureTraffic(j.scenario) || filled;
+      }
+      if (filled) NE.syncFromVolumes(n);
     }
-    const filled = ensureTraffic(obj.baseline) | (obj.proposed ? ensureTraffic(obj.proposed) : 0);
-    state.pin = { lat: obj.baseline.lat, lon: obj.baseline.lon };
+    const sc0 = obj.baseline.junctions[0].scenario;
+    state.pin = { lat: sc0.lat, lon: sc0.lon };
     if (ws.pinMarker && ws.maps.baseline) { ws.maps.baseline.removeLayer(ws.pinMarker); ws.pinMarker = null; }
     $("pin-info").textContent = `Junction at ${state.pin.lat.toFixed(6)}, ${state.pin.lon.toFixed(6)}`;
-    $("candidates").hidden = true;
+    $("candidates").hidden = true; showNearbyBar(null);
     ensureCores();
     if (ws.cores.baseline) ws.cores.baseline.flush();
     if (ws.cores.proposed) ws.cores.proposed.flush();
     applyMode();
-    save(); renderAll(); mountPane("baseline"); mountPane("proposed"); refreshEditors(); fitMaps(); uiTick(true);
-    toast(filled ? "Imported (empty volumes were filled with estimates)." : "Imported.", { kind: "ok", key: "status" });
+    save(); renderAll(); mountPane("baseline"); mountPane("proposed"); refreshEditors(); refreshNetworkChrome(); fitMaps(); uiTick(true);
+    const n = obj.baseline.junctions.length;
+    toast(filled ? "Imported (empty volumes were filled with estimates)." : n > 1 ? `Imported a network of ${n} junctions.` : "Imported.", { kind: "ok", key: "status" });
   }, { title: "Replace your current work?", text: "Your current work is downloaded as an export file first, then replaced by the imported file.", ok: "Export and import" });
 }
 
@@ -1520,6 +2209,7 @@ function setTab(name, { silent = false } = {}) {
   save();
   if (advancedOpen() && !silent) renderEditor();
   if (!state.split && ws.maps.baseline) { mountPane("baseline"); refreshEditors(); }
+  if (!silent) { renderTrafficIfOpen(); refreshNetworkChrome(); }
   updateTags(); updateBadge(); uiTick(true);
 }
 function updateButtons() {
@@ -1532,6 +2222,7 @@ function updateButtons() {
   $("zoomj-btn").disabled = !has;
 }
 function renderAll() {
+  renderTrafficIfOpen();
   setTab(state.active);
   if (advancedOpen()) renderEditor();
   renderResults();
@@ -1596,9 +2287,10 @@ function wire() {
   $("zoomj-btn").addEventListener("click", zoomToJunction);
   $("copy-btn").addEventListener("click", () => {
     if (!state.compare || !state.scenarios.baseline) return;
-    const p = cloneScenario(state.scenarios.baseline);
-    p.name = "Option B";
-    commit("proposed", p, { rerender: true });
+    const p = NE.cloneNetwork(state.networks.baseline);
+    for (const j of p.junctions) j.scenario.name = "Option B";
+    state.networks.proposed = p;
+    networkChanged("proposed");
     setTab("proposed");
     toast("Option B is now a copy of Option A. Edit it on the map to test your idea.", { kind: "ok", key: "status" });
   });
@@ -1607,12 +2299,13 @@ function wire() {
     try { localStorage.removeItem(STORE_KEY); } catch { /* ignore */ }
     destroyCores();
     for (const p of ["baseline", "proposed"]) { if (ws.editors[p] && ws.editors[p].destroy) { try { ws.editors[p].destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
-    state.scenarios = { baseline: null, proposed: null };
+    state.networks = { baseline: null, proposed: null }; state.activeJ = "J1";
+    if (ws.tools) ws.tools.setNetwork(null, null);
     state.compare = false; state.split = false; state.pin = null;
     state.comparison = null; state.active = "baseline"; state.compared = null;
-    $("candidates").hidden = true; $("headline").hidden = true;
+    $("candidates").hidden = true; $("headline").hidden = true; showNearbyBar(null);
     applyMode();
-    renderAll();
+    renderAll(); refreshNetworkChrome();
     $("pin-info").textContent = "No junction yet.";
     toast("Saved data cleared.", { kind: "ok", key: "status" });
   });
@@ -1625,6 +2318,7 @@ function wire() {
     if (t) { t.scrollIntoView({ behavior: "auto", block: "start" }); t.focus({ preventScroll: true }); }
   });
   $("advanced").addEventListener("toggle", () => { if (advancedOpen()) renderEditor(); });
+  $("traffic").addEventListener("toggle", () => { if ($("traffic").open) renderTraffic(); });
   const tabs = [...document.querySelectorAll(".design-tabs [role=tab]")];
   tabs.forEach((t, i) => {
     t.addEventListener("click", () => setTab(t.dataset.tab));
@@ -1669,23 +2363,29 @@ async function init() {
   applyMode();
   if (hadSaved) {
     for (const k of ["baseline", "proposed"]) {
-      const s = state.scenarios[k];
-      if (!s) continue;
-      s.movements = s.movements || [];
-      if (s.lat == null || s.lon == null) { const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] }; s.lat = p.lat; s.lon = p.lon; }
+      const n = state.networks[k];
+      if (!n) continue;
+      let filled = false;
+      for (const j of n.junctions) {
+        const s = j.scenario;
+        s.movements = s.movements || [];
+        if (s.lat == null || s.lon == null) { const p = state.pin || { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] }; s.lat = p.lat; s.lon = p.lon; }
+        filled = ensureTraffic(s) || filled;
+      }
+      if (filled) NE.syncFromVolumes(n);
     }
-    ensureTraffic(state.scenarios.baseline); if (state.scenarios.proposed) ensureTraffic(state.scenarios.proposed);
     ensureCores();
     renderAll();
     mountPane("baseline");
     if (state.split) { ensureSecondMap(); mountPane("proposed"); }
+    refreshNetworkChrome();
     fitMaps();
     uiTick(true);
   } else {
     renderAll();
     await onBlank(4, { demo: true });
   }
-  window.__imvt = { state, ws, toast }; // handy for debugging and the e2e tests
+  window.__imvt = { state, ws, toast, NE, setActiveJunction, doConnect, addJunctionAt, importNearby }; // handy for debugging and the e2e tests
 }
 
 init();

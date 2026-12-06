@@ -21,6 +21,15 @@ It is built for Indian mixed traffic and left-hand driving.
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
 
+## What's new in v0.8
+
+- **Junction networks**: up to 4 junctions (a 2×2 grid) joined by link roads, built by hand or imported from OpenStreetMap.
+- **Traffic panel**: entry volumes at the outer roads plus turn percentages; link and junction volumes are worked out.
+- **Spillback** and **Green wave** signal coordination, in the live simulation, the numbers and SUMO.
+- **What's new** panel: click the version number to see each release's features, changes and fixes.
+
+![Junction network](docs/img/network-grid.png)
+
 ## What's new in v0.7
 
 - **Build palette**: place bus stops (kerbside or bay), barricades, median barriers, kerb railings and speed breakers

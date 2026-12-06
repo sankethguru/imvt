@@ -1255,6 +1255,237 @@ def list_junctions(
     return found[:limit]
 
 
+# --------------------------------------------------------------------------- neighbouring junctions (v0.8 networks)
+NEARBY_RADIUS_M = 400.0  # longest road chain followed from a junction to the next one
+NEARBY_MAX = 3  # junctions added around the found one (a 2x2 grid has 3)
+NEARBY_MAX_JUNCTIONS = 4
+NEARBY_ARM_MATCH_DEG = 40.0  # a chain leaves/enters along the arm whose bearing is this close
+NEARBY_FETCH_PAD_M = 250  # extra fetch radius beyond the chain length (second-ring junctions, clusters)
+NEARBY_MIN_ARM_M = 40.0  # Approach.length_m lower bound
+
+
+@dataclass
+class NearbyLink:
+    """A suggested link between two junctions of a :class:`NearbyResult` (indices into ``junctions``)."""
+
+    a_index: int
+    a_arm: str
+    b_index: int
+    b_arm: str
+    length_m: float  # centre to centre along the road
+    a_length_m: float
+    b_length_m: float
+    meeting_point: tuple[float, float]  # (lat, lon), halfway along the road
+    path: list[tuple[float, float]]  # (lat, lon) from junction a's centre to junction b's centre
+
+
+@dataclass
+class NearbyResult:
+    junctions: list[Scenario]  # [0] is the found junction
+    links: list[NearbyLink]
+
+
+@dataclass
+class _Chain:
+    target: int  # candidate node reached
+    nodes: list[int]  # from the cluster node to the target
+    dist_m: float
+    dep_bearing: float
+    arr_bearing: float
+
+
+def _point_along(pts: list[tuple[float, float]], reach: float) -> tuple[float, float]:
+    """The point ``reach`` metres along a polyline of (lat, lon) (its last point when shorter)."""
+    cum = 0.0
+    for p, q in zip(pts, pts[1:], strict=False):
+        seg = haversine_m(*p, *q)
+        if seg > 0 and cum + seg >= reach:
+            t = (reach - cum) / seg
+            return (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+        cum += seg
+    return pts[-1]
+
+
+def _chains_from(net: _Network, adj: dict[int, list[int]], cluster: set[int], radius_m: float) -> list[_Chain]:
+    """Road chains from the cluster out to the next candidate junction within ``radius_m`` (arc length)."""
+    coords = net.coords
+    found: dict[int, _Chain] = {}
+    for n0 in sorted(cluster):
+        for nb in adj.get(n0, []):
+            if nb in cluster:
+                continue
+            nodes, dist, prev, cur = [n0, nb], haversine_m(*coords[n0], *coords[nb]), n0, nb
+            ok = False
+            while dist <= radius_m:
+                if cur in cluster:
+                    break
+                if cur in net.candidates:
+                    ok = True
+                    break
+                nxt = [x for x in adj.get(cur, []) if x != prev]
+                if len(nxt) != 1 or nxt[0] in nodes:
+                    break
+                prev, cur = cur, nxt[0]
+                nodes.append(cur)
+                dist += haversine_m(*coords[prev], *coords[cur])
+            if not ok or dist > radius_m:
+                continue
+            pts = [coords[n] for n in nodes]
+            dep = bearing_deg(*pts[0], *_point_along(pts, ARM_REACH_M))
+            rev = pts[::-1]
+            arr = bearing_deg(*rev[0], *_point_along(rev, ARM_REACH_M))
+            old = found.get(cur)
+            if old is None or dist < old.dist_m:
+                found[cur] = _Chain(cur, nodes, dist, dep, arr)
+    return sorted(found.values(), key=lambda c: (c.dist_m, c.target))
+
+
+def _arm_for_bearing(sc: Scenario, bearing: float, used: set[str]) -> str | None:
+    best: tuple[float, str] | None = None
+    for a in sc.approaches:
+        if a.id in used or a.role != "main":
+            continue
+        d = _angle_diff(a.bearing_deg, bearing)
+        if d <= NEARBY_ARM_MATCH_DEG and (best is None or d < best[0]):
+            best = (d, a.id)
+    return best[1] if best else None
+
+
+def nearby_junctions(
+    osm: dict, lat: float, lon: float, radius_m: float = NEARBY_RADIUS_M, limit: int = NEARBY_MAX
+) -> NearbyResult:
+    """The junction nearest the point plus up to ``limit`` adjacent ones reached along its arms.
+
+    Each arm's way chain is followed (through nodes with only two neighbours) up to ``radius_m`` metres to the next
+    candidate junction. Neighbours are taken nearest first, one per arm. If there is room (at most 4 junctions in
+    total), a junction adjacent to two members is added to close a 2x2 grid, and links are suggested between any
+    adjacent members. A link joins the arms facing each other (bearing within 40 degrees of the road's direction at
+    that end); its length is the road distance between the two junction centres, split evenly between the arms (each
+    at least 40 m), and the meeting point is halfway along the road.
+
+    Raises ``LookupError`` like :func:`extract_junction` when there is no junction at the point.
+    """
+    net = _parse_network(osm)
+    if not net.candidates:
+        raise LookupError("no junction found near this location")
+    nearest = min(net.candidates, key=lambda n: (haversine_m(lat, lon, *net.coords[n]), n))
+    if haversine_m(lat, lon, *net.coords[nearest]) > MAX_SELECT_DISTANCE_M:
+        raise LookupError("no junction within 80 m of the point")
+    adj: dict[int, list[int]] = {}
+    for ids, _ in net.ways:
+        for a, b in zip(ids, ids[1:], strict=False):
+            if a != b:
+                adj.setdefault(a, [])
+                adj.setdefault(b, [])
+                if b not in adj[a]:
+                    adj[a].append(b)
+                if a not in adj[b]:
+                    adj[b].append(a)
+    limit = max(0, min(limit, NEARBY_MAX_JUNCTIONS - 1))
+
+    clusters: list[set[int]] = [_grow_cluster(net, nearest)]
+    scenarios: list[Scenario] = [_build_junction(net, clusters[0])]
+    stops = bus_stops(osm, scenarios[0])
+    if stops:
+        scenarios[0] = scenarios[0].model_copy(update={"objects": stops})
+    chain_cache: dict[int, list[_Chain]] = {}
+
+    def chains(i: int) -> list[_Chain]:
+        if i not in chain_cache:
+            chain_cache[i] = _chains_from(net, adj, clusters[i], radius_m)
+        return chain_cache[i]
+
+    def index_of(target: int) -> int | None:
+        return next((i for i, c in enumerate(clusters) if target in c), None)
+
+    def add(target: int) -> int | None:
+        cl = _grow_cluster(net, target)
+        if cl & set().union(*clusters):
+            return None
+        try:
+            sc = _build_junction(net, cl)
+        except LookupError:
+            return None
+        clusters.append(cl)
+        scenarios.append(sc)
+        return len(scenarios) - 1
+
+    # ring 1: one neighbour per arm of the found junction, nearest first
+    used_arms: dict[int, set[str]] = {0: set()}
+    for ch in chains(0):
+        if len(scenarios) - 1 >= limit:
+            break
+        arm = _arm_for_bearing(scenarios[0], ch.dep_bearing, used_arms[0])
+        if arm is None:
+            continue
+        idx = index_of(ch.target)
+        if idx is None:
+            idx = add(ch.target)
+        if idx is None:
+            continue
+        used_arms[0].add(arm)
+    # closing junctions: adjacent to two members of the set (completes a 2x2 grid)
+    if len(scenarios) < NEARBY_MAX_JUNCTIONS and len(scenarios) > 2:
+        reach: dict[int, int] = {}
+        for i in range(1, len(scenarios)):
+            for ch in chains(i):
+                if index_of(ch.target) is None:
+                    reach[ch.target] = reach.get(ch.target, 0) + 1
+        closers = sorted((t for t, n in reach.items() if n >= 2), key=lambda t: (-reach[t], t))
+        if closers:
+            add(closers[0])
+
+    # links between every adjacent pair with free arms (centre first)
+    used_arms = {}
+    links: list[NearbyLink] = []
+    made: set[tuple[int, int]] = set()
+    seen_pairs: list[tuple[int, _Chain, int, str, str]] = []
+    for i in range(len(scenarios)):
+        for ch in chains(i):
+            j = index_of(ch.target)
+            if j is None or j == i or (min(i, j), max(i, j)) in made:
+                continue
+            a_arm = _arm_for_bearing(scenarios[i], ch.dep_bearing, used_arms.setdefault(i, set()))
+            b_arm = _arm_for_bearing(scenarios[j], ch.arr_bearing, used_arms.setdefault(j, set()))
+            if a_arm is None or b_arm is None:
+                continue
+            used_arms[i].add(a_arm)
+            used_arms[j].add(b_arm)
+            made.add((min(i, j), max(i, j)))
+            seen_pairs.append((i, ch, j, a_arm, b_arm))
+    for i, ch, j, a_arm, b_arm in seen_pairs:
+        ca = (scenarios[i].lat or 0.0, scenarios[i].lon or 0.0)
+        cb = (scenarios[j].lat or 0.0, scenarios[j].lon or 0.0)
+        path = [ca, *[net.coords[n] for n in ch.nodes], cb]
+        total = sum(haversine_m(*p, *q) for p, q in zip(path, path[1:], strict=False))
+        half = min(400.0, max(NEARBY_MIN_ARM_M, total / 2.0))
+        mid = _point_along(path, total / 2.0)
+        links.append(
+            NearbyLink(
+                a_index=i,
+                a_arm=a_arm,
+                b_index=j,
+                b_arm=b_arm,
+                length_m=round(total, 1),
+                a_length_m=round(half, 1),
+                b_length_m=round(half, 1),
+                meeting_point=(round(mid[0], 7), round(mid[1], 7)),
+                path=[(round(p[0], 7), round(p[1], 7)) for p in path],
+            )
+        )
+    # arms of linked roads take the half-length so link length = a + b
+    out = [s.model_copy(deep=True) for s in scenarios]
+    for link in links:
+        for idx, arm, length in (
+            (link.a_index, link.a_arm, link.a_length_m),
+            (link.b_index, link.b_arm, link.b_length_m),
+        ):
+            for a in out[idx].approaches:
+                if a.id == arm:
+                    a.length_m = length
+    return NearbyResult(junctions=out, links=links)
+
+
 def _way_points(net: _Network, ids: list[int]) -> list[tuple[float, float]]:
     return [net.coords[n] for n in ids]
 

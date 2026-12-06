@@ -140,3 +140,40 @@ are governed by negotiation and priority-by-size behaviour that this cannot capt
 - Always calibrate with field counts: measure saturation flow and discharge headways, adjust
   the PCU factors and lane widths until baseline delay and queues look like observation, then compare designs.
 - Absolute LOS letters use HCM thresholds designed for car traffic; treat them as relative indicators.
+
+## Networks and coordination (v0.8)
+A network is up to 4 junctions (`Network`), each with its own `Scenario`, joined by links. Every junction is
+evaluated by the engine above; `imvt/network.py` supplies the volumes and the couplings between junctions.
+
+**Volumes (Option A).** Boundary (unlinked) arms get an entry volume `inflows["J1:N"]` (missing: the junction's
+current movement volume on that arm). Every arm has turn percentages `turns["J1:N"]`, normalised over the allowed
+movements that have a destination (missing: the current movement shares, else through 60 / left 20 / right 20).
+Movement demand = arm arrivals x share. Traffic leaving by a linked arm arrives at the partner arm of the
+neighbour; parallel destination roads share it as in the single-junction engine. A Gauss-Jacobi fixed point over the
+links (a 2x2 grid has a loop) stops at a change below 0.01 veh/h or after 50 sweeps (then a warning). Conservation:
+network entry volume = boundary exit + unserved + arrivals that have no usable movement.
+
+**Capacity capping.** After a pass, a movement's served flow = demand x min(1, capacity/volume) (PCU basis); the
+next junction's arrivals use served flows. Up to 10 passes until the served fractions move by less than 0.5%.
+
+**Link length and spillback.** Link length = arm a `length_m` + arm b `length_m`. The queue on a link end is the
+downstream junction's approach queue (Little's law figure above). If it exceeds length - 10 m, the upstream
+junction's movements into that link lose capacity by `share x (1 - f)`, `f = (length - 10) / queue` (compounding while the
+queue persists, floor 0.1), and a warning names the blocked exits. This is a planning approximation: no dynamic queue
+build-up, no gridlock modelling. Network totals: delay is volume-weighted over junction passages (a vehicle crossing
+three junctions counts three times), throughput is the flow leaving by boundary arms, LOS from the average delay.
+
+**Green wave offsets (`imvt/greenwave.py`).** Common cycle C = largest route cycle (Webster cycle for `auto_timing`
+junctions); phase times (green + amber + all-red) of the others are scaled by C / cycle and `auto_timing` is turned
+off. With travel time `t_k = D_k / v` (D = cumulative link length, v = km/h / 3.6) and `s_k` = start of the first phase
+that serves the through movement from the entry arm, the first junction has offset 0 and
+`offset_k = (t_k + s_1 - s_k) mod C`, rounded to whole seconds. Example: 300 m at 30 km/h = 36 s, C = 90 s,
+equal phase order: offsets 0, 36, 72. For both directions the integer offsets minimise
+`sum wrap(e)^2` over junctions and both directions, `wrap` into [-C/2, C/2).
+
+**Progression factor.** HCM 2000 delay is `d = d1 PF + d2`. For coordinated through movements (green wave enabled,
+signal control, an upstream route signal in that direction, same cycle, and offsets within +/- half the green of the
+ideal) `PF = (1 - P) fPA / (1 - g/C)` with `P = min(1, Rp g/C)`, arrival type 4: Rp = 1.333, fPA = 1.15 (Exhibits
+16-11/16-12); arrival type 3 gives PF = 1. PF is capped at 1 (the raw formula exceeds 1 below g/C of about 0.2).
+Examples: g/C 0.5 gives 0.767, 0.4 gives 0.895, 0.3 gives 0.986. The first junction of each direction has no upstream
+signal on the route and stays at arrival type 3. Only `d1` is scaled; `d2` is not.

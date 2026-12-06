@@ -63,4 +63,12 @@ export const template = (arms = 4) => request(`/api/template?arms=${encodeURICom
 export const evaluate = (scenario, engine = "analytic") => post("/api/evaluate", { scenario, engine });
 export const compare = (baseline, proposed, engine = "analytic") => post("/api/compare", { baseline, proposed, engine });
 
+// v0.8 networks
+export const networkEvaluate = (network, engine = "analytic") => post("/api/network/evaluate", { network, engine });
+export const networkCompare = (baseline, proposed, engine = "analytic") => post("/api/network/compare", { baseline, proposed, engine });
+export const networkSolve = (network) => post("/api/network/solve", { network });
+export const networkGreenwave = (network) => post("/api/network/greenwave", { network });
+export const networkNearby = (lat, lon, radius_m = 400, max = 3) =>
+  request(`/api/network/nearby?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=${encodeURIComponent(radius_m)}&max=${encodeURIComponent(max)}`);
+
 export { detailToText };

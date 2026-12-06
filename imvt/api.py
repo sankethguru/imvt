@@ -23,10 +23,19 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from imvt import __version__, linkparse, osm
+from imvt import __version__, greenwave, linkparse, osm
 from imvt import engine as engine_pkg
+from imvt import network as network_pkg
 from imvt.engine import sumo
-from imvt.models import Comparison, LatLon, Results, Scenario
+from imvt.models import (
+    Comparison,
+    LatLon,
+    Network,
+    NetworkComparison,
+    NetworkResults,
+    Results,
+    Scenario,
+)
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 JUNCTION_CACHE_TTL_S = 600.0
@@ -86,6 +95,73 @@ class CompareBody(BaseModel):
     baseline: Scenario
     proposed: Scenario
     engine: ENGINE_NAMES = "analytic"
+
+
+class NetworkEvaluateBody(BaseModel):
+    network: Network
+    engine: ENGINE_NAMES = "analytic"
+
+
+class NetworkCompareBody(BaseModel):
+    baseline: Network
+    proposed: Network
+    engine: ENGINE_NAMES = "analytic"
+
+
+class NetworkBody(BaseModel):
+    network: Network
+
+
+class LinkVolume(BaseModel):
+    id: str
+    length_m: float
+    volume_ab_vph: float
+    volume_ba_vph: float
+
+
+class NetworkSolveResponse(BaseModel):
+    network: Network = Field(description="the network with every movement volume derived from inflows and turns")
+    links: list[LinkVolume]
+    boundary_in_vph: float
+    boundary_out_vph: float
+    converged: bool
+    iterations: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class GreenWaveResponse(BaseModel):
+    network: Network = Field(description="the network with offsets and greens applied and green_wave.enabled set")
+    cycle_s: float
+    offsets_s: dict[str, float]
+    greens_s: dict[str, list[float]]
+    distances_m: dict[str, float]
+    travel_s: dict[str, float]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class NearbyPoint(BaseModel):
+    lat: float
+    lon: float
+
+
+class NearbyArm(BaseModel):
+    index: int = Field(description="index into `junctions` (0 = the found junction)")
+    arm: str
+
+
+class NearbyLinkOut(BaseModel):
+    a: NearbyArm
+    b: NearbyArm
+    length_m: float
+    a_length_m: float
+    b_length_m: float
+    meeting_point: NearbyPoint
+    path: list[NearbyPoint]
+
+
+class NearbyResponse(BaseModel):
+    junctions: list[Scenario]
+    links: list[NearbyLinkOut]
 
 
 class JunctionOption(BaseModel):
@@ -177,6 +253,14 @@ def _check_size(scenario: Scenario, label: str) -> None:
             status_code=422,
             detail=f"{label}: at most {MAX_OBJECTS} built objects allowed, got {len(scenario.objects)}",
         )
+
+
+def _check_network(network: Network, label: str = "network") -> None:
+    """Guards: at most 4 junctions (the model), and per junction at most 12 roads, 48 movements, 40 objects."""
+    if len(network.junctions) > 4:
+        raise HTTPException(status_code=422, detail=f"{label}: at most 4 junctions allowed")
+    for j in network.junctions:
+        _check_size(j.scenario, f"{label} junction {j.id}")
 
 
 def create_app() -> FastAPI:
@@ -314,6 +398,119 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _run(fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/network/evaluate", response_model=NetworkResults)
+    def network_evaluate(body: NetworkEvaluateBody) -> NetworkResults:
+        _check_network(body.network)
+        _ensure_engine(body.engine)
+        return _run(lambda: network_pkg.evaluate_network(body.network, engine=body.engine))
+
+    @app.post("/api/network/compare", response_model=NetworkComparison)
+    def network_compare(body: NetworkCompareBody) -> NetworkComparison:
+        _check_network(body.baseline, "baseline")
+        _check_network(body.proposed, "proposed")
+        _ensure_engine(body.engine)
+        return _run(lambda: network_pkg.compare_networks(body.baseline, body.proposed, engine=body.engine))
+
+    @app.post("/api/network/solve", response_model=NetworkSolveResponse)
+    def network_solve(body: NetworkBody) -> NetworkSolveResponse:
+        """Volumes only: every movement volume derived from inflows and turn percentages (no engine run)."""
+        _check_network(body.network)
+
+        def go() -> NetworkSolveResponse:
+            solved, flow = network_pkg.solve(body.network)
+            return NetworkSolveResponse(
+                network=solved,
+                links=[
+                    LinkVolume(
+                        id=lk.id,
+                        length_m=network_pkg.link_length_m(body.network, lk),
+                        volume_ab_vph=flow.exits.get((lk.a.junction, lk.a.arm), 0.0),
+                        volume_ba_vph=flow.exits.get((lk.b.junction, lk.b.arm), 0.0),
+                    )
+                    for lk in body.network.links
+                ],
+                boundary_in_vph=flow.boundary_in,
+                boundary_out_vph=flow.boundary_out,
+                converged=flow.converged,
+                iterations=flow.iterations,
+                warnings=flow.warnings,
+            )
+
+        return _run(go)
+
+    @app.post("/api/network/greenwave", response_model=GreenWaveResponse)
+    def network_greenwave(body: NetworkBody) -> GreenWaveResponse:
+        """Offsets and scaled greens for ``network.green_wave`` (route, speed, direction); ``enabled`` is set on."""
+        _check_network(body.network)
+
+        def go() -> GreenWaveResponse:
+            updated, plan = greenwave.apply_green_wave(body.network)
+            return GreenWaveResponse(
+                network=updated,
+                cycle_s=plan.cycle_s,
+                offsets_s=plan.offsets_s,
+                greens_s=plan.greens_s,
+                distances_m=plan.distances_m,
+                travel_s=plan.travel_s,
+                warnings=plan.warnings,
+            )
+
+        return _run(go)
+
+    @app.get(
+        "/api/network/nearby",
+        response_model=NearbyResponse,
+        responses={404: {"description": "code no_junction"}},
+    )
+    async def network_nearby(
+        request: Request,
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        radius_m: int = Query(default=400, ge=100, le=600),
+        max_n: int = Query(default=3, alias="max", ge=1, le=3),
+    ) -> Any:
+        """The junction at the point plus up to ``max`` adjacent ones along its arms, with suggested links."""
+        cache: JunctionCache = request.app.state.junction_cache
+        key = ("nearby", round(lat, 4), round(lon, 4), radius_m, max_n)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        fetch_r = min(1000, int(radius_m * 1.5) + osm.NEARBY_FETCH_PAD_M)
+        try:
+            raw = await osm.fetch_osm(lat, lon, fetch_r)
+        except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
+            return _map_unavailable(exc)
+        try:
+            found = osm.nearby_junctions(raw, lat, lon, float(radius_m), max_n)
+        except LookupError as exc:
+            detail = str(exc) or "no junction found near this point"
+            return JSONResponse(status_code=404, content={"detail": detail, "code": "no_junction"})
+        out = NearbyResponse(
+            junctions=found.junctions,
+            links=[
+                NearbyLinkOut(
+                    a=NearbyArm(index=lk.a_index, arm=lk.a_arm),
+                    b=NearbyArm(index=lk.b_index, arm=lk.b_arm),
+                    length_m=lk.length_m,
+                    a_length_m=lk.a_length_m,
+                    b_length_m=lk.b_length_m,
+                    meeting_point=NearbyPoint(lat=lk.meeting_point[0], lon=lk.meeting_point[1]),
+                    path=[NearbyPoint(lat=p[0], lon=p[1]) for p in lk.path],
+                )
+                for lk in found.links
+            ],
+        )
+        cache.put(key, out)
+        return out
 
     return app
 
