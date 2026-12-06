@@ -289,6 +289,7 @@ class Results(BaseModel):
     los: LOS
     signal_timing: SignalTiming | None = None
     warnings: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list, description="Plain-language effects of built objects")
 
 
 class Comparison(BaseModel):
