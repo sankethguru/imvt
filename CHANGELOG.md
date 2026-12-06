@@ -7,6 +7,17 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-06
+
+### Fixed
+- Vercel deployments: `pyproject.toml` names the FastAPI entrypoint (`imvt.api:app`), so Vercel finds the app.
+- On Vercel the map-data cache uses the temporary folder, because the home folder is read-only there.
+
+### Added
+- `.vercelignore` keeps the function bundle to the app itself.
+- README section "Deploy on Vercel" (no SUMO there; short-lived cache).
+- A test that the app starts without SUMO and with a read-only home folder.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

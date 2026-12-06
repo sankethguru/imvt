@@ -1,0 +1,12 @@
+# Keep the Vercel function bundle small: only the app package and its config are needed.
+tests/
+web-tests/
+docs/
+packaging/
+scripts/
+.github/
+Dockerfile
+docker-compose*.yml
+install.sh
+*.md
+!README.md

@@ -391,7 +391,12 @@ def default_cache() -> OverpassCache | None:
     raw = os.environ.get("IMVT_CACHE_DIR", "").strip()
     if raw.lower() == "off":
         return None
-    return OverpassCache(Path(raw).expanduser() if raw else Path.home() / ".cache" / "imvt")
+    if raw:
+        return OverpassCache(Path(raw).expanduser())
+    if os.environ.get("VERCEL"):
+        # serverless: only /tmp is writable, and it lasts as long as the warm instance
+        return OverpassCache(Path(tempfile.gettempdir()) / "imvt-cache")
+    return OverpassCache(Path.home() / ".cache" / "imvt")
 
 
 def _retryable_status(code: int) -> bool:

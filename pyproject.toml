@@ -41,3 +41,7 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.vercel]
+# Vercel deploys the FastAPI app directly (no SUMO there; the analytic engine and the browser sim work).
+entrypoint = "imvt.api:app"

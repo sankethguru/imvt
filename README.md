@@ -165,6 +165,17 @@ imvt compare baseline.json proposed.json [--engine analytic] [--json]
 Human-readable output is a compact table. `--json` prints the model JSON defined in
 `imvt/models.py`.
 
+## Deploy on Vercel
+
+Import the GitHub repo in Vercel. No settings are needed: `pyproject.toml` tells Vercel the app is `imvt.api:app`,
+and every push to `main` redeploys. Differences from Docker or a Linux install:
+
+- **No SUMO**: Vercel can't install it, so the engine menu shows "SUMO (not installed)". The analytic engine, the
+  map editor and the live simulation in the browser all work.
+- **Short-lived cache**: fetched junctions are cached in `/tmp` only while an instance stays warm.
+- **Time limit**: Vercel's default function limit (300 s with Fluid compute, on every plan) comfortably covers map
+  lookups (at most about 45 s across retries).
+
 ## Configuration
 
 | Variable | Default | Meaning |
