@@ -26,13 +26,14 @@ Turn = Literal["left", "through", "right", "u_turn"]
 ControlType = Literal["signal", "roundabout", "uncontrolled"]
 LOS = Literal["A", "B", "C", "D", "E", "F"]
 
-VEHICLE_CLASSES = ("two_wheeler", "auto", "car", "bus", "truck", "bicycle")
+VEHICLE_CLASSES = ("two_wheeler", "auto", "car", "taxi", "bus", "truck", "bicycle")
 
 # Default PCU factors (approximate, after IRC:106-1990 urban values).
 DEFAULT_PCU_FACTORS: dict[str, float] = {
     "two_wheeler": 0.5,
     "auto": 1.2,
     "car": 1.0,
+    "taxi": 1.0,
     "bus": 2.2,
     "truck": 2.2,
     "bicycle": 0.4,
@@ -41,7 +42,8 @@ DEFAULT_PCU_FACTORS: dict[str, float] = {
 # Default vehicle mix: typical Indian urban arterial (fractions sum to 1).
 DEFAULT_VEHICLE_MIX: dict[str, float] = {
     "two_wheeler": 0.55,
-    "car": 0.25,
+    "car": 0.21,
+    "taxi": 0.04,
     "auto": 0.10,
     "bus": 0.04,
     "truck": 0.03,
@@ -113,6 +115,36 @@ class MovementRef(BaseModel):
     turn: Turn
 
 
+PlacementType = Literal["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker"]
+
+# Who stops at a bus stop, and for how long (editable per stop).
+DEFAULT_STOP_SHARE: dict[str, float] = {"bus": 1.0, "auto": 0.2, "taxi": 0.15, "car": 0.05, "two_wheeler": 0.02}
+DEFAULT_DWELL_S: dict[str, float] = {"bus": 30, "auto": 15, "taxi": 20, "car": 20, "two_wheeler": 8}
+
+
+class Placement(BaseModel):
+    """An object built on a road (the Build palette).
+
+    Position: ``s_m`` metres from the junction mouth along the road (on the entry side: upstream of the stop line;
+    on the exit side: downstream of the junction), ``length_m`` for objects that cover a stretch.
+    """
+
+    id: str = Field(min_length=1, max_length=24)
+    type: PlacementType
+    road: str
+    side: Literal["entry", "exit"] = "entry"
+    s_m: float = Field(default=30, ge=0, le=400)
+    length_m: float = Field(default=0, ge=0, le=400)
+    lanes: list[int] = Field(default_factory=list, description="Lane indices covered (0 = kerbside); barricades only")
+    # bus stop
+    stop_kind: Literal["kerbside", "bay"] = "kerbside"
+    buses_per_hour: float | None = Field(default=None, ge=0, le=600, description="None = buses in the road's mix")
+    stop_share: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_STOP_SHARE))
+    dwell_s: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_DWELL_S))
+    # speed breaker
+    speed_kmh: float = Field(default=15, ge=5, le=60)
+
+
 class SignalPhase(BaseModel):
     name: str = ""
     green_s: float = Field(default=30, ge=5, le=180)
@@ -142,6 +174,7 @@ class Scenario(BaseModel):
     vehicle_mix: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_VEHICLE_MIX))
     pcu_factors: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_PCU_FACTORS))
     analysis_period_h: float = Field(default=0.25, gt=0, le=2)
+    objects: list[Placement] = Field(default_factory=list, description="Built objects: bus stops, barriers, signs")
     lane_discipline: float = Field(
         default=1.0, ge=0, le=1,
         description=(
@@ -188,6 +221,20 @@ class Scenario(BaseModel):
             for x, y in a.shape:
                 if abs(x) > 500 or abs(y) > 500:
                     raise ValueError(f"approach {a.id}: shape point ({x}, {y}) is more than 500 m from the junction")
+        oids: set[str] = set()
+        for o in self.objects:
+            if o.id in oids:
+                raise ValueError(f"duplicate object id {o.id!r}")
+            oids.add(o.id)
+            if o.road not in idset:
+                raise ValueError(f"object {o.id} is on unknown road {o.road!r}")
+            for cls in set(o.stop_share) | set(o.dwell_s):
+                if cls not in VEHICLE_CLASSES:
+                    raise ValueError(f"object {o.id}: unknown vehicle class {cls!r}")
+            if any(not 0 <= v <= 1 for v in o.stop_share.values()):
+                raise ValueError(f"object {o.id}: stop shares must be between 0 and 1")
+            if any(v < 0 or v > 600 for v in o.dwell_s.values()):
+                raise ValueError(f"object {o.id}: dwell times must be 0-600 s")
         unknown = (set(self.vehicle_mix) | set(self.pcu_factors)) - set(VEHICLE_CLASSES)
         if unknown:
             raise ValueError(f"unknown vehicle classes: {sorted(unknown)}")
