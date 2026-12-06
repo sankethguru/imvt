@@ -21,6 +21,16 @@ It is built for Indian mixed traffic and left-hand driving.
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
 
+## What's new in v0.7
+
+- **Build palette**: place bus stops (kerbside or bay), barricades, median barriers, kerb railings and speed breakers
+  straight onto the map, with a ghost preview that snaps into place. Each has a real effect on traffic in the live
+  simulation, the numbers and SUMO.
+- **Who stops at a bus stop**: buses, autos, taxis, cars and two-wheelers, each with its own share and dwell time.
+- **Taxi** is now its own vehicle type.
+
+![Build palette](docs/img/build-palette.png)
+
 ## What's new in v0.6
 
 - **One-way roads and underpasses**: an entry-only or exit-only road is drawn as one carriageway with direction arrows, and each

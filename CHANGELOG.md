@@ -7,6 +7,27 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- **Build palette** on the tool rail: Transit (kerbside bus stop, bus bay), Barriers (barricade/cones, median barrier,
+  kerb railing) and Signs (speed breaker). A ghost follows the cursor, snaps to the kerb or lane, and is green where it
+  can be placed or red with a reason. Stretch items are dragged along the road. Every object has its own panel, can be
+  dragged and deleted, and is covered by undo/redo.
+- **Bus stops** where buses, autos, taxis, cars and two-wheelers stop according to an editable share and dwell time.
+  Kerbside stops block the lane; bays take vehicles off the road.
+- **Barricades** close lanes (traffic merges before them), **median barriers** block right turns and U-turns,
+  **speed breakers** slow traffic, and **kerb railings** are drawn ready for pedestrian crossings later.
+- All three engines model the objects: the live simulation, the analytic numbers (bus-blockage capacity factor,
+  lane-closure bottlenecks, turn bans, speed-breaker delay) and SUMO (real bus stops, closed lanes, speed limits).
+  Results include plain-language notes such as "Kerbside bus stop on N reduces N's capacity by 13%".
+- Bus stops are imported from OpenStreetMap.
+- **Taxi** is a separate vehicle type (default mix: cars 21%, taxis 4%).
+
+### Fixed
+- The header subtitle no longer wraps at mid-size widths.
+- The phone toolbar's Edit button is shown again.
+
 ## [0.6.1] - 2026-12-06
 
 ### Fixed

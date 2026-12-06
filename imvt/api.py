@@ -56,6 +56,7 @@ TEMPLATE_ARMS = (3, 4, 5)
 JUNCTION_OPTIONS_LIMIT = osm.JUNCTION_OPTIONS_LIMIT
 MAX_APPROACHES = 12
 MAX_MOVEMENTS = 48
+MAX_OBJECTS = 40
 ENGINE_NAMES = Literal["analytic", "sumo"]
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -170,6 +171,11 @@ def _check_size(scenario: Scenario, label: str) -> None:
         raise HTTPException(
             status_code=422,
             detail=f"{label}: at most {MAX_MOVEMENTS} movements allowed, got {len(scenario.movements)}",
+        )
+    if len(scenario.objects) > MAX_OBJECTS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label}: at most {MAX_OBJECTS} built objects allowed, got {len(scenario.objects)}",
         )
 
 

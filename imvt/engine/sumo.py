@@ -25,7 +25,16 @@ Modelling notes / simplifications (also surfaced as result warnings):
   junctions use ``right_before_left``.
 * Grade-separated movements are not simulated; they are reported with the analytic
   engine's fixed capacity/delay.
-* Per movement: ``delay_s`` = mean (timeLoss + departDelay) of completed trips;
+* Built objects (``Scenario.objects``): a kerbside bus stop is a ``busStop`` on the kerbside lane and every
+  flow through it is split into a non-stopping flow and stopping flows (``<stop busStop=... duration=...>``,
+  probability = the class's ``stop_share``). A bay widens the road by one kerbside lane for 60 m around the
+  stop (the busStop sits on that extra lane, so stopped vehicles do not block the through lanes;
+  ``parking="true"`` stops were tried and blocked more than a kerbside stop). Barricades and speed breakers
+  split the arm into edge segments (cut at the object's ends; speed breakers get +-10 m): closed lanes get
+  ``disallow="all"``, breakers get a lower edge speed. Median barriers remove connections (right/U-turns),
+  exactly as in the analytic engine. Kerb railings do nothing. App lane 0 (kerbside) is SUMO's left-most lane
+  (``n - 1``) because traffic is left-hand. The junction mouth is taken ``MOUTH_M`` from the centre node.
+* Per movement: ``delay_s`` = mean (timeLoss - stopTime + departDelay) of completed trips;
   throughput = completed trips scaled to veh/h; ``v_c`` ~ demand / served flow
   (so it is ~1.0 when unconstrained and grows when vehicles cannot clear);
   ``queue_m`` uses the analytic Little's-law approximation from the measured delay.
@@ -45,15 +54,26 @@ from pathlib import Path
 
 from imvt.engine import analytic
 from imvt.models import (
+    DEFAULT_DWELL_S,
+    DEFAULT_VEHICLE_MIX,
     Approach,
     ApproachResult,
     MovementResult,
+    Placement,
     Results,
     Scenario,
     SignalTiming,
 )
 
 ARM_LENGTH_M = 200.0
+MOUTH_M = 10.0  # arm distance (from the centre node) of the junction mouth; object positions are measured from it
+BUS_STOP_LEN_M = 14.0
+BAY_RUNWAY_M = 30.0  # a bay adds one kerbside lane from this far before the stop (travel direction) ...
+BAY_APPROACH_M = 30.0  # ... to this far after it, so vehicles can merge back out
+BREAKER_HALF_M = 10.0  # a speed breaker slows the edge segment [s - 10, s + 10]
+MIN_SEG_M = 2.0
+MAX_STOPS_PER_ROUTE = 3
+KERB_SPEED = 13.9
 NETCONVERT_TIMEOUT_S = 120
 SUMO_TIMEOUT_S = 600
 LATERAL_RESOLUTION = 0.8
@@ -71,6 +91,9 @@ VTYPES: dict[str, dict[str, str]] = {
     "car": dict(vClass="passenger", length="4.5", width="1.8", maxSpeed="16.7",
                 accel="2.6", decel="4.5", minGap="2.0", minGapLat="0.3",
                 latAlignment="center", guiShape="passenger"),
+    "taxi": dict(vClass="passenger", length="4.3", width="1.8", maxSpeed="16.7",
+                 accel="2.6", decel="4.5", minGap="2.0", minGapLat="0.3",
+                 latAlignment="center", guiShape="passenger", color="1,0.85,0"),
     "bus": dict(vClass="bus", length="12.0", width="2.5", maxSpeed="13.9",
                 accel="1.2", decel="4.0", minGap="2.5", minGapLat="0.3",
                 latAlignment="center", guiShape="bus"),
@@ -131,6 +154,192 @@ def _arm_path(a: Approach) -> list[tuple[float, float]]:
 
 def _shape_attr(pts: list[tuple[float, float]]) -> str:
     return " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
+
+
+# ---------------------------------------------------------------------------
+# built objects: edge chains (segments), bus stops
+# ---------------------------------------------------------------------------
+@dataclass
+class _Seg:
+    edge: str
+    lo: float  # mouth distance of the end nearest the junction (m)
+    hi: float  # mouth distance of the far end (m)
+    closed: set[int]  # SUMO lane indices that are closed
+    speed: float  # m/s
+    k: int = 0  # index from the junction (0 = next to it)
+    bay: bool = False  # carries an extra kerbside lane for a bus bay
+
+
+@dataclass
+class _StopObj:
+    obj: Placement
+    side: str
+    road: str
+    bus_stop_id: str
+    lane_id: str
+    start: float
+    end: float
+    parking: bool
+
+
+@dataclass
+class _Layout:
+    cuts: dict[str, list[float]]  # road -> sorted mouth distances where the arm is split
+    chains: dict[tuple[str, str], list[_Seg]]  # (road, "in"|"out") -> segments ordered along travel
+    stops: dict[tuple[str, str], list[_StopObj]]  # (road, "in"|"out") -> stops ordered along travel
+    warnings: list[str]
+    notes: list[str]
+
+
+def _path_len(pts: list[tuple[float, float]]) -> float:
+    return sum(math.dist(a, b) for a, b in zip(pts, pts[1:], strict=False))
+
+
+def _point_at(pts: list[tuple[float, float]], d: float) -> tuple[float, float]:
+    """Point at distance ``d`` along the polyline from its first point (clamped to the ends)."""
+    d = max(0.0, d)
+    for a, b in zip(pts, pts[1:], strict=False):
+        seg = math.dist(a, b)
+        if seg > 0 and d <= seg + 1e-9:
+            t = d / seg
+            return (round(a[0] + (b[0] - a[0]) * t, 3), round(a[1] + (b[1] - a[1]) * t, 3))
+        d -= seg
+    return pts[-1]
+
+
+def _slice(pts: list[tuple[float, float]], d0: float, d1: float) -> list[tuple[float, float]]:
+    """The part of the polyline between distances ``d0 < d1`` from its start."""
+    out = [_point_at(pts, d0)]
+    acc = 0.0
+    for a, b in zip(pts, pts[1:], strict=False):
+        acc += math.dist(a, b)
+        if d0 + 1e-6 < acc < d1 - 1e-6:
+            out.append((round(b[0], 3), round(b[1], 3)))
+    out.append(_point_at(pts, d1))
+    return out
+
+
+def _lane_count(a: Approach, side: str) -> int:
+    return a.lanes if side == "in" else a.exit_lanes
+
+
+def _layout(scenario: Scenario) -> _Layout:
+    """Split every arm that carries a barricade or speed breaker into edge segments and place bus stops."""
+    warnings: list[str] = []
+    notes: list[str] = []
+    appr = {a.id: a for a in scenario.approaches}
+    cuts: dict[str, set[float]] = {}
+    for o in scenario.objects:
+        if o.type == "barricade":
+            pts = {o.s_m, o.s_m + o.length_m}
+        elif o.type == "speed_breaker":
+            pts = {o.s_m - BREAKER_HALF_M, o.s_m + BREAKER_HALF_M}
+        elif o.type == "bus_stop" and o.stop_kind == "bay":
+            pts = {o.s_m - BAY_RUNWAY_M, o.s_m + BAY_APPROACH_M}
+        else:
+            continue
+        cuts.setdefault(o.road, set()).update(round(x, 1) for x in pts)
+    cut_list: dict[str, list[float]] = {}
+    for road, pts in cuts.items():
+        limit = _path_len(_arm_path(appr[road])) - MOUTH_M - MIN_SEG_M
+        chosen: list[float] = []
+        for x in sorted(pts):
+            if x < MIN_SEG_M or x > limit:
+                continue
+            if chosen and x - chosen[-1] < MIN_SEG_M:
+                continue
+            chosen.append(x)
+        cut_list[road] = chosen
+
+    chains: dict[tuple[str, str], list[_Seg]] = {}
+    for a in scenario.approaches:
+        length = _path_len(_arm_path(a)) - MOUTH_M
+        bounds = [0.0, *cut_list.get(a.id, []), length]
+        for side in ("in", "out"):
+            n = _lane_count(a, side)
+            if n <= 0:
+                continue
+            segs: list[_Seg] = []
+            for k in range(len(bounds) - 1):
+                lo, hi = bounds[k], bounds[k + 1]
+                mid = (lo + hi) / 2
+                closed: set[int] = set()
+                speed = KERB_SPEED
+                bay = False
+                for o in scenario.objects:
+                    if o.road != a.id or (o.side == "entry") != (side == "in"):
+                        continue
+                    if o.type == "bus_stop" and o.stop_kind == "bay":
+                        bay = bay or o.s_m - BAY_RUNWAY_M <= mid <= o.s_m + BAY_APPROACH_M
+                    if o.type == "barricade" and o.s_m <= mid <= o.s_m + o.length_m:
+                        closed |= {n - 1 - i for i in (o.lanes or [0]) if 0 <= i < n}
+                    elif o.type == "speed_breaker" and abs(mid - o.s_m) <= BREAKER_HALF_M:
+                        speed = min(speed, o.speed_kmh / 3.6)
+                if len(closed) >= n:
+                    closed = set(sorted(closed)[: n - 1])
+                    warnings.append(f"barricade on {a.id} closes every lane; one lane is kept open in the simulation")
+                base = "in_" if side == "in" else "out_"
+                edge = f"{base}{a.id}" if k == 0 else f"{base}{a.id}_u{k}"
+                segs.append(_Seg(edge, lo, hi, closed, speed, k, bay))
+            if side == "in":
+                segs.reverse()  # travel order: far end first, junction last
+            chains[(a.id, side)] = segs
+
+    stops: dict[tuple[str, str], list[_StopObj]] = {}
+    for o in scenario.objects:
+        if o.type != "bus_stop":
+            continue
+        a = appr[o.road]
+        side = "in" if o.side == "entry" else "out"
+        chain = chains.get((o.road, side))
+        if not chain:
+            warnings.append(f"bus stop {o.id} on {o.road} has no {'entry' if side == 'in' else 'exit'} lanes; skipped")
+            continue
+        seg = next((g for g in chain if g.lo <= o.s_m < g.hi), chain[-1] if side == "in" else chain[-1])
+        n = _lane_count(a, side)
+        lane = n if (o.stop_kind == "bay" and seg.bay) else n - 1  # kerbside = left-most lane (left-hand traffic)
+        seg_len = max(seg.hi - seg.lo, BUS_STOP_LEN_M + 1)
+        if side == "in":
+            end_off = min(max(o.s_m - seg.lo, 1.0), seg_len - 0.5)
+            start, end = -(end_off + BUS_STOP_LEN_M), -end_off
+        else:
+            start = min(max(o.s_m - seg.lo, 0.5), seg_len - BUS_STOP_LEN_M - 0.5)
+            end = start + BUS_STOP_LEN_M
+        stops.setdefault((o.road, side), []).append(
+            _StopObj(o, side, o.road, f"bs_{o.id}", f"{seg.edge}_{lane}", start, end, False)
+        )
+    for (_road, side), items in stops.items():
+        # along the direction of travel: entry stops farthest first, exit stops nearest first
+        items.sort(key=lambda t: -t.obj.s_m if side == "in" else t.obj.s_m)
+
+    for o in scenario.objects:
+        where = f"{o.s_m:.0f} m from the stop line" if o.side == "entry" else f"{o.s_m:.0f} m past the junction"
+        if o.type == "bus_stop":
+            kind = "Kerbside bus stop" if o.stop_kind == "kerbside" else "Bus bay"
+            how = (
+                "stopping vehicles block the kerbside lane"
+                if o.stop_kind == "kerbside"
+                else "stopping vehicles pull into an extra kerbside lane"
+            )
+            notes.append(f"{kind} on {o.road} ({where}) simulated as a SUMO bus stop: {how}")
+        elif o.type == "barricade":
+            n = _lane_count(appr[o.road], "in" if o.side == "entry" else "out")
+            closed = sorted({i for i in (o.lanes or [0]) if 0 <= i < n})
+            notes.append(
+                f"Barricade on {o.road} closes {len(closed)} of {n} lanes over {o.length_m:.0f} m starting "
+                f"{where}: those lanes are closed to all vehicles on that road segment"
+            )
+        elif o.type == "speed_breaker":
+            notes.append(f"Speed breaker on {o.road} ({where}) limits a 20 m stretch to {o.speed_kmh:.0f} km/h")
+    notes = analytic.ban_notes(scenario) + notes
+    return _Layout(cut_list, chains, stops, warnings, notes)
+
+
+def _shape_for(a: Approach, lo: float, hi: float) -> list[tuple[float, float]]:
+    """Centreline points of the arm between mouth distances ``lo`` and ``hi`` (outward)."""
+    # the segment next to the junction starts at the centre node itself
+    return _slice(_arm_path(a), 0.0 if lo <= 0 else lo + MOUTH_M, hi + MOUTH_M)
+
 
 
 def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[str]]:
@@ -229,30 +438,45 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     if ctl.type == "roundabout":
         nodes.insert(0, ET.Comment(
             f" roundabout (inscribed {ctl.inscribed_diameter_m} m) approximated by a priority node "))
+    lay = _layout(scenario)
     for a in scenario.approaches:
         x, y = _arm_path(a)[-1]
         ET.SubElement(nodes, "node", id=f"n_{a.id}", x=str(x), y=str(y), type="priority")
+        for k, b in enumerate(lay.cuts.get(a.id, []), start=1):
+            px, py = _point_at(_arm_path(a), b + MOUTH_M)
+            ET.SubElement(nodes, "node", id=f"x_{a.id}_{k}", x=str(px), y=str(py), type="priority")
     nod = outdir / "imvt.nod.xml"
     _write(nodes, nod)
 
     # ---- edges ----
     edges = ET.Element("edges")
     for a in scenario.approaches:
-        path = _arm_path(a)
         # SUMO shape attribute only for curved arms; straight arms keep the plain edge
         curved = bool(a.shape)
-        if a.lanes > 0:
-            attrs = {"from": f"n_{a.id}", "to": "C"}
-            if curved:
-                attrs["shape"] = _shape_attr(list(reversed(path)))
-            ET.SubElement(edges, "edge", attrs, id=f"in_{a.id}",
-                          numLanes=str(a.lanes), width=str(a.lane_width_m), speed="13.9", priority="1")
-        if a.exit_lanes > 0:
-            attrs = {"from": "C", "to": f"n_{a.id}"}
-            if curved:
-                attrs["shape"] = _shape_attr(path)
-            ET.SubElement(edges, "edge", attrs, id=f"out_{a.id}",
-                          numLanes=str(a.exit_lanes), width=str(a.lane_width_m), speed="13.9", priority="1")
+        ncut = len(lay.cuts.get(a.id, []))
+
+        def node_at(k: int, a: Approach = a, ncut: int = ncut) -> str:
+            """Node at the far end of segment k (k = 0 is the one next to the junction)."""
+            return f"n_{a.id}" if k == ncut else f"x_{a.id}_{k + 1}"
+
+        for side in ("in", "out"):
+            chain = lay.chains.get((a.id, side))
+            if not chain:
+                continue
+            n = _lane_count(a, side)
+            for g in chain:
+                k = g.k
+                near = "C" if k == 0 else f"x_{a.id}_{k}"
+                far = node_at(k)
+                attrs = {"from": far, "to": near} if side == "in" else {"from": near, "to": far}
+                if curved:
+                    pts = _shape_for(a, g.lo, g.hi)
+                    attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
+                speed = f"{g.speed:.3f}" if g.speed != KERB_SPEED else "13.9"
+                el = ET.SubElement(edges, "edge", attrs, id=g.edge, numLanes=str(n + 1 if g.bay else n),
+                                   width=str(a.lane_width_m), speed=speed, priority="1")
+                for ln in sorted(g.closed):
+                    ET.SubElement(el, "lane", index=str(ln), disallow="all")
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
@@ -289,26 +513,54 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     # ---- routes ----
     rou = outdir / "imvt.rou.xml"
     routes = ET.Element("routes")
-    mix = scenario.vehicle_mix
-    for cls, frac in mix.items():
-        if frac <= 0:
-            continue
+    mix = scenario.vehicle_mix or DEFAULT_VEHICLE_MIX
+    classes = [c for c, f in mix.items() if f > 0]
+    bus_override = _bus_overrides(lay, keep)
+    if bus_override and "bus" not in classes:
+        classes.append("bus")
+    for cls in classes:
         ET.SubElement(routes, "vType", id=cls, **VTYPES[cls])
     for idx, m in enumerate(keep):
         if m.v_veh <= 0:
             continue
         for k, (to_id, share) in enumerate(m.dests):
-            for cls, frac in mix.items():
-                if frac <= 0 or share <= 0:
+            first = lay.chains[(m.from_id, "in")][0].edge
+            last = lay.chains[(to_id, "out")][-1].edge
+            route_stops = (lay.stops.get((m.from_id, "in"), []) + lay.stops.get((to_id, "out"), []))
+            if len(route_stops) > MAX_STOPS_PER_ROUTE:
+                route_stops = route_stops[:MAX_STOPS_PER_ROUTE]
+            for cls in classes:
+                rate = m.v_veh * mix.get(cls, 0.0) * share
+                if cls == "bus" and bus_override:
+                    rate = _override_rate(bus_override, lay, keep, m, to_id, share, rate)
+                if rate <= 0 or share <= 0:
                     continue
-                # one flow per (movement, destination road, class); ids m<idx>d<k>_<class>
-                ET.SubElement(
-                    routes, "flow", {"from": f"in_{m.from_id}", "to": f"out_{to_id}"},
-                    id=f"m{idx}d{k}_{cls}", type=cls,
-                    begin="0", end=str(sim_seconds), vehsPerHour=f"{m.v_veh * frac * share:.6f}",
-                    departLane="best", departSpeed="max",
-                )
+                for suffix, p, chosen in _stop_variants(route_stops, cls):
+                    r = rate * p
+                    if r <= 1e-9:
+                        continue
+                    fl = ET.SubElement(
+                        routes, "flow", {"from": first, "to": last},
+                        id=f"m{idx}d{k}_{cls}{suffix}", type=cls,
+                        begin="0", end=str(sim_seconds), vehsPerHour=f"{r:.6f}",
+                        departLane="best", departSpeed="max",
+                    )
+                    for so in chosen:
+                        dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
+                        st = {"busStop": so.bus_stop_id, "duration": f"{dur:g}"}
+                        if so.parking:
+                            st["parking"] = "true"
+                        ET.SubElement(fl, "stop", st)
     _write(routes, rou)
+
+    # ---- additional (bus stops) ----
+    add = outdir / "imvt.add.xml"
+    additional = ET.Element("additional")
+    for items in lay.stops.values():
+        for so in items:
+            ET.SubElement(additional, "busStop", id=so.bus_stop_id, lane=so.lane_id,
+                          startPos=f"{so.start:.2f}", endPos=f"{so.end:.2f}", friendlyPos="true")
+    _write(additional, add)
 
     # ---- config ----
     net = outdir / "imvt.net.xml"
@@ -317,6 +569,8 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     inp = ET.SubElement(conf, "input")
     ET.SubElement(inp, "net-file", value=net.name)
     ET.SubElement(inp, "route-files", value=rou.name)
+    if any(lay.stops.values()):
+        ET.SubElement(inp, "additional-files", value=add.name)
     tm = ET.SubElement(conf, "time")
     ET.SubElement(tm, "begin", value="0")
     ET.SubElement(tm, "end", value=str(sim_seconds))
@@ -324,7 +578,58 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     ET.SubElement(pr, "lateral-resolution", value=str(LATERAL_RESOLUTION))
     ET.SubElement(conf, "random_number").append(ET.Element("seed", value=str(seed)))
     _write(conf, cfg)
-    return {"nod": nod, "edg": edg, "con": con, "tll": tll, "rou": rou, "net": net, "sumocfg": cfg}
+    return {"nod": nod, "edg": edg, "con": con, "tll": tll, "rou": rou, "add": add, "net": net, "sumocfg": cfg}
+
+
+def _stop_variants(stops: list[_StopObj], cls: str) -> list[tuple[str, float, list[_StopObj]]]:
+    """(flow-id suffix, probability, stops visited) for every subset of the route's stops that ``cls`` makes.
+
+    A vehicle of class ``cls`` stops at each stop independently with probability ``stop_share[cls]``; the
+    non-stopping flow has an empty suffix.
+    """
+    if not stops:
+        return [("", 1.0, [])]
+    probs = [min(1.0, max(0.0, so.obj.stop_share.get(cls, 0.0))) for so in stops]
+    out: list[tuple[str, float, list[_StopObj]]] = []
+    for mask in range(1 << len(stops)):
+        p = 1.0
+        chosen: list[_StopObj] = []
+        for i, so in enumerate(stops):
+            if mask >> i & 1:
+                p *= probs[i]
+                chosen.append(so)
+            else:
+                p *= 1.0 - probs[i]
+        if p > 0:
+            out.append(("" if mask == 0 else f"_s{mask}", p, chosen))
+    return out
+
+
+def _bus_overrides(lay: _Layout, keep: list[analytic._Mov]) -> dict[tuple[str, str], float]:
+    """Explicit ``buses_per_hour`` of bus stops: (road, "in"|"out") -> buses/h (the first stop that sets one)."""
+    out: dict[tuple[str, str], float] = {}
+    for key, items in lay.stops.items():
+        for so in items:
+            if so.obj.buses_per_hour is not None:
+                out[key] = so.obj.buses_per_hour
+                break
+    return out
+
+
+def _override_rate(
+    over: dict[tuple[str, str], float], lay: _Layout, keep: list[analytic._Mov],
+    m: analytic._Mov, to_id: str, share: float, default: float,
+) -> float:
+    """Bus rate of one (movement, destination) flow when a stop on its entry (or exit) road sets buses/h."""
+    unit = m.v_veh * share
+    if (m.from_id, "in") in over:
+        total = sum(x.v_veh for x in keep if x.from_id == m.from_id)
+        return over[(m.from_id, "in")] * unit / total if total > 0 else 0.0
+    if (to_id, "out") in over:
+        total = sum(x.v_veh * sh for x in keep for d, sh in x.dests if d == to_id)
+        return over[(to_id, "out")] * unit / total if total > 0 else 0.0
+    return default
+
 
 
 def _greens(scenario: Scenario) -> list[float]:
@@ -357,6 +662,8 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
     keep, links, warnings = _plan(scenario)
     if not links:
         raise ValueError("scenario has no simulable at-grade movements")
+    lay = _layout(scenario)
+    warnings.extend(lay.warnings)
 
     with tempfile.TemporaryDirectory(prefix="imvt-sumo-") as tmp:
         d = Path(tmp)
@@ -377,16 +684,43 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
         sm = [_find_binary("sumo") or "sumo", "-c", files["sumocfg"].name,
               "--lateral-resolution", str(LATERAL_RESOLUTION), "--seed", str(seed),
               "--end", str(sim_seconds), "--tripinfo-output", tripinfo.name,
-              "--no-step-log", "true", "--no-warnings", "true"]
+              "--stop-output", "stopinfo.xml", "--no-step-log", "true", "--no-warnings", "true"]
         _run(sm, SUMO_TIMEOUT_S, d)
         trips = _parse_tripinfo(tripinfo)
+        stopped = _count_stops(d / "stopinfo.xml")
 
     if ctl.type == "roundabout":
         warnings.append("roundabout approximated by a priority node in SUMO (no circulating ring)")
     elif ctl.type == "uncontrolled":
         warnings.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
     warnings.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
-    return _assemble(scenario, keep, trips, sim_seconds, warnings)
+    res = _assemble(scenario, keep, trips, sim_seconds, warnings)
+    res.notes = _sumo_notes(lay, stopped, sim_seconds)
+    return res
+
+
+def _count_stops(path: Path) -> dict[str, int]:
+    """Completed stops per bus stop id (from SUMO's stop output)."""
+    counts: dict[str, int] = {}
+    if not path.exists():
+        return counts
+    for _ev, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "stopinfo" and el.get("busStop"):
+            counts[el.get("busStop", "")] = counts.get(el.get("busStop", ""), 0) + 1
+        el.clear()
+    return counts
+
+
+def _sumo_notes(lay: _Layout, stopped: dict[str, int], sim_seconds: int) -> list[str]:
+    notes = list(lay.notes)
+    for items in lay.stops.values():
+        for so in items:
+            n = stopped.get(so.bus_stop_id, 0)
+            notes.append(
+                f"Bus stop {so.obj.id} on {so.road}: {n} vehicles stopped in the {sim_seconds} s run "
+                f"(about {n * 3600.0 / sim_seconds:.0f} per hour)"
+            )
+    return notes
 
 
 def _parse_tripinfo(path: Path) -> dict[int, tuple[int, float]]:
@@ -402,7 +736,9 @@ def _parse_tripinfo(path: Path) -> dict[int, tuple[int, float]]:
         except ValueError:
             el.clear()
             continue
-        delay = float(el.get("timeLoss", "0")) + max(0.0, float(el.get("departDelay", "0")))
+        # own dwell at a stop (stopTime) is deliberate, not delay: leave it out, as the analytic engine does
+        loss = max(0.0, float(el.get("timeLoss", "0")) - float(el.get("stopTime", "0")))
+        delay = loss + max(0.0, float(el.get("departDelay", "0")))
         a = acc.setdefault(idx, [0.0, 0.0])
         a[0] += 1
         a[1] += delay

@@ -24,7 +24,16 @@ import httpx
 
 from imvt import __version__
 from imvt.engine.geometry import destination
-from imvt.models import Approach, Control, ControlType, Movement, MovementRef, Scenario, SignalPhase
+from imvt.models import (
+    Approach,
+    Control,
+    ControlType,
+    Movement,
+    MovementRef,
+    Placement,
+    Scenario,
+    SignalPhase,
+)
 
 # Public Overpass instances tried in order. Only well-known, documented public endpoints are listed here; set
 # IMVT_OVERPASS_URL (comma-separated) to use others, e.g. your own server.
@@ -291,6 +300,9 @@ def overpass_query(lat: float, lon: float, radius_m: int = 120) -> str:
         "[out:json][timeout:25];\n"
         "(\n"
         f'  way["highway"~"^({classes})$"](around:{int(radius_m)},{lat:.6f},{lon:.6f});\n'
+        f'  node["highway"="bus_stop"](around:{int(radius_m)},{lat:.6f},{lon:.6f});\n'
+        f'  node["public_transport"="platform"](around:{int(radius_m)},{lat:.6f},{lon:.6f});\n'
+        f'  way["highway"="service"]["bus"="yes"](around:{int(radius_m)},{lat:.6f},{lon:.6f});\n'
         ");\n"
         "(._;>;);\n"
         "out body;"
@@ -1070,7 +1082,139 @@ def extract_junction(osm: dict, lat: float, lon: float) -> Scenario:
     nearest = min(net.candidates, key=lambda n: (dist_to_point(n), n))
     if dist_to_point(nearest) > MAX_SELECT_DISTANCE_M:
         raise LookupError("no junction within 80 m of the point")
-    return _build_junction(net, _grow_cluster(net, nearest))
+    sc = _build_junction(net, _grow_cluster(net, nearest))
+    stops = bus_stops(osm, sc)
+    if stops:
+        sc = sc.model_copy(update={"objects": stops})
+    return sc
+
+
+# --------------------------------------------------------------------------- bus stops
+BUS_STOP_MAX_OFFSET_M = 15.0  # a stop further than this from an arm's centreline is not on that arm
+BUS_BAY_SERVICE_GAP_M = 15.0  # a bus=yes service way this close and parallel to the road marks a bay
+BUS_BAY_PARALLEL_DEG = 25.0
+BUS_STOP_DEDUPE_M = 12.0  # a bus_stop node and its platform node beside each other are one stop
+BUS_STOP_LIMIT = 40
+
+
+def _arm_polyline(a: Approach) -> list[tuple[float, float]]:
+    """Centreline of an arm in local metres from its mouth outwards (joining point first)."""
+    start = (float(a.attach_offset_m[0]), float(a.attach_offset_m[1]))
+    if a.shape:
+        return [start] + [(float(x), float(y)) for x, y in a.shape]
+    b = math.radians(a.bearing_deg)
+    return [start, (start[0] + a.length_m * math.sin(b), start[1] + a.length_m * math.cos(b))]
+
+
+def _project(p: tuple[float, float], pts: list[tuple[float, float]]) -> tuple[float, float, float, tuple[float, float]]:
+    """Nearest point of a polyline to ``p``: (distance, arc length from the first point, lateral, unit tangent).
+
+    ``lateral`` is positive on the left of the polyline's direction of travel *towards* its first point
+    (the junction), which is the entry side in left-hand traffic.
+    """
+    best: tuple[float, float, float, tuple[float, float]] | None = None
+    acc = 0.0
+    for a, b in zip(pts, pts[1:], strict=False):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        seg = math.hypot(dx, dy)
+        if seg < 1e-9:
+            continue
+        t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (seg * seg)))
+        q = (a[0] + dx * t, a[1] + dy * t)
+        dist = math.dist(p, q)
+        if best is None or dist < best[0]:
+            tx, ty = dx / seg, dy / seg  # outward
+            # left of the inbound direction (-t) is (t_y, -t_x)
+            lateral = (p[0] - q[0]) * ty - (p[1] - q[1]) * tx
+            best = (dist, acc + t * seg, lateral, (tx, ty))
+        acc += seg
+    if best is None:
+        return (math.inf, 0.0, 0.0, (0.0, 1.0))
+    return best
+
+
+def bus_stops(osm: dict, sc: Scenario) -> list[Placement]:
+    """``bus_stop`` objects for the OSM bus stops near the junction's arms.
+
+    ``highway=bus_stop`` and ``public_transport=platform`` nodes within 15 m of an arm's centreline and within
+    the arm's length become stops on the nearest arm. The side follows the travel direction: left of the
+    inbound direction (left-hand traffic) is the entry carriageway, the other side the exit. Stops are
+    kerbside unless the node carries a ``bus_bay`` tag or a ``highway=service`` + ``bus=yes`` way runs
+    parallel within 15 m (then ``stop_kind="bay"``). A stop beside another on the same arm and side
+    (within 12 m) is dropped; at most 40 are returned.
+    """
+    if sc.lat is None or sc.lon is None:
+        return []
+    elements = osm.get("elements", []) if isinstance(osm, dict) else []
+    coords = {
+        el["id"]: _local_xy(float(el["lat"]), float(el["lon"]), sc.lat, sc.lon)
+        for el in elements
+        if el.get("type") == "node" and "lat" in el and "lon" in el
+    }
+    service_ways = [
+        [coords[n] for n in el.get("nodes", []) if n in coords]
+        for el in elements
+        if el.get("type") == "way"
+        and (el.get("tags") or {}).get("highway") == "service"
+        and (el.get("tags") or {}).get("bus") == "yes"
+    ]
+    polylines = {a.id: _arm_polyline(a) for a in sc.approaches}
+    found: list[tuple[str, str, float, str, int]] = []
+    for el in sorted((e for e in elements if e.get("type") == "node"), key=lambda e: e["id"]):
+        tags = el.get("tags") or {}
+        if tags.get("highway") != "bus_stop" and tags.get("public_transport") != "platform":
+            continue
+        p = coords[el["id"]]
+        best = None
+        for a in sc.approaches:
+            dist, s, lateral, tan = _project(p, polylines[a.id])
+            if dist > BUS_STOP_MAX_OFFSET_M or s > _polyline_length(polylines[a.id]) + 1e-6:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, a, s, lateral, tan)
+        if best is None:
+            continue
+        _dist, arm, s, lateral, tan = best
+        side = "entry" if lateral > 0 else "exit"
+        if side == "entry" and arm.lanes == 0:
+            side = "exit"
+        elif side == "exit" and arm.exit_lanes == 0:
+            side = "entry"
+        bay = tags.get("bus_bay") not in (None, "no") or any(
+            _parallel_service(p, w, tan) for w in service_ways
+        )
+        found.append((arm.id, side, s, "bay" if bay else "kerbside", el["id"]))
+    out: list[Placement] = []
+    for road, side, s, kind, _nid in sorted(found, key=lambda t: (t[0], t[1], t[2], t[4])):
+        if any(o.road == road and o.side == side and abs(o.s_m - s) < BUS_STOP_DEDUPE_M for o in out):
+            continue
+        out.append(
+            Placement(
+                id=f"bus_stop_{len(out) + 1}", type="bus_stop", road=road, side=side,  # type: ignore[arg-type]
+                s_m=round(min(400.0, max(0.0, s)), 1), stop_kind=kind,  # type: ignore[arg-type]
+            )
+        )
+        if len(out) >= BUS_STOP_LIMIT:
+            break
+    return out
+
+
+def _parallel_service(p: tuple[float, float], way: list[tuple[float, float]], tan: tuple[float, float]) -> bool:
+    """True if a polyline passes within the bay gap of ``p`` running parallel to the road tangent ``tan``."""
+    heading = math.degrees(math.atan2(tan[0], tan[1]))
+    for a, b in zip(way, way[1:], strict=False):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        seg = math.hypot(dx, dy)
+        if seg < 1e-9:
+            continue
+        t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (seg * seg)))
+        if math.hypot(p[0] - (a[0] + dx * t), p[1] - (a[1] + dy * t)) > BUS_BAY_SERVICE_GAP_M:
+            continue
+        bearing = math.degrees(math.atan2(dx, dy))
+        diff = abs(bearing - heading) % 180.0
+        if min(diff, 180.0 - diff) <= BUS_BAY_PARALLEL_DEG:
+            return True
+    return False
 
 
 def list_junctions(

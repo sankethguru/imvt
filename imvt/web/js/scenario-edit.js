@@ -114,6 +114,7 @@ function ensureServed(s) {
 function finish(s) {
   syncMovements(s);
   ensureServed(s);
+  pruneObjects(s);
   return s;
 }
 
@@ -657,4 +658,96 @@ export function createHistory(limit = 50) {
     clear() { past = []; future = []; },
     size: () => past.length,
   };
+}
+
+/* ------------------------------------------------------------------ built objects (Build palette) */
+export const MAX_OBJECTS = 200;
+export const OBJECT_LIMITS = { s_m: [0, 400], length_m: [0, 400], speed_kmh: [5, 60], buses_per_hour: [0, 600], share: [0, 1], dwell_s: [0, 600] };
+const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker"];
+const STOP_CLASSES = ["bus", "auto", "taxi", "car", "two_wheeler"];
+
+export const getObjects = (s) => (s && Array.isArray(s.objects) ? s.objects : []);
+export const getObject = (s, id) => getObjects(s).find((o) => o.id === id) || null;
+const lanesOfSide = (arm, side) => (side === "exit" ? arm.exit_lanes : (arm.exit_only ? 0 : arm.lanes));
+
+/** Drop objects that no longer make sense after a road edit (road deleted, its side lost every lane, a one-way road lost its median); trim barricade lanes. Mutates `s`. */
+export function pruneObjects(s) {
+  if (!Array.isArray(s.objects) || !s.objects.length) return s;
+  const keep = [];
+  for (const o of s.objects) {
+    const arm = armOf(s, o.road);
+    if (!arm) continue;
+    const n = lanesOfSide(arm, o.side === "exit" ? "exit" : "entry");
+    if (o.type !== "median_barrier" && n < 1) continue;
+    if (o.type === "median_barrier" && (lanesOfSide(arm, "entry") < 1 || lanesOfSide(arm, "exit") < 1)) continue;
+    if (o.type === "barricade") {
+      const lanes = (o.lanes || []).filter((i) => i < n);
+      if (n < 2 || !lanes.length) continue;                 // a closure must leave a lane open
+      o.lanes = lanes.length >= n ? lanes.slice(0, n - 1) : lanes;
+    }
+    keep.push(o);
+  }
+  s.objects = keep;
+  return s;
+}
+
+function cleanObject(o) {
+  const c = { ...o };
+  const cl = (v, [lo, hi]) => clamp(Number.isFinite(Number(v)) ? Number(v) : lo, lo, hi);
+  c.s_m = Math.round(cl(c.s_m, OBJECT_LIMITS.s_m) * 10) / 10;
+  c.length_m = Math.round(cl(c.length_m || 0, OBJECT_LIMITS.length_m) * 10) / 10;
+  c.side = c.side === "exit" ? "exit" : "entry";
+  c.lanes = [...new Set((c.lanes || []).map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < 8))].sort((a, b) => a - b);
+  if (c.type === "speed_breaker") c.speed_kmh = Math.round(cl(c.speed_kmh ?? 15, OBJECT_LIMITS.speed_kmh));
+  if (c.type === "bus_stop") {
+    c.stop_kind = c.stop_kind === "bay" ? "bay" : "kerbside";
+    c.buses_per_hour = c.buses_per_hour == null || c.buses_per_hour === "" ? null : Math.round(cl(c.buses_per_hour, OBJECT_LIMITS.buses_per_hour) * 10) / 10;
+    c.stop_share = { ...c.stop_share }; c.dwell_s = { ...c.dwell_s };
+    for (const k of STOP_CLASSES) {
+      if (k in c.stop_share) c.stop_share[k] = Math.round(cl(c.stop_share[k], OBJECT_LIMITS.share) * 1000) / 1000;
+      if (k in c.dwell_s) c.dwell_s[k] = Math.round(cl(c.dwell_s[k], OBJECT_LIMITS.dwell_s));
+    }
+  }
+  return c;
+}
+
+/** Add a built object (`obj` as made by objects.js newObject). Rejected (same scenario back) when the id is taken, the road is unknown or there are too many. */
+export function addObject(scenario, obj) {
+  if (!obj || !OBJECT_TYPES.includes(obj.type) || !armOf(scenario, obj.road)) return scenario;
+  if (getObject(scenario, obj.id) || getObjects(scenario).length >= MAX_OBJECTS || !obj.id || String(obj.id).length > 24) return scenario;
+  const s = cloneScenario(scenario);
+  s.objects = [...getObjects(s), cleanObject(obj)];
+  return s;
+}
+
+/** Patch fields of object `id` (position, length, lanes, speed, stop settings). `patch.stop_share` / `dwell_s` merge per class. */
+export function updateObject(scenario, id, patch) {
+  const cur = getObject(scenario, id);
+  if (!cur) return scenario;
+  const merged = { ...cur, ...patch };
+  if (patch.stop_share) merged.stop_share = { ...cur.stop_share, ...patch.stop_share };
+  if (patch.dwell_s) merged.dwell_s = { ...cur.dwell_s, ...patch.dwell_s };
+  const next = cleanObject(merged);
+  if (JSON.stringify(next) === JSON.stringify(cur)) return scenario;
+  const s = cloneScenario(scenario);
+  s.objects = getObjects(s).map((o) => (o.id === id ? next : o));
+  return s;
+}
+
+/** Move an object along its road (`s_m`, metres from the stop line). */
+export const moveObject = (scenario, id, s_m) => updateObject(scenario, id, { s_m });
+
+export function removeObject(scenario, id) {
+  if (!getObject(scenario, id)) return scenario;
+  const s = cloneScenario(scenario);
+  s.objects = getObjects(s).filter((o) => o.id !== id);
+  return s;
+}
+
+/** Remove every object on road `id` (e.g. when the road is rebuilt). */
+export function clearObjects(scenario, roadId = null) {
+  if (!getObjects(scenario).some((o) => !roadId || o.road === roadId)) return scenario;
+  const s = cloneScenario(scenario);
+  s.objects = getObjects(s).filter((o) => roadId && o.road !== roadId);
+  return s;
 }

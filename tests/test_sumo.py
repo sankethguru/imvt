@@ -13,6 +13,7 @@ from imvt.models import (
     Control,
     Movement,
     MovementRef,
+    Placement,
     Scenario,
     SignalPhase,
 )
@@ -111,7 +112,9 @@ def test_flows_sum_to_volumes(tmp_path):
 def test_vtypes_for_mix(tmp_path):
     f = sumo.build_files(make(), tmp_path)
     vt = {v.get("id"): v for v in root(f["rou"]).findall("vType")}
-    assert set(vt) == {"two_wheeler", "auto", "car", "bus", "truck", "bicycle"}
+    assert set(vt) == {"two_wheeler", "auto", "car", "taxi", "bus", "truck", "bicycle"}
+    assert vt["taxi"].get("vClass") == "passenger" and vt["taxi"].get("length") == "4.3"
+    assert vt["taxi"].get("color") and vt["taxi"].get("color") != vt["car"].get("color")
     assert vt["two_wheeler"].get("vClass") == "motorcycle"
     assert vt["car"].get("vClass") == "passenger"
     assert vt["bus"].get("vClass") == "bus" and vt["truck"].get("vClass") == "truck"
@@ -265,3 +268,190 @@ def test_end_to_end_curved_arm():
     assert res.throughput_vph > 0 and res.avg_delay_s >= 0
     assert {a.approach for a in res.approaches} == {"N", "E", "S", "W"}
     assert not any("shape" in w.lower() for w in res.warnings)
+
+
+# ---------------------------------------------------------------------------
+# built objects (v0.7)
+# ---------------------------------------------------------------------------
+def stop_obj(**kw) -> Placement:
+    return Placement(**{"id": "b1", "type": "bus_stop", "road": "N", "s_m": 40, **kw})
+
+
+def n_delay(res) -> float:
+    return next(a.delay_s for a in res.approaches if a.approach == "N")
+
+
+def mean_n_delay(objects, seeds=(1, 2, 3), vol=450.0, **kw) -> float:
+    vals = []
+    for seed in seeds:
+        sc = make(vol=vol)
+        sc.objects = objects
+        vals.append(n_delay(sumo.evaluate(sc, sim_seconds=900, seed=seed, **kw)))
+    return sum(vals) / len(vals)
+
+
+def test_kerbside_stop_files_and_stopping_flows(tmp_path):
+    sc = make(vol=500.0)
+    sc.objects = [stop_obj(s_m=25, buses_per_hour=40)]
+    f = sumo.build_files(sc, tmp_path)
+    bs = root(f["add"]).findall("busStop")
+    assert len(bs) == 1 and bs[0].get("id") == "bs_b1"
+    assert bs[0].get("lane") == "in_N_1"  # kerbside = left-most lane (left-hand traffic)
+    assert float(bs[0].get("endPos")) == -25.0  # 25 m before the end of the lane (the junction mouth)
+    assert root(f["sumocfg"]).find("input/additional-files") is not None
+    flows = root(f["rou"]).findall("flow")
+    from_n = [x for x in flows if x.get("from") == "in_N"]
+    stopping = [x for x in from_n if x.find("stop") is not None]
+    assert stopping and all(x.find("stop").get("busStop") == "bs_b1" for x in stopping)
+    assert all(x.find("stop") is None for x in flows if x.get("from") != "in_N")
+
+    def rate(cls, stops):
+        return sum(
+            float(x.get("vehsPerHour")) for x in from_n
+            if x.get("type") == cls and (x.find("stop") is not None) == stops
+        )
+
+    # buses: 40 explicit buses/h, share 1.0 -> all stop, dwell 30 s, none run past
+    assert rate("bus", True) == pytest.approx(40.0) and rate("bus", False) == pytest.approx(0.0)
+    assert {x.find("stop").get("duration") for x in stopping if x.get("type") == "bus"} == {"30"}
+    # cars: 500 veh/h x 0.21 = 105 car/h; 5% stop, dwell 20 s
+    assert rate("car", True) == pytest.approx(105 * 0.05) and rate("car", False) == pytest.approx(105 * 0.95)
+    # the same vehicles in total, stopping or not
+    assert rate("car", True) + rate("car", False) == pytest.approx(105.0)
+
+
+def test_bay_stop_widens_road_and_uses_extra_lane(tmp_path):
+    sc = make()
+    sc.objects = [stop_obj(s_m=40, stop_kind="bay")]
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
+    wide = [e for e in edges.values() if e.get("id").startswith("in_N") and e.get("numLanes") == "3"]
+    assert len(wide) == 1
+    bs = root(f["add"]).find("busStop")
+    assert bs.get("lane") == f"{wide[0].get('id')}_2"  # the extra kerbside lane
+    # flows start on the far segment and end on the centre edge's exit
+    flows = [x for x in root(f["rou"]).findall("flow") if x.get("from").startswith("in_N")]
+    assert {x.get("from") for x in flows} == {"in_N_u2"}
+    assert edges["in_N"].get("numLanes") == "2"
+
+
+def test_lane_closure_splits_the_edge_and_disallows_lanes(tmp_path):
+    sc = make()
+    sc.objects = [Placement(id="c1", type="barricade", road="N", s_m=30, length_m=60, lanes=[0])]
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
+    assert {"in_N", "in_N_u1", "in_N_u2", "out_N", "out_N_u1", "out_N_u2"} <= set(edges)
+    closed = [e for e in edges.values() if e.find("lane") is not None]
+    assert [e.get("id") for e in closed] == ["in_N_u1"]  # only the entry segment 30-90 m out
+    lane = closed[0].find("lane")
+    assert lane.get("disallow") == "all" and lane.get("index") == "1"  # kerbside = SUMO lane n - 1
+    nodes = {n.get("id"): n for n in root(f["nod"]).findall("node")}
+    assert float(nodes["x_N_1"].get("y")) == pytest.approx(30 + sumo.MOUTH_M)
+    assert float(nodes["x_N_2"].get("y")) == pytest.approx(90 + sumo.MOUTH_M)
+    # flows run over the whole chain
+    fl = {(x.get("from"), x.get("to")) for x in root(f["rou"]).findall("flow") if x.get("from").startswith("in_N")}
+    assert {a for a, _ in fl} == {"in_N_u2"}
+
+
+def test_speed_breaker_is_an_edge_segment_speed(tmp_path):
+    sc = make()
+    sc.objects = [Placement(id="s1", type="speed_breaker", road="N", s_m=40, speed_kmh=18)]
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
+    slow = [e for e in edges.values() if float(e.get("speed")) < 13.0]
+    assert [e.get("id") for e in slow] == ["in_N_u1"] and float(slow[0].get("speed")) == pytest.approx(5.0)
+    nodes = {n.get("id"): n for n in root(f["nod"]).findall("node")}
+    assert float(nodes["x_N_2"].get("y")) - float(nodes["x_N_1"].get("y")) == pytest.approx(20.0)  # +-10 m
+
+
+def test_median_barrier_removes_connections(tmp_path):
+    sc = make()
+    sc.objects = [Placement(id="m1", type="median_barrier", road="N", s_m=30, length_m=50)]
+    f = sumo.build_files(sc, tmp_path)
+    pairs = {(c.get("from"), c.get("to")) for c in root(f["con"]).findall("connection")}
+    assert ("in_N", "out_W") not in pairs  # N right-turn
+    assert ("in_E", "out_N") not in pairs  # E right-turn into N, across the median
+    assert {("in_N", "out_S"), ("in_N", "out_E"), ("in_S", "out_N"), ("in_W", "out_S")} <= pairs
+    fp = {(x.get("from"), x.get("to")) for x in root(f["rou"]).findall("flow")}
+    assert ("in_N", "out_W") not in fp and ("in_E", "out_N") not in fp
+
+
+def test_kerb_railing_changes_nothing(tmp_path):
+    base = sumo.build_files(make(), tmp_path / "a")
+    sc = make()
+    sc.objects = [Placement(id="k1", type="kerb_railing", road="N", s_m=20, length_m=30)]
+    with_obj = sumo.build_files(sc, tmp_path / "b")
+    for key in ("edg", "con", "rou", "nod"):
+        assert base[key].read_text() == with_obj[key].read_text()
+
+
+def test_curved_arm_with_closure_slices_the_shape(tmp_path):
+    sc = make()
+    sc.approaches[0].shape = list(CURVED_N)
+    sc.objects = [Placement(id="c1", type="barricade", road="N", s_m=60, length_m=30, lanes=[0])]
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
+    assert all(edges[k].get("shape") for k in ("in_N", "in_N_u1", "in_N_u2"))
+    # the pieces join end to end
+    first = edges["in_N_u2"].get("shape").split()
+    mid = edges["in_N_u1"].get("shape").split()
+    assert first[-1] == mid[0]
+
+
+@needs_sumo
+def test_e2e_kerbside_stop_stops_vehicles_and_adds_delay():
+    base = mean_n_delay([])
+    stop = [stop_obj(buses_per_hour=60)]
+    kerb = mean_n_delay(stop)
+    assert kerb > base + 5
+    sc = make(vol=450.0)
+    sc.objects = stop
+    res = sumo.evaluate(sc, sim_seconds=900, seed=1)
+    note = next(n for n in res.notes if n.startswith("Bus stop b1 on N:"))
+    stopped = int(note.split(":")[1].split()[0])
+    # 60 buses/h + about 7 other stopping vehicles/h: roughly 15 buses plus a handful in 900 s
+    assert 15 <= stopped <= 40
+    assert any("Kerbside bus stop on N (40 m from the stop line)" in n for n in res.notes)
+
+
+@needs_sumo
+def test_e2e_bay_blocks_less_than_kerbside_but_not_nothing():
+    base = mean_n_delay([])
+    kerb = mean_n_delay([stop_obj(buses_per_hour=60)])
+    bay = mean_n_delay([stop_obj(buses_per_hour=60, stop_kind="bay")])
+    assert base + 3 < bay < kerb
+
+
+@needs_sumo
+def test_e2e_lane_closure_on_split_segment_adds_delay():
+    base = mean_n_delay([])
+    closed = mean_n_delay([Placement(id="c1", type="barricade", road="N", s_m=30, length_m=60, lanes=[0])])
+    assert closed > base + 5
+
+
+@needs_sumo
+def test_e2e_speed_breaker_adds_delay():
+    base = mean_n_delay([])
+    slow = mean_n_delay([Placement(id="s1", type="speed_breaker", road="N", s_m=40, speed_kmh=15)])
+    assert slow > base + 3
+
+
+@needs_sumo
+def test_e2e_median_barrier_bans_turns():
+    sc = make(vol=300.0)
+    sc.objects = [Placement(id="m1", type="median_barrier", road="N", s_m=30, length_m=50)]
+    res = sumo.evaluate(sc, sim_seconds=600, seed=1)
+    turns = {(m.from_approach, m.turn) for m in res.movements}
+    assert ("N", "right") not in turns and ("E", "right") not in turns
+    assert sum("blocked by median barrier" in w for w in res.warnings) == 2
+    assert any("Median barrier on N" in n for n in res.notes)
+    assert res.throughput_vph > 0
+
+
+@needs_sumo
+def test_e2e_exit_side_stop_and_taxi_flows_run():
+    sc = make(vol=300.0)
+    sc.objects = [stop_obj(road="S", side="exit", s_m=30)]
+    res = sumo.evaluate(sc, sim_seconds=600, seed=2)
+    assert res.engine == "sumo" and res.throughput_vph > 0
+    assert any(n.startswith("Bus stop b1 on S:") for n in res.notes)

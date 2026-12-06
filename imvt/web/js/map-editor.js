@@ -6,6 +6,7 @@ import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint } from "./geo.js";
 import * as E from "./scenario-edit.js";
 import { cloneScenario, compassLabel } from "./logic.js";
+import { createBuildTool } from "./build.js";
 
 const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 export const ESRI_ATTRIBUTION = "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community";
@@ -65,6 +66,7 @@ const ICONS = {
   close: ["M6 6l12 12", "M18 6L6 18"],
   rotate: ["M20 12a8 8 0 11-2.6-5.9", "M20 4v5h-5"],
   caret: ["M7 10l5 5 5-5"],
+  build: ["M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"],
 };
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -97,6 +99,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const joinMarkers = new Map();
   let centreMarker = null, ringMarker = null, ringCircle = null;
   let ghost = null;
+  let build = null;            // Build palette (build.js), created below
 
   const paneStyle = (name, z, events) => { const p = map.getPane(name) || map.createPane(name); p.style.zIndex = z; p.style.pointerEvents = events; return p; };
   paneStyle("imvt-roads", 385, "none");
@@ -146,7 +149,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   function render() {
     const s = scenario();
     gRoads.clearLayers(); gSel.clearLayers(); gHit.clearLayers();
-    if (!s || !s.approaches || !visible) { clearHandles(); geom = null; return; }
+    if (!s || !s.approaches || !visible) { clearHandles(); geom = null; if (build) build.refresh(); return; }
     if (selected && !s.approaches.some((a) => a.id === selected)) { selected = null; if (opts.onSelect) opts.onSelect(null, null); hideCard(); updateHint(); }
     const o = origin();
     geom = buildGeometry(s);
@@ -222,6 +225,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     }
     if (rb) gRoads.addLayer(L.circle(ll(o, [0, 0]), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, radius: rb.rInner, color: "#d7eccf", weight: 1.2, fillColor: "#7fb87a", fillOpacity: 0.95 }));
     placeHandles();
+    if (build) build.refresh();
   }
 
   /* ---------- handles ---------- */
@@ -240,7 +244,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       clearHandles();
       handleKey = key;
       for (const a of geom.arms) {
-        if (tool === "move" || tool === "rotate") continue;
+        if (tool === "move" || tool === "rotate" || tool === "build") continue;
         const isSel = a.id === selected;
         const m = L.marker([0, 0], {
           draggable: isSel && tool === "select", keyboard: false, autoPan: false, zIndexOffset: isSel ? 1000 : 0,
@@ -548,6 +552,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
   function select(id) {
     if (id === selected) { return; }
+    if (id && build) build.clearSelection();
     selected = id || null;
     customMedian = false; confirmDelete = false; activeHandle = null;
     handleKey = "";
@@ -558,8 +563,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
 
   /* ---------- tools ---------- */
   function setTool(t) {
-    if (!["select", "add", "move", "rotate"].includes(t)) return;
+    if (!["select", "add", "move", "rotate", "build"].includes(t)) return;
     tool = t; handleKey = ""; activeHandle = null;
+    if (build) build.onToolChange(t);
+    if (toolbarEl.classList.contains("ime-fab")) { toolbarEl.classList.remove("ime-open"); fabBtn.setAttribute("aria-expanded", "false"); }   // phones: collapse the tool bar once a tool is picked
     container.classList.toggle("ime-tool-add", t === "add");
     container.classList.toggle("ime-tool-move", t === "move" || t === "rotate");
     hitPane.style.pointerEvents = t === "select" ? "auto" : "none";
@@ -568,7 +575,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     render(); updateToolbar(); updateHint();
   }
   function updateHint() {
-    hint.textContent = tool === "add" ? "Click or tap on the map where the new road should point (Esc to cancel)" : tool === "move" ? "Drag the centre handle to move the junction; orange dots move where each road joins" : tool === "rotate" ? "Drag the dot on the ring to rotate the whole junction" : (selected ? "" : "Tap a road to edit it");
+    hint.textContent = tool === "build" ? "" : tool === "add" ? "Click or tap on the map where the new road should point (Esc to cancel)" : tool === "move" ? "Drag the centre handle to move the junction; orange dots move where each road joins" : tool === "rotate" ? "Drag the dot on the ring to rotate the whole junction" : (selected ? "" : "Tap a road to edit it");
     hint.hidden = !hint.textContent || !visible;
   }
 
@@ -651,11 +658,13 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     controlPop.hidden = !open; controlBtn.setAttribute("aria-expanded", String(open));
   }
   const toolbarEl = h("div", { class: `ime-toolbar${rail ? " ime-rail" : ""}`, role: "toolbar", "aria-label": "Road editor", "aria-orientation": rail ? "vertical" : "horizontal" },
-    rail ? null : fabBtn,
+    fabBtn,
     mkBtn("select", ICONS.select, "Select", "Select and edit roads", () => setTool("select")),
     mkBtn("add", ICONS.add, "Add road", "Add a road: click the map where it should point", () => setTool(tool === "add" ? "select" : "add")),
     mkBtn("move", ICONS.move, "Move", "Move the junction centre or a road's joining point", () => setTool(tool === "move" ? "select" : "move")),
     mkBtn("rotate", ICONS.rotate, "Rotate", "Rotate the whole junction", () => setTool(tool === "rotate" ? "select" : "rotate")),
+    h("span", { class: "ime-sep" }),
+    mkBtn("build", ICONS.build, "Build", "Build: bus stops, barriers and speed breakers", () => setTool(tool === "build" ? "select" : "build")),
     h("span", { class: "ime-sep" }),
     ...controlGroup(),
     h("span", { class: "ime-sep" }),
@@ -668,7 +677,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   toolbarCtl.addTo(map);
   function updateToolbar() {
     const s = scenario();
-    for (const k of ["select", "add", "move", "rotate"]) { btns[k].classList.toggle("active", tool === k); btns[k].setAttribute("aria-pressed", String(tool === k)); }
+    for (const k of ["select", "add", "move", "rotate", "build"]) { btns[k].classList.toggle("active", tool === k); btns[k].setAttribute("aria-pressed", String(tool === k)); }
     const type = s?.control?.type;
     for (const k of ["signal", "roundabout", "uncontrolled"]) { btns[k].classList.toggle("active", type === k); btns[k].setAttribute(rail ? "aria-checked" : "aria-pressed", String(type === k)); }
     if (rail && controlBtn) {
@@ -848,6 +857,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const t = e.target;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
     if (!(container.matches(":hover") || container.contains(document.activeElement))) return;
+    if (build && build.onKey(e)) { e.preventDefault(); return; }
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
@@ -880,6 +890,12 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     return true;
   }
 
+  build = createBuildTool({
+    L, map, container, cardParent: opts.cardParent,
+    getScenario: scenario, getGeometry: () => geom, getOrigin: origin,
+    commit: (next, msg) => commit(next, msg), toast, getTool: () => tool, requestTool: (t) => setTool(t),
+    deselectRoad: () => select(null), onObjectSelect: (id) => { if (opts.onObjectSelect) opts.onObjectSelect(id); updateHint(); },
+  });
   layoutCard();
   setTool("select");
   render();
@@ -892,9 +908,11 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     refresh() { render(); syncCard(); updateToolbar(); },
     /** Forget undo history (call when a different junction is loaded). */
     resetHistory() { history.clear(); updateToolbar(); },
-    setVisible(v) { visible = !!v; toolbarEl.style.display = v ? "" : "none"; if (!v) hideCard(); render(); if (v && selected) buildCard(); updateHint(); },
+    setVisible(v) { visible = !!v; toolbarEl.style.display = v ? "" : "none"; if (!v) { hideCard(); if (tool === "build") setTool("select"); if (build) build.clearSelection(); } render(); if (v && selected) buildCard(); updateHint(); },
     toolbarEl, cardEl,
+    get build() { return build; },
     destroy() {
+      if (build) build.destroy();
       document.removeEventListener("keydown", onKey);
       map.off("click", onMapClick); map.off("mousemove", onMapMove); map.off("move zoom resize", placeMenu); menuEl.remove();
       for (const g of [gRoads, gSel, gHit, gHandles]) map.removeLayer(g);

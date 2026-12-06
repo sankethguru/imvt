@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 
 from imvt.engine import geometry
 from imvt.models import (
+    DEFAULT_VEHICLE_MIX,
     Approach,
     ApproachResult,
+    Movement,
     MovementResult,
     Results,
     Scenario,
@@ -56,6 +58,18 @@ LOS_SIGNAL = (10.0, 20.0, 35.0, 55.0, 80.0)
 LOS_UNSIG = (10.0, 15.0, 25.0, 35.0, 50.0)
 # Queue storage per PCU (m), Little's law approximation.
 QUEUE_M_PER_VEH = 6.0
+# --- built objects (v0.7) ---
+# HCM 2000 / HCM 6 bus-blockage: f_bb = (N - 14.4 N_B / 3600) / N, N_B stops per hour (capped at 250), f_bb >= 0.05.
+OBJECT_NEAR_M = 75.0  # a stop this close to the stop line affects the lane group
+BUS_CLEAR_S = 14.4
+BUS_MAX_PER_H = 250.0
+BB_MIN = 0.05
+BAY_FRICTION = 0.02  # merge friction of a bay: capacity x (1 - 0.02)
+CLOSURE_NEAR_M = 60.0  # a closure overlapping the 60 m before the stop line removes lanes at the stop line
+CLOSURE_LANE_CAP = 1900.0  # PCU/h per open lane through an upstream bottleneck
+BREAKER_LENGTH_M = 20.0
+BREAKER_PENALTY_S = 2.0  # deceleration + acceleration
+FREE_SPEED_MS = 50.0 / 3.6  # free-flow speed (matches the SUMO arm speed 13.9 m/s)
 # JSON-safe caps.
 VC_CAP = 9.99
 DELAY_CAP_S = 3600.0
@@ -101,6 +115,8 @@ class _Mov:
     f_turn: float
     sat: float
     lane_share: float = 0.0
+    f_obj: float = 1.0  # capacity factor from built objects (bus stops, exit closures)
+    extra_delay: float = 0.0  # s/veh added by speed breakers
     c: float = 0.0
     x: float = 0.0
     delay: float = 0.0
@@ -115,10 +131,15 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
     appr = {a.id: a for a in scenario.approaches}
     movs: list[_Mov] = []
     warnings: list[str] = []
+    barrier_roads = {o.road for o in scenario.objects if o.type == "median_barrier"}
     for m in scenario.movements:
         if not m.allowed:
             continue
         dests = geometry.destinations(scenario, m.from_approach, m.turn)
+        if barrier_roads and dests:
+            dests = _apply_median_barriers(m, dests, barrier_roads, warnings)
+            if not dests:
+                continue
         dest = dests[0][0] if dests else None
         if dest is None:
             warnings.append(f"movement {m.from_approach}:{m.turn} has no destination arm; skipped")
@@ -144,7 +165,12 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
                 dests=dests,
             )
         )
-    # lane sharing among at-grade movements of each approach
+    _share_lanes(movs)
+    return movs, warnings
+
+
+def _share_lanes(movs: list[_Mov]) -> None:
+    """Lane sharing among the at-grade movements of each approach (uses ``mv.approach.lanes``)."""
     groups: dict[str, list[_Mov]] = {}
     for mv in movs:
         if mv.kind == "main":
@@ -155,7 +181,40 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
         for i in items:
             # zero-volume movements get an equal share purely for informational capacity
             i.lane_share = lanes * (i.v_pcu / total) if total > 0 else lanes / len(items)
-    return movs, warnings
+
+
+def _apply_median_barriers(
+    m: Movement, dests: list[tuple[str, float]], roads: set[str], warnings: list[str]
+) -> list[tuple[str, float]]:
+    """Drop the destinations a median barrier blocks: right turns and U-turns from a barrier road,
+    and right turns into one (across the median). Returns the remaining shares (renormalised)."""
+    name = f"{m.from_approach}:{m.turn}"
+    if m.turn in ("right", "u_turn") and m.from_approach in roads:
+        warnings.append(f"movement {name} blocked by median barrier on {m.from_approach}")
+        return []
+    if m.turn != "right":
+        return dests
+    kept = [(d, sh) for d, sh in dests if d not in roads]
+    if len(kept) == len(dests):
+        return dests
+    blocked = sorted({d for d, _ in dests if d in roads})
+    if not kept:
+        warnings.append(f"movement {name} blocked by median barrier on {', '.join(blocked)}")
+        return []
+    warnings.append(
+        f"movement {name} partly blocked by median barrier on {', '.join(blocked)}; its traffic uses the other roads"
+    )
+    total = sum(sh for _, sh in kept)
+    return [(d, sh / total) for d, sh in kept]
+
+
+def ban_notes(scenario: Scenario) -> list[str]:
+    """Plain sentences for median barriers (the bans themselves are applied in ``_build``)."""
+    return [
+        f"Median barrier on {o.road} blocks right turns and U-turns from {o.road} and right turns into {o.road}"
+        for o in scenario.objects
+        if o.type == "median_barrier"
+    ]
 
 
 def _approach_totals(movs: list[_Mov]) -> dict[str, float]:
@@ -230,10 +289,180 @@ def webster_timing(scenario: Scenario) -> SignalTiming:
     if scenario.control.type != "signal":
         raise ValueError("webster_timing requires signal control")
     movs, warnings = _build(scenario)
+    _apply_objects(scenario, movs, warnings)
     _, greens = _webster(scenario, movs, warnings)
     ctl = scenario.control
     cycle = sum(g + ctl.amber_s + ctl.all_red_s for g in greens)
     return SignalTiming(cycle_s=cycle, greens_s=greens)
+
+
+# --------------------------------------------------------------------------
+# built objects
+# --------------------------------------------------------------------------
+def bus_blockage_factor(lanes: int, stops_per_h: float) -> float:
+    """HCM bus-blockage factor f_bb = (N - 14.4 N_B / 3600) / N (N_B capped at 250/h, f_bb >= 0.05)."""
+    n = max(1, lanes)
+    n_b = min(max(0.0, stops_per_h), BUS_MAX_PER_H)
+    return max(BB_MIN, (n - BUS_CLEAR_S * n_b / 3600.0) / n)
+
+
+def stopping_per_hour(scenario: Scenario, obj, vol_veh: float) -> float:
+    """Vehicles per hour that stop at a bus stop: sum over classes of (class flow x stop share).
+
+    The bus flow is ``obj.buses_per_hour`` when set, otherwise the share of buses in the road's volume.
+    """
+    mix = scenario.vehicle_mix or DEFAULT_VEHICLE_MIX
+    total = 0.0
+    for cls, share in obj.stop_share.items():
+        rate = obj.buses_per_hour if (cls == "bus" and obj.buses_per_hour is not None) else vol_veh * mix.get(cls, 0.0)
+        total += rate * share
+    return total
+
+
+def breaker_delay_s(speed_kmh: float) -> float:
+    """Delay of one vehicle over a speed breaker: L/v_breaker - L/v_free plus a 2 s decel/accel penalty."""
+    v_b = speed_kmh / 3.6
+    if v_b >= FREE_SPEED_MS:
+        return 0.0
+    return BREAKER_LENGTH_M / v_b - BREAKER_LENGTH_M / FREE_SPEED_MS + BREAKER_PENALTY_S
+
+
+def _share_into(mv: _Mov, road: str) -> float:
+    return sum(sh for d, sh in mv.dests if d == road)
+
+
+def _apply_objects(scenario: Scenario, movs: list[_Mov], warnings: list[str]) -> list[str]:
+    """Apply bus stops, barricades and speed breakers to the built movements; return plain-language notes."""
+    notes: list[str] = []
+    appr = {a.id: a for a in scenario.approaches}
+    objs = scenario.objects
+    # ---- lane closures ----
+    near: dict[str, set[int]] = {}
+    far: dict[str, list[tuple[object, set[int]]]] = {}
+    exit_closed: dict[str, set[int]] = {}
+    for o in objs:
+        if o.type != "barricade":
+            continue
+        a = appr[o.road]
+        n = a.lanes if o.side == "entry" else a.exit_lanes
+        closed = {i for i in (o.lanes or [0]) if 0 <= i < n}
+        if not closed:
+            continue
+        if o.side == "entry":
+            if o.s_m < CLOSURE_NEAR_M:
+                near.setdefault(o.road, set()).update(closed)
+            else:
+                far.setdefault(o.road, []).append((o, closed))
+        elif o.s_m < CLOSURE_NEAR_M:
+            exit_closed.setdefault(o.road, set()).update(closed)
+    for road, closed in near.items():
+        a = appr[road]
+        eff = max(0, a.lanes - len(closed))
+        for mv in movs:
+            if mv.from_id == road:
+                mv.approach = a.model_copy(update={"lanes": eff})
+        notes.append(
+            f"Barricade on {road} closes {len(closed)} of {a.lanes} lanes within {CLOSURE_NEAR_M:.0f} m of the "
+            f"stop line, leaving {eff} entry lane{'s' if eff != 1 else ''}"
+        )
+        if eff == 0:
+            warnings.append(f"barricade on {road} closes every entry lane")
+    if near:
+        _share_lanes(movs)
+    for road, closed in exit_closed.items():
+        a = appr[road]
+        f = (a.exit_lanes - len(closed)) / a.exit_lanes
+        for mv in movs:
+            sh = _share_into(mv, road)
+            if sh > 0 and mv.kind != "gs":
+                fm = 1.0 - sh * (1.0 - f)
+                mv.sat *= fm
+                mv.f_obj *= fm
+        notes.append(
+            f"Barricade on exit {road} closes {len(closed)} of {a.exit_lanes} lanes near the junction and cuts "
+            f"the capacity of movements into {road} by {round((1 - f) * 100)}%"
+        )
+    for road, items in far.items():
+        a = appr[road]
+        closed_all = near.get(road, set()) | set().union(*(c for _, c in items))
+        open_lanes = max(0, a.lanes - len(closed_all))
+        cap = open_lanes * CLOSURE_LANE_CAP
+        mvs = [m for m in movs if m.from_id == road and m.kind != "gs"]
+        demand = sum(m.v_pcu for m in mvs)
+        o0 = items[0][0]
+        if demand > cap:
+            k = cap / demand if demand > 0 else 0.0
+            for m in mvs:
+                m.v_veh *= k
+                m.v_pcu *= k
+            warnings.append(
+                f"bottleneck: barricade on {road} ({o0.s_m:.0f} m upstream) leaves {open_lanes} lane(s) "  # type: ignore[attr-defined]
+                f"= {cap:.0f} PCU/h but demand is {demand:.0f} PCU/h; throughput capped to {cap:.0f} PCU/h"
+            )
+            notes.append(
+                f"Barricade on {road} ({o0.s_m:.0f} m upstream) is a bottleneck: it passes {cap:.0f} of "  # type: ignore[attr-defined]
+                f"{demand:.0f} PCU/h, so the flow reaching the junction is capped"
+            )
+        else:
+            notes.append(
+                f"Barricade on {road} ({o0.s_m:.0f} m upstream) leaves {open_lanes} lane(s) "  # type: ignore[attr-defined]
+                f"({cap:.0f} PCU/h), enough for the {demand:.0f} PCU/h demand"
+            )
+    # ---- bus stops ----
+    for o in objs:
+        if o.type != "bus_stop":
+            continue
+        a = appr[o.road]
+        kind = "Kerbside bus stop" if o.stop_kind == "kerbside" else "Bus bay"
+        if o.s_m > OBJECT_NEAR_M:
+            notes.append(
+                f"{kind} on {o.road} ({o.s_m:.0f} m out) is more than {OBJECT_NEAR_M:.0f} m from the stop line: "
+                "no capacity effect"
+            )
+            continue
+        if o.side == "entry":
+            mvs = [m for m in movs if m.from_id == o.road and m.kind == "main"]
+            if not mvs:
+                continue
+            n_lanes = mvs[0].approach.lanes
+            vol = sum(m.v_veh for m in movs if m.from_id == o.road and m.kind != "gs")
+            weights = {id(m): 1.0 for m in mvs}
+        else:
+            n_lanes = max(0, a.exit_lanes - len(exit_closed.get(o.road, ())))
+            vol = sum(m.v_veh * _share_into(m, o.road) for m in movs if m.kind != "gs")
+            weights = {id(m): _share_into(m, o.road) for m in movs if m.kind == "main"}
+        if o.stop_kind == "kerbside":
+            f = bus_blockage_factor(n_lanes, stopping_per_hour(scenario, o, vol))
+        else:
+            f = 1.0 - BAY_FRICTION
+        for m in movs:
+            w = weights.get(id(m), 0.0)
+            if w > 0:
+                fm = 1.0 - w * (1.0 - f)
+                m.sat *= fm
+                m.f_obj *= fm
+        pct = round((1.0 - f) * 100)
+        if o.side == "entry":
+            where = f"{o.s_m:.0f} m from the stop line"
+            what = f"{o.road}'s capacity"
+        else:
+            where = f"{o.s_m:.0f} m past the junction"
+            what = f"the capacity of movements into {o.road}"
+        verb = "reduces" if o.stop_kind == "kerbside" else "adds merge friction that reduces"
+        notes.append(f"{kind} on {o.road} ({where}) {verb} {what} by {pct}%")
+    # ---- speed breakers ----
+    for o in objs:
+        if o.type != "speed_breaker":
+            continue
+        d = breaker_delay_s(o.speed_kmh)
+        for m in movs:
+            if o.side == "entry":
+                w = 1.0 if m.from_id == o.road else 0.0
+            else:
+                w = _share_into(m, o.road)
+            m.extra_delay += d * w
+        notes.append(f"Speed breaker on {o.road} ({o.speed_kmh:.0f} km/h) adds about {d:.1f} s of delay per vehicle")
+    return notes
 
 
 # --------------------------------------------------------------------------
@@ -243,6 +472,7 @@ def evaluate(scenario: Scenario) -> Results:
     ctl = scenario.control
     t_h = scenario.analysis_period_h
     movs, warnings = _build(scenario)
+    notes = ban_notes(scenario) + _apply_objects(scenario, movs, warnings)
     totals = _approach_totals(movs)
     table = LOS_SIGNAL if ctl.type == "signal" else LOS_UNSIG
     timing: SignalTiming | None = None
@@ -315,6 +545,7 @@ def evaluate(scenario: Scenario) -> Results:
                 cap = RB_ONE_LANE[0] * math.exp(-RB_ONE_LANE[1] * v_c)
             else:
                 cap = sum(a * math.exp(-b * v_c) for a, b in RB_TWO_LANE)
+            cap *= mv.f_obj
             mv.extra.update(app_cap=cap, entry_lanes=n, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
     else:  # uncontrolled
@@ -323,7 +554,7 @@ def evaluate(scenario: Scenario) -> Results:
         )
         for mv in main:
             v_c = UNC_CONFLICT_FRACTION * sum(o.v_pcu for o in main if o.from_id != mv.from_id)
-            cap = UNC_BASE * math.exp(-UNC_B * v_c) * mv.approach.lanes
+            cap = UNC_BASE * math.exp(-UNC_B * v_c) * mv.approach.lanes * mv.f_obj
             mv.extra.update(app_cap=cap, entry_lanes=mv.approach.lanes, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
 
@@ -334,7 +565,7 @@ def evaluate(scenario: Scenario) -> Results:
         if mv.v_veh <= 0:
             mv.x, mv.delay, mv.los = 0.0, 0.0, "A"
         vc = _finite(mv.x, VC_CAP)
-        delay = _finite(mv.delay, DELAY_CAP_S)
+        delay = _finite(mv.delay + (mv.extra_delay if mv.v_veh > 0 else 0.0), DELAY_CAP_S)
         if mv.kind == "main" and mv.c <= 1e-9 and mv.v_veh > 0:
             vc, delay = VC_CAP, DELAY_CAP_S
             warnings.append(f"movement {mv.from_id}:{mv.turn} has no capacity (no lanes or green)")
@@ -405,6 +636,7 @@ def evaluate(scenario: Scenario) -> Results:
         los=_los(avg_delay, 0.0, table),
         signal_timing=timing,
         warnings=warnings,
+        notes=notes,
     )
 
 

@@ -230,7 +230,8 @@ button.danger { color: var(--bad); }
 
 /* ---- header ---- */
 .app-header { display: flex; align-items: center; gap: 16px; padding: 0 20px; min-height: 64px; background: #0F3D4C; color: #fff; flex-wrap: nowrap; }
-.app-header .brand { display: flex; align-items: center; gap: 10px; width: 250px; flex: none; }
+.app-header .brand { display: flex; align-items: center; gap: 10px; flex: none; }
+.app-header .titles p { white-space: nowrap; }
 .app-header .logo { border-radius: 8px; }
 .app-header h1 { margin: 0; font-size: 18px; letter-spacing: 1px; line-height: 1.1; font-weight: 700; }
 .app-header p { margin: 0; font-size: 11px; opacity: .75; line-height: 1.2; }
@@ -365,22 +366,22 @@ button.danger { color: var(--bad); }
 /* ---- docked road panel ---- */
 /* collapsed (0 px) until a road is selected, then slides in; a ResizeObserver on the maps re-measures Leaflet afterwards */
 .road-dock { flex: none; width: 0; border-left: 0 solid var(--border); background: var(--panel); padding: 18px 0; overflow: hidden; max-height: var(--map-h); display: flex; flex-direction: column; transition: width .22s ease, padding .22s ease; }
-.road-dock:has(.ime-card:not([hidden])) { width: 340px; border-left-width: 1px; padding: 18px; overflow: auto; }
+.road-dock:has(.ime-card:not([hidden])), .road-dock:has(.imb-card:not([hidden])) { width: 340px; border-left-width: 1px; padding: 18px; overflow: auto; }
 .dock-empty { display: none; }
-.road-dock .ime-card { min-width: 304px; }
+.road-dock .ime-card, .road-dock .imb-card { min-width: 304px; }
 @media (prefers-reduced-motion: reduce) { .road-dock { transition: none; } }
 /* G2's "Tap a road to edit it" hint: a small chip in the map's lower-left corner, clear of the sim pill */
 .map-wrap .ime-hint { top: auto; bottom: 52px; left: 14px; transform: none; text-align: left; max-width: 240px; }
-.road-dock .ime-card { position: static; z-index: auto; width: auto; max-height: none; overflow: visible; border: 0; box-shadow: none; border-radius: 0; padding: 0; background: transparent; }
-.road-dock .ime-card::before { display: none; }
+.road-dock .ime-card, .road-dock .imb-card { position: static; z-index: auto; width: auto; max-height: none; overflow: visible; border: 0; box-shadow: none; border-radius: 0; padding: 0; background: transparent; }
+.road-dock .ime-card::before, .road-dock .imb-card::before { display: none; }
 @media (max-width: 1023px) {
-  .road-dock, .road-dock:has(.ime-card:not([hidden])) { transition: none; border-left-width: 0; width: auto; padding: 0; overflow: visible; }
+  .road-dock, .road-dock:has(.ime-card:not([hidden])), .road-dock:has(.imb-card:not([hidden])) { transition: none; border-left-width: 0; width: auto; padding: 0; overflow: visible; }
   .road-dock { position: fixed; z-index: 1500; left: 0; right: 0; bottom: 0; width: auto; max-height: none; padding: 0; border: 0; background: transparent; pointer-events: none; overflow: visible; }
   .dock-empty { display: none; }
-  .road-dock .ime-card { position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 56vh; overflow: auto; pointer-events: auto; background: var(--panel); border-radius: 18px 18px 0 0; box-shadow: 0 -8px 24px rgba(10, 30, 40, .18); padding: 10px 16px calc(18px + env(safe-area-inset-bottom, 0px)); }
-  .road-dock .ime-card { min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .road-dock .ime-card, .road-dock .imb-card { position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 56vh; overflow: auto; pointer-events: auto; background: var(--panel); border-radius: 18px 18px 0 0; box-shadow: 0 -8px 24px rgba(10, 30, 40, .18); padding: 10px 16px calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .road-dock .ime-card, .road-dock .imb-card { min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
   .road-dock .ime-card-head { position: sticky; top: -10px; z-index: 2; background: var(--panel); padding: 6px 0 8px; margin-top: -6px; }
-  .road-dock .ime-card::before { display: block; content: ""; width: 40px; height: 4px; border-radius: 2px; background: var(--border); margin: 0 auto 10px; }
+  .road-dock .ime-card::before, .road-dock .imb-card::before { display: block; content: ""; width: 40px; height: 4px; border-radius: 2px; background: var(--border); margin: 0 auto 10px; }
   .stage { --map-h: clamp(360px, 58vh, 560px); }
 }
 
@@ -446,7 +447,7 @@ details.how { margin-top: 12px; }
 .dlg-actions button { height: 38px; padding: 0 16px; border-radius: 9px; }
 
 /* =========================== narrow screens (the mobile mockup: 390 px) =========================== */
-@media (max-width: 1359px) {
+@media (max-width: 1499px) {
   .app-header .titles p { display: none; }
   .app-header .brand { width: auto; }
 }
@@ -513,3 +514,6 @@ details.how { margin-top: 12px; }
 .split-cell .split-inputs { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .split-in { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
 .split-in input { width: 52px; }
+
+/* built objects in the junction view */
+.jv-bay { fill: var(--jv-asphalt); }

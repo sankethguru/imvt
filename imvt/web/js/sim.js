@@ -17,8 +17,20 @@
 //    through corridors with no vehicle alongside (reserved lateral intervals, cut-in gap rules). Leaders are found by
 //    lateral overlap in a per-approach list sorted by u. Past the stop line the offset relaxes toward the exit lane while
 //    a world-space rectangle test keeps neighbours from touching. At d < 0.3 two-wheelers may sit 1.2 m past the line.
+//  * Built objects (scenario.objects, v0.7, geometry from objects.js; see docs/SPEC-v07.md):
+//      bus_stop      each arriving vehicle stops with probability stop_share[class] for ~dwell_s[class] (deterministic hash of the
+//                    arrival, so seeds stay reproducible). Kerbside: it halts in the stop box of the kerbside lane (lane blocked, hazard
+//                    lights on); followers wait, change lane (d = 1) or squeeze past laterally (d < 1). Bay: it drifts sideways into
+//                    the lay-by (out of the lane lists) and rejoins only when the kerbside lane has a gap (merge yield).
+//      barricade     closed lanes over [s, s + length]: vehicles in them look for a gap in the neighbouring open lane from 45 m
+//                    upstream of the closure (a 30 m cone taper) and stop at the barricade if they cannot merge (d = 1: lane changes;
+//                    d < 1: the closed band grows through the taper and the lateral model keeps vehicles out of it).
+//      median_barrier  right turns and U-turns from that road, and right turns into it, are not simulated (sim.banned).
+//      speed_breaker   speed cap over +/-10 m (baked into each movement's speed profile with anticipatory braking).
+//    sim.objectStats() reports seen / flagged / stopped counts per stop and class (used by the tests).
 
 import * as G from "./geom.js";
+import { BAY_DEPTH, BAY_TAPER, STOP_LEN_BAY, SPEED_BREAKER_ZONE, BARRICADE_TAPER, laneOffset, kerbOffset } from "./objects.js";
 
 /** Opacity of drawn lane markings for a lane discipline value: full at >= 0.5, fading to 25% at 0 (nobody follows them). */
 export const laneMarkingAlpha = (d) => (d >= 0.5 ? 1 : 0.25 + 1.5 * Math.max(0, d));
@@ -27,6 +39,7 @@ export const VEHICLE_TYPES = {
   two_wheeler: { length: 2.0, width: 0.8, vmax: 11, color: "#ff8c1a" },
   auto: { length: 2.6, width: 1.4, vmax: 8.5, color: "#b6d62c" },
   car: { length: 4.3, width: 1.8, vmax: 11, color: "#3b82f6" },
+  taxi: { length: 4.3, width: 1.8, vmax: 11, color: "#f5c518" },
   bus: { length: 11, width: 2.5, vmax: 9, color: "#d93636" },
   truck: { length: 9, width: 2.5, vmax: 8.5, color: "#7a5230" },
   bicycle: { length: 1.8, width: 0.6, vmax: 4.5, color: "#14b8a6" },
@@ -37,6 +50,7 @@ const DYN = {
   two_wheeler: { a: 2.4, b: 2.5, T: 0.8, s0: 0.8 },
   auto: { a: 1.6, b: 2.0, T: 1.0, s0: 1.2 },
   car: { a: 1.5, b: 2.0, T: 1.2, s0: 1.5 },
+  taxi: { a: 1.5, b: 2.0, T: 1.2, s0: 1.5 },
   bus: { a: 0.8, b: 2.0, T: 1.4, s0: 2.0 },
   truck: { a: 0.8, b: 2.0, T: 1.4, s0: 2.0 },
   bicycle: { a: 1.0, b: 2.0, T: 1.0, s0: 0.8 },
@@ -58,6 +72,17 @@ function hashStr(s) {
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
   return h >>> 0;
 }
+function hash2(a, b) { // deterministic uniform [0,1) from two integers (per-arrival random numbers that do not touch the arrival streams)
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; h = Math.imul(h, 2246822519); h ^= h >>> 13;
+  return (h >>> 0) / 4294967296;
+}
+const DEF_SHARE = { bus: 1, auto: 0.2, taxi: 0.15, car: 0.05, two_wheeler: 0.02 };
+const DEF_DWELL = { bus: 30, auto: 15, taxi: 20, car: 20, two_wheeler: 8 };
+const BOX_HALF = 6.5;      // half length of a bus stop's stopping box (objects.js draws the same)
+const MERGE_ZONE = 45;     // m upstream of a closure where vehicles in a closed lane start looking for a gap
+const FORCE_ZONE = 18;     // m upstream of the closure where a merge accepts small gaps
+const LC_RATE = 1.3;       // m/s lateral speed of a lane change (lane-based mode)
 const RANK = { through: 3, left: 3, right: 2, u_turn: 1 };
 
 /* ------------------------------ path preparation ------------------------------ */
@@ -186,15 +211,42 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     armInfo.set(a.id, { ref, cl, cLo, cHi, kerbSide });
   }
 
+  /* ---- built objects (scenario.objects) ---- */
+  const OBJS = (Array.isArray(scenario.objects) ? scenario.objects : []).filter((o) => o && armById.has(o.road));
+  const sideOf = (o) => (o.side === "exit" ? "exit" : "entry");
+  const medianRoads = new Set(OBJS.filter((o) => o.type === "median_barrier").map((o) => o.road));
+  const isBanned = (gm) => medianRoads.size > 0 && ((medianRoads.has(gm.from) && (gm.turn === "right" || gm.turn === "u_turn")) || (medianRoads.has(gm.to) && gm.turn === "right"));
+  const bannedKeys = [];
+  const closedExit = new Map(); // exit-side barricades: arm id -> Set of closed exit lane indices
+  for (const o of OBJS) if (o.type === "barricade" && sideOf(o) === "exit" && (o.lanes || []).length) {
+    let st = closedExit.get(o.road); if (!st) closedExit.set(o.road, (st = new Set())); for (const k of o.lanes) st.add(k);
+  }
+  const objStats = {};
+  const stopObjs = OBJS.filter((o) => o.type === "bus_stop");
+  for (const o of stopObjs) objStats[o.id] = { id: o.id, road: o.road, side: sideOf(o), kind: o.stop_kind || "kerbside", seen: {}, flagged: {}, stopped: {}, dwell_s: 0 };
+  const shareOf = (o, type) => { const x = o.stop_share && o.stop_share[type]; return Number.isFinite(x) ? x : (DEF_SHARE[type] ?? 0); };
+  const dwellOf = (o, type) => { const x = o.dwell_s && o.dwell_s[type]; return Number.isFinite(x) ? x : (DEF_DWELL[type] ?? 15); };
+  const hasStops = stopObjs.length > 0;
+  const hasClosures0 = OBJS.some((o) => o.type === "barricade" && sideOf(o) === "entry" && (o.lanes || []).length);
+  const hasClosures = hasClosures0, needLC = hasClosures0 || hasStops;
+  const busOverride = new Map(); // road -> buses per hour (entry-side stop with an explicit buses_per_hour)
+  for (const o of stopObjs) if (sideOf(o) === "entry" && o.buses_per_hour != null && !busOverride.has(o.road)) busOverride.set(o.road, Math.max(0, o.buses_per_hour));
+  const barricadeBand = (arm, ai, o) => { // carriageway coordinates [lo, hi] of the closed lanes (union)
+    let lo = Infinity, hi = -Infinity;
+    for (const k of o.lanes) { const e = arm.entry[k]; if (!e || ai.cl[k] == null) continue; lo = Math.min(lo, ai.cl[k] - e.width / 2); hi = Math.max(hi, ai.cl[k] + e.width / 2); }
+    return [lo, hi];
+  };
+
   const movs = [];
   const movByKey = new Map();     // first (largest-share) path of each movement
   const movsByKey = new Map();    // every path (destination) of each movement
   const groups = [];              // one arrival process per movement; each arrival picks a destination path by share
   geometry.movements.forEach((gm) => {
     if (!gm.allowed) return;
+    if (isBanned(gm)) { bannedKeys.push(gm.key); return; }
     // one sim movement per destination path (split carriageways / parallel roads); older geometry has a single `path`
     const paths = gm.paths && gm.paths.length ? gm.paths : [{ to: gm.to, share: 1, path: gm.path, stopS: gm.stopS, exitS: gm.exitS }];
-    const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [] };
+    const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [], from: gm.from, turn: gm.turn, salt: (hashStr(gm.key) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: null, noBus: busOverride.has(gm.from) };
     grp.nextE = -Math.log(1 - grp.rng());
     const shareSum = paths.reduce((a, p) => a + (p.path && p.path.length >= 2 ? p.share ?? 1 : 0), 0) || 1;
     for (const gp of paths) {
@@ -222,6 +274,15 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const kappa = dth / Math.max(1, b - a);
       vc[i] = Math.min(20, Math.sqrt(A_LAT / Math.max(kappa, 1e-4)));
     }
+    for (const o of OBJS) { // speed breakers: cap over +/-10 m of the hump (anticipatory braking comes from the backward pass)
+      if (o.type !== "speed_breaker") continue;
+      const entry = sideOf(o) === "entry";
+      if (entry ? o.road !== g.from : o.road !== g.to) continue;
+      const cap = Math.max(1.4, (Number(o.speed_kmh) || 15) / 3.6);
+      const a = entry ? m.stopS - o.s_m - SPEED_BREAKER_ZONE : m.exitS + o.s_m - SPEED_BREAKER_ZONE, b = entry ? m.stopS - o.s_m + SPEED_BREAKER_ZONE : m.exitS + o.s_m + SPEED_BREAKER_ZONE;
+      for (let i = Math.max(0, Math.floor(a)); i <= Math.min(m.N - 1, Math.ceil(b)); i++) vc[i] = Math.min(vc[i], cap);
+      (m.caps || (m.caps = [])).push({ a, b, cap });
+    }
     for (let i = m.N - 2; i >= 0; i--) vc[i] = Math.min(vc[i], Math.sqrt(vc[i + 1] * vc[i + 1] + 2 * 2.0));
     m.vlim = vc;
     // lane infos
@@ -242,7 +303,9 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const exits = toArm?.exit || [];
       if (exits.length) {
         let best = Infinity;
+        const cx = closedExit.get(toArm.id), anyOpen = !cx || exits.some((_, i) => !cx.has(i));
         exits.forEach((ex, i) => {
+          if (cx && anyOpen && cx.has(i)) return; // exit lane closed by a barricade: use the nearest open one
           const ep = lastPt(ex.centre);
           const lat = (ep[0] - pe.x) * ne[0] + (ep[1] - pe.y) * ne[1];
           const dd = Math.abs(lat - off);
@@ -257,6 +320,39 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     m.laneAt = (L) => { let li = laneCache.get(L); if (!li) { li = mkLane(L); laneCache.set(L, li); } return li; };
     for (const L of lanes) { const li = m.laneAt(L); if (li) m.lanes.push(li); }
     if (!m.lanes.length) m.lanes.push({ lane: 0, c: 0, key: `${m.from}|0`, off: 0, exitOff: 0, exitKey: `${m.to}|0`, width: 3.5 });
+    // built objects on this movement's path
+    m.stopObjs = []; m.closures = []; m.spawnLanes = m.lanes;
+    if (OBJS.length && !m.gradeSep && !m.freeLeft) {
+      OBJS.forEach((o, oi) => {
+        const entry = sideOf(o) === "entry";
+        if (o.type === "bus_stop" && (entry ? o.road === m.from : o.road === m.to)) {
+          const fLo = entry ? m.stopS - (o.s_m + BOX_HALF) : m.exitS + o.s_m - BOX_HALF, fHi = entry ? m.stopS - (o.s_m - BOX_HALF) : m.exitS + o.s_m + BOX_HALF;
+          if (fHi < 12 || fLo > m.N - 4) return;
+          const bay = o.stop_kind === "bay", arm0 = armById.get(o.road), side = entry ? "entry" : "exit";
+          const shift = bay ? Math.abs(kerbOffset(arm0, side) - laneOffset(arm0, side, 0)) + BAY_DEPTH * 0.5 : 0;
+          m.stopObjs.push({ o, id: o.id, oi, entry, bay, fLo, fHi, sm: o.s_m, shift });
+        } else if (o.type === "barricade" && entry && o.road === m.from && (o.lanes || []).length) {
+          const ai = armInfo.get(m.from), arm0 = armById.get(m.from);
+          if (!ai) return;
+          const [bLo, bHi] = barricadeBand(arm0, ai, o);
+          if (!(bHi > bLo)) return;
+          m.closures.push({ id: o.id, lanes: new Set(o.lanes), sNear: m.stopS - o.s_m, sFar: m.stopS - (o.s_m + (o.length_m || 0)), bLo, bHi });
+        }
+      });
+      m.stopObjs.sort((a, b) => a.fHi - b.fHi);
+      if (m.closures.length) { // vehicles spawned inside the merge zone of a closure start in an open lane
+        const closedNow = (k) => m.closures.some((cl) => cl.lanes.has(k) && cl.sFar - 20 <= 6);
+        let sl = m.lanes.filter((li) => !closedNow(li.lane));
+        if (!sl.length) {
+          const ai = armInfo.get(m.from), want = m.lanes[0].lane;
+          let bk = -1;
+          if (ai) for (let k = 0; k < ai.cl.length; k++) if (!closedNow(k) && (bk < 0 || Math.abs(k - want) < Math.abs(bk - want))) bk = k;
+          const li = bk >= 0 ? m.laneAt(bk) : null;
+          sl = li ? [li] : m.lanes;
+        }
+        m.spawnLanes = sl;
+      }
+    }
     m.tBase = m.exitS; m.mergeS = 0;
     if (m.freeLeft && toArm && toArm.exit.length) {
       const exL = toArm.exit[Number(m.lanes[0].exitKey.split("|")[1])] || toArm.exit[0];
@@ -296,6 +392,14 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     for (const m of grp.subs) { c += m.share; grp.cum.push(c); }
     if (grp.subs.length) groups.push(grp);
   });
+
+  for (const [road, bph] of busOverride) { // an explicit buses/h on a stop replaces the buses of that road's mix
+    const base = groups.find((g) => g.from === road && g.turn === "through") || groups.find((g) => g.from === road);
+    if (!base || !(bph > 0)) continue;
+    const g = { vol: bph, rng: mulberry32((seed * 2654435761 + hashStr(`bus@${road}`)) >>> 0), acc: 0, nextE: 0, subs: base.subs, cum: base.cum, from: road, turn: base.turn, salt: (hashStr(`bus@${road}`) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: "bus", noBus: false };
+    g.nextE = -Math.log(1 - g.rng());
+    groups.push(g);
+  }
 
   /* ---- conflict zones from path proximity inside the box ---- */
   const CELL = 2.0, ZR = 1.8;
@@ -418,6 +522,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   let boxList = [];
   let slipVeh = [];
   let spawned = 0, exited = 0, dropped = 0;
+  const bayLists = new Map();   // per bus bay: vehicles currently out of the lane, in the lay-by
+  let dwellCount = 0;           // vehicles dwelling at a stop right now
   const appr = {};
   for (const a of geometry.arms) appr[a.id] = { exits: [], delaySum: 0, count: 0, queue: 0 };
   const history = []; // per-HIST_BIN exits
@@ -433,8 +539,9 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     out.push(["two_wheeler", tw]);
     return out;
   }
-  function sampleType(u) {
-    const mix = currentMix();
+  function sampleType(u, noBus) {
+    let mix = currentMix();
+    if (noBus) { const r = mix.filter(([k]) => k !== "bus"); if (r.length) mix = r; }
     let tot = 0; for (const [, f] of mix) tot += f;
     let acc = 0; const x = u * tot;
     for (const [k, f] of mix) { acc += f; if (x <= acc) return k; }
@@ -458,6 +565,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       xKey: laneInfo.exitKey, eKey: laneInfo.key, granted: false, stopLine: false, region: 0, tpos: 0, idx: 0, tArr: arr.t, t0: time,
       stoppedT: 0, jam: false, acc: 0, tmp: null,
       c: 0, cT: 0, u: 0, lo: 0, hi: 0, idx2: 0, creep: false, nextDec: time + (arr.u3 * 0.5), chaosCap: 1e9, denyT: 0, blockedT: 0, stuckT: 0,
+      recs: null, rec: null, bayRec: null, dwell: false, hazard: false, bay: 0, bayed: false, lcOff: 0, lcFrom: null, lcFromLane: -1, nextLc: 0,
     };
   }
 
@@ -473,7 +581,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const m = v.m;
     sampleAt(m, v.s - v.length / 2, tmpPt);
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay;
     v.lateral = off;
     v.x = tmpPt.x - Math.sin(tmpPt.angle) * off;
     v.y = tmpPt.y + Math.cos(tmpPt.angle) * off;
@@ -491,6 +599,38 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     return true;
   }
 
+  /* ---- bus stops: who stops where ---- */
+  /** Stops (of m's road) that this arrival will stop at: [{so, dwell}] in the order it meets them. Pure function of the arrival. */
+  function pickStops(m, arr) {
+    let out = null;
+    for (const so of m.stopObjs) {
+      const share = shareOf(so.o, arr.type);
+      if (!(share > 0)) { (out || (out = [])).push({ so, stop: false, dwell: 0 }); continue; }
+      const u = hash2(arr.salt + arr.n * 7919, 11 + so.oi * 3), u2 = hash2(arr.salt + arr.n * 7919, 12 + so.oi * 3);
+      (out || (out = [])).push({ so, stop: u < share, dwell: Math.max(2, dwellOf(so.o, arr.type) * (0.8 + 0.4 * u2)) });
+    }
+    return out;
+  }
+  function attachStops(v, picks) {
+    if (!picks) return;
+    const recs = [];
+    for (const p of picks) {
+      const st = objStats[p.so.id];
+      if (!p.so.entry) { // exit-side stops serve the kerbside exit lane only
+        const exits = (armById.get(p.so.o.road) || {}).exit || [];
+        const idx = Number(String(v.li.exitKey).split("|")[1]);
+        if (exits.length > 1 && idx !== 0) continue;
+      }
+      st.seen[v.type] = (st.seen[v.type] || 0) + 1;
+      if (p.stop) { st.flagged[v.type] = (st.flagged[v.type] || 0) + 1; recs.push({ so: p.so, state: 0, dwell: p.dwell, t: 0, type: v.type }); }
+    }
+    if (recs.length) { v.recs = recs; v.rec = recs[0]; if (v.rec.so.bay) v.bayRec = v.rec; }
+  }
+  function nextRec(v) {
+    const i = v.recs.indexOf(v.rec);
+    v.rec = i + 1 < v.recs.length ? v.recs[i + 1] : null;
+  }
+
   /* ---- spawning ---- */
   function spawnAll(dt) {
     // arrivals per movement (work accumulator so demand slider reacts immediately); a split movement draws its destination by share
@@ -499,8 +639,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       grp.acc += (grp.vol * demand / 3600) * dt;
       while (grp.acc >= grp.nextE) {
         grp.acc -= grp.nextE; grp.nextE = -Math.log(1 - grp.rng());
-        const type = sampleType(grp.rng());
-        const arr = { t: time, type, svf: Math.max(0.8, Math.min(1.2, 1 + (grp.rng() + grp.rng() + grp.rng() - 1.5) * 0.25)), u1: grp.rng(), u3: grp.rng() };
+        const type0 = sampleType(grp.rng(), grp.noBus), type = grp.fixed || type0;
+        const arr = { t: time, type, n: ++grp.n, salt: grp.salt, svf: Math.max(0.8, Math.min(1.2, 1 + (grp.rng() + grp.rng() + grp.rng() - 1.5) * 0.25)), u1: grp.rng(), u3: grp.rng() };
         let m = grp.subs[0];
         if (grp.subs.length > 1) {
           const u = grp.rng();
@@ -513,9 +653,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (!m.pending.length) continue;
       const arr = m.pending[0];
       const T = VEHICLE_TYPES[arr.type];
+      // bus stops: which stops will this vehicle use (deterministic per arrival)? Entry-side stops need the kerbside lane.
+      let picks = null;
+      if (m.stopObjs.length) {
+        picks = pickStops(m, arr);
+        if (picks && picks.some((p) => p.so.entry) && !m.lanes.some((l) => l.lane === 0)) picks = picks.filter((p) => !p.so.entry);
+      }
+      const needKerb = !!picks && picks.some((p) => p.so.entry);
       // choose lane with most room
       let bestLane = null, bestRoom = -1e9, bestLead = null;
-      for (const li of m.lanes) {
+      for (const li of m.spawnLanes) {
+        if (needKerb && li.lane !== 0) continue;
         const list = entryLists.get(li.key);  // slip vehicles spawn into the kerbside lane list
         let room = 1e9, lead = null;
         if (disc < 1 && !m.gradeSep && m.uAt) {
@@ -550,6 +698,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       m.pending.shift();
       v.v = Math.max(0, v0);
       v.t0 = time;
+      if (m.stopObjs.length) attachStops(v, picks);
       place(v);
       vehicles.push(v);
       listFor(entryLists, bestLane.key).push(v);
@@ -586,24 +735,31 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     for (const l of exitLists.values()) l.length = 0;
     boxList = []; slipVeh = [];
     for (const m of movs) m.byVeh.length = 0;
+    for (const l of bayLists.values()) l.length = 0;
     for (const v of vehicles) {
       const m = v.m;
       v.m.byVeh.push(v);
+      v.bayed = v.bay > 0 && !!v.bayRec && v.bay >= (v.width + 1.9) * 0.5 + 0.2; // far enough off the lane to be out of its way
+      if (v.bayed) { v.idx = 0; v.idx2 = -1; }
+      if (v.bay > 0.2 && v.bayRec) listFor(bayLists, v.bayRec.so.id).push(v);
       if (m.freeLeft) slipVeh.push(v);
       v.creep = v.small && disc < 0.3 && !m.gradeSep && !m.freeLeft;
       if (disc < 1 && v.s >= m.stopS && !v.reassigned && !m.gradeSep && !m.freeLeft) reassignLane(v);
-      if (v.s < m.stopS || (v.creep && !v.granted && v.s < m.stopS + 1.6)) { v.region = 0; v.tpos = v.s; v.eKey = m.freeLeft && v.s >= m.divS ? `${m.from}|fl` : v.li.key; listFor(entryLists, v.eKey).push(v); }
+      if (v.s < m.stopS || (v.creep && !v.granted && v.s < m.stopS + 1.6)) { v.region = 0; v.tpos = v.s; v.eKey = m.freeLeft && v.s >= m.divS ? `${m.from}|fl` : v.li.key; if (!v.bayed) listFor(entryLists, v.eKey).push(v); }
       else if (v.s < m.exitS) { v.region = 1; v.tpos = v.s; if (!m.gradeSep) boxList.push(v); }
-      else { v.region = 2; v.tpos = m.exRef ? projectOn(m.exRef, v.x + Math.cos(v.angle) * v.length / 2, v.y + Math.sin(v.angle) * v.length / 2).s : v.s - m.tBase; v.xKey = m.freeLeft && v.s < m.mergeS ? v.li.slipKey : v.li.exitKey; listFor(exitLists, v.xKey).push(v); }
+      else { v.region = 2; v.tpos = m.exRef ? projectOn(m.exRef, v.x + Math.cos(v.angle) * v.length / 2, v.y + Math.sin(v.angle) * v.length / 2).s : v.s - m.tBase; v.xKey = m.freeLeft && v.s < m.mergeS ? v.li.slipKey : v.li.exitKey; if (!v.bayed) listFor(exitLists, v.xKey).push(v); }
+    }
+    if (needLC) for (const v of vehicles) { // a vehicle mid lane change still occupies its old lane: a ghost keeps followers there honest
+      if (v.lcOff !== 0 && v.lcFrom && v.region === 0 && Math.abs(v.lcOff) > 1.2) listFor(entryLists, v.lcFrom).push(Object.create(v));
     }
     for (const l of apprLists.values()) l.length = 0;
     for (const l of exitByArm.values()) l.length = 0;
     for (const v of vehicles) if (v.region === 2 && !v.gradeSeparated) listFor(exitByArm, v.m.to).push(v);
     {
       for (const v of vehicles) {
-        if (v.gradeSeparated || v.eKey.endsWith("|fl") || !v.m.uAt) continue;
+        if (v.bayed || v.gradeSeparated || v.eKey.endsWith("|fl") || !v.m.uAt) continue;
         if (v.region === 2 || (v.region === 1 && (ctrl.type === "roundabout" || v.s - v.length > v.m.stopS + 2 || v.s > v.m.stopS + 16))) continue; // still-in-the-box tails count as upstream
-        v.u = uOf(v.m, v.s); v.c = v.li.c + v.jit; v.cT = disc < 1 ? v.li.c + v.jitT : v.c;
+        v.u = uOf(v.m, v.s); v.c = v.li.c + v.jit + v.bay; v.cT = disc < 1 ? v.li.c + v.jitT + v.bay : v.c;
         const hw = v.width / 2;
         v.lo = Math.min(v.c, v.cT) - hw; v.hi = Math.max(v.c, v.cT) + hw;
         listFor(apprLists, v.from).push(v);
@@ -611,13 +767,14 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       for (const l of apprLists.values()) { l.sort((a, b) => b.u - a.u); for (let i = 0; i < l.length; i++) l[i].idx2 = i; }
     }
     const cmp = (a, b) => b.tpos - a.tpos;
+    for (const l of bayLists.values()) l.sort(cmp);
     for (const l of entryLists.values()) { l.sort(cmp); for (let i = 0; i < l.length; i++) l[i].idx = i; }
     for (const l of exitLists.values()) { l.sort(cmp); for (let i = 0; i < l.length; i++) l[i].idx = i; }
   }
 
   /* ---- leader search ---- */
   let Lgap = 0, Lv = 0, Lo = null;
-  const overlapLat = (a, b) => Math.abs(a.jit - b.jit) < (a.width + b.width) / 2 + 0.05;
+  const overlapLat = (a, b) => Math.abs(a.jit + a.bay - b.jit - b.bay) < (a.width + b.width) / 2 + 0.05;
   /** Nearest vehicle ahead whose (reserved) lateral extent overlaps v's, in the approach list; sets Lgap/Lv/Lo. */
   function scanAppr(v) {
     const al = apprLists.get(v.from);
@@ -646,7 +803,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const m = v.m;
     sampleAt(m, s2 - v.length / 2, tmpPt);
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (s2 - m.stopS) / (m.exitS - m.stopS))) : (s2 >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay;
     out.x = tmpPt.x - Math.sin(tmpPt.angle) * off; out.y = tmpPt.y + Math.cos(tmpPt.angle) * off; out.a = tmpPt.angle;
   }
   const PO = { x: 0, y: 0, a: 0 };
@@ -724,16 +881,25 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     Lgap = 1e9; Lv = 0; Lo = null;
     const m = v.m;
     if (v.region === 0) {
-      if (!v.gradeSeparated && apprLists.get(v.from) && apprLists.get(v.from)[v.idx2] === v) scanAppr(v);
+      if (v.bayed) { /* in the lay-by: only other bay vehicles matter (below) */ }
+      else if (!v.gradeSeparated && apprLists.get(v.from) && apprLists.get(v.from)[v.idx2] === v) scanAppr(v);
       else scanList(entryLists.get(v.eKey), v, 0);
     } else if (v.region === 2) {
-      scanList(exitLists.get(v.xKey), v, 0);
+      if (!v.bayed) scanList(exitLists.get(v.xKey), v, 0);
     } else {
       const list = exitLists.get(v.m.freeLeft ? v.li.slipKey : v.li.exitKey);
       if (list && list.length) {
         const o = list[list.length - 1];
         const g = (m.exitS - v.s) + o.tpos - o.length;
         if (g < 40 && Math.abs(v.jit - o.jit) < (v.width + o.width) / 2 + 0.3 && g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+      }
+    }
+    if (v.bayRec && v.region !== 1) { // vehicles of the same bay (in the pocket, out of the lane lists) are leaders for those heading in
+      const bl = bayLists.get(v.bayRec.so.id);
+      if (bl) for (const o of bl) {
+        if (o === v || o.tpos <= v.tpos) continue;
+        const g = o.tpos - o.length - v.tpos;
+        if (g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
       }
     }
     if (slipVeh.length && (v.region === 2 || m.freeLeft) && !m.gradeSep) {
@@ -907,18 +1073,18 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       for (let k = v.idx - 1, n = 0; k >= 0 && n < 8; k--, n++) {
         const q = list[k];
         if (q.tpos - q.length - v.tpos > 12) continue;
-        if (Math.abs(c - q.jit) < (v.width + q.width) / 2 + 0.05) return false;
+        if (Math.abs(c - q.jit - q.bay) < (v.width + q.width) / 2 + 0.05) return false;
       }
       return true;
     };
-    const cands = [o.jit + (v.width + o.width) / 2 + 0.16, o.jit - (v.width + o.width) / 2 - 0.16];
+    const oj = o.jit + o.bay, cands = [oj + (v.width + o.width) / 2 + 0.16, oj - (v.width + o.width) / 2 - 0.16];
     let best = null;
     for (const c of cands) if (clear(c) && (best == null || Math.abs(c - v.jit) < Math.abs(best - v.jit))) best = c;
     if (best != null) v.jitT = best;
   }
 
   /* ---- lane discipline: lateral decisions ---- */
-  const cands = new Float64Array(24), nb = [];
+  const cands = new Float64Array(24), nb = [], bandLo = new Float64Array(8), bandHi = new Float64Array(8);
   const cPrefOk = (v, lo, hi) => v.cPref >= lo && v.cPref <= hi;
   const latRate = (v) => v.small ? 1.5 : v.type === "auto" ? 1.0 : 0.8;
   /** Pick a target lateral position across the whole inbound carriageway (region 0) for a chaos-mode vehicle. */
@@ -953,10 +1119,23 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (v.stopLine) capStop = Math.min(CH.G, Math.max(0, v.m.stopS - v.s + (v.creep ? 2.0 : 0)));
     const pref = v.m.turn === "left" ? ai.kerbSide : v.m.turn === "right" ? -ai.kerbSide : 0;
     const span = Math.max(0.5, hi - lo);
+    // heading for a kerbside stop: hug the kerb
+    const stopSoon = v.rec && v.rec.state === 0 && v.rec.so.entry && v.rec.so.fHi - v.s < 60;
+    const kerbP = stopSoon && !v.rec.so.bay ? ai.kerbSide : 0, bayP = stopSoon && v.rec.so.bay;
+    // barricades: the closed band grows through the cone taper (anchored on the kerb side) and is forbidden ground
+    let nBand = 0;
+    if (hasClosures) for (const cl of v.m.closures) {
+      if (v.s >= cl.sNear) continue;
+      const a = Math.max(0, Math.min(1, (v.s + 8 - (cl.sFar - BARRICADE_TAPER)) / BARRICADE_TAPER));
+      if (a <= 0) continue;
+      const w = (cl.bHi - cl.bLo) * a;
+      bandLo[nBand] = ai.kerbSide > 0 ? cl.bHi - w : cl.bLo; bandHi[nBand] = ai.kerbSide > 0 ? cl.bHi : cl.bLo + w; nBand++;
+    }
     const vsmall = v.small, rateMove = 1.2;
     let best = -1e9, bestC = cur;
     for (let ci = 0; ci < n; ci++) {
       const c2 = cands[ci];
+      if (nBand) { let bad = false; for (let b = 0; b < nBand; b++) if (c2 + hw > bandLo[b] + 0.05 && c2 - hw < bandHi[b] - 0.05) { bad = true; break; } if (bad) continue; }
       const stay = Math.abs(c2 - cur) < 0.04;
       // newly swept territory only: the vehicles in my own band (leader, follower) are not affected by my moving sideways
       const sLo = c2 < cur ? c2 - hw : cur + hw, sHi = c2 < cur ? cur - hw : c2 + hw;
@@ -981,6 +1160,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let score = gap - rateMove * Math.abs(c2 - cur) - disc * 34 * dl;
       if (!v.small) score -= (1 - disc) * 3 * Math.abs(c2 - v.cPref);
       if (pref) score -= disc * 14 * (pref > 0 ? (hi - c2) / span : (c2 - lo) / span);
+      if (bayP) score -= 80 * Math.abs(c2 - ai.cl[0]) / span;
+      if (kerbP) score -= 80 * (kerbP > 0 ? (hi - c2) / span : (c2 - lo) / span);
       if (score > best + 1e-9) { best = score; bestC = c2; }
     }
     v.jitT = bestC - v.li.c;
@@ -1022,7 +1203,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   function shiftFree(v, nj) {
     const m = v.m;
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj + v.lcOff + v.bay;
     const nx = v.x + Math.sin(v.angle) * (v.lateral - off), ny = v.y - Math.cos(v.angle) * (v.lateral - off);
     let free = true;
     eachNear(v, (o) => {
@@ -1054,7 +1235,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (v.gradeSeparated) continue;
       if (v.region === 0) {
         if (v.eKey.endsWith("|fl")) { v.jitT = Math.max(-v.maxJit, Math.min(v.maxJit, v.jitT)); continue; }
-        if (time >= v.nextDec) { v.nextDec = time + CH.DT; decideLateral(v); }
+        if (time >= v.nextDec) { v.nextDec = time + CH.DT; if (!v.dwell && !v.bayed) decideLateral(v); }
       } else relaxLateral(v, dt);
     }
   }
@@ -1069,9 +1250,147 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         const g = m.stopS - v.s + (v.creep ? 2.0 : 0);
         if (g < gap) { gap = g; lv = 0; }
       }
+      if (v.rec && v.rec.state === 0) { // heading for a stop: halt at the downstream end of the stopping box
+        const g = v.rec.so.fHi - v.s;
+        if (g > -3 && g < gap) { gap = g; lv = 0; }
+      }
+      if (hasClosures && v.region === 0 && m.closures.length && !v.gradeSeparated) {
+        for (const cl of m.closures) { // a vehicle still in a closed lane must stop at the barricade
+          if (v.s >= cl.sFar) continue;
+          if (disc < 1 ? !(v.m.uAt && v.hi > cl.bLo + 0.05 && v.lo < cl.bHi - 0.05) : !(cl.lanes.has(v.li.lane) || (v.lcOff !== 0 && Math.abs(v.lcOff) > 0.9 && cl.lanes.has(v.lcFromLane)))) continue; // (still half in a closed lane counts)
+          const g = cl.sFar - v.s - 0.6;
+          if (g < gap) { gap = g; lv = 0; }
+        }
+      }
       const vl = m.vlim[Math.min(m.N - 1, Math.max(0, Math.floor(v.s)))] ;
       const v0 = Math.min(v.v0, vl);
       v.acc = idm(v, Math.max(0.5, v0), gap, v.v - lv);
+      if (m.caps) for (const cp of m.caps) { // speed breaker: brake in time to be at the cap at the start of the zone, and keep to it inside
+        if (v.s >= cp.b || v.v <= cp.cap) continue;
+        const dz = cp.a - v.s;
+        const need = dz > 0 ? (v.v * v.v - cp.cap * cp.cap) / (2 * Math.max(dz, 0.5)) : 2.5 + (v.v - cp.cap);
+        if (need > 1.8) v.acc = Math.min(v.acc, -Math.min(9, need));
+      }
+      if (v.dwell) v.acc = v.v > 0.05 ? -4 : 0; // boarding: hold still
+    }
+  }
+
+  /* ---- bus stops: dwell state machine, bay lateral movement ---- */
+  /** May a vehicle leaving the lay-by pull out? No vehicle of the kerbside lane alongside or arriving within ~3 s. */
+  function rejoinClear(v) {
+    const list = v.region === 0 ? entryLists.get(v.eKey) : exitLists.get(v.xKey);
+    if (!list) return true;
+    for (const o of list) {
+      if (o === v || o.dwell || (o.rec && o.rec.so.id === v.bayRec.so.id && o.v < 1)) continue; // (a bus queued for the same bay waits behind v)
+      if (o.tpos - o.length > v.tpos + 6) continue;          // well ahead of v
+      const gap = v.tpos - v.length - o.tpos;                  // from o's nose back to v's tail
+      if (v.tpos - o.tpos > 70) continue;
+      if (o.v < 0.5 && gap >= 0) continue;                      // stopped behind v: it is waiting for v, not in v's way
+      if (gap < 5 || gap / Math.max(o.v, 1.0) < 3.2) return false;
+    }
+    return true;
+  }
+  function bayShift(v, so) {
+    const m = v.m;
+    const t = so.entry ? so.sm - (m.stopS - (v.s - v.length / 2)) : (v.s - v.length / 2 - m.exitS) - so.sm;
+    const h = STOP_LEN_BAY / 2, ramp = Math.max(1, BAY_TAPER);
+    const k = Math.min(Math.max(0, Math.min(1, (t + h) / ramp)), Math.max(0, Math.min(1, (h - t) / ramp)));
+    return so.shift * k;
+  }
+  function stopsStep(dt) {
+    dwellCount = 0;
+    for (const v of vehicles) {
+      let rec = v.rec;
+      if (rec) {
+        const so = rec.so;
+        if (rec.state === 0) {
+          if (v.v < 0.4 && v.s >= so.fLo + 0.3 && v.s <= so.fHi + 1.5) {
+            rec.state = 1; rec.t = 0; v.dwell = true; v.hazard = true;
+            const st = objStats[so.id]; st.stopped[v.type] = (st.stopped[v.type] || 0) + 1;
+          }
+        } else if (rec.state === 1) {
+          rec.t += dt; objStats[so.id].dwell_s += dt;
+          if (rec.t >= rec.dwell && (!so.bay || rejoinClear(v))) { rec.state = 2; v.dwell = false; v.hazard = false; nextRec(v); }
+        }
+        if (v.dwell) dwellCount++;
+      }
+      if (v.bayRec) {
+        const br = v.bayRec;
+        const tgt = bayShift(v, br.so);
+        if (tgt > v.bay) { // swinging out: not into a vehicle beside, and no faster than a lane change
+          let ns = Math.min(tgt, v.bay + 1.5 * dt);
+          const list = v.region === 0 ? entryLists.get(v.eKey) : exitLists.get(v.xKey);
+          if (list) for (const o of list) {
+            if (o === v || o.tpos - o.length > v.tpos + 1.0 || o.tpos < v.tpos - v.length - 1.0) continue;
+            if (Math.abs((o.jit + o.lcOff) - (v.jit + v.lcOff + ns)) < (v.width + o.width) / 2 + 0.15 && Math.abs((o.jit + o.lcOff) - (v.jit + v.lcOff + v.bay)) >= (v.width + o.width) / 2 - 0.05) { ns = v.bay; break; }
+          }
+          v.bay = ns;
+        } else v.bay = tgt;
+        if (br.state === 2 && v.bay <= 0.01) { v.bay = 0; v.bayRec = v.rec && v.rec.so.bay ? v.rec : null; }
+      } else if (v.rec && v.rec.so.bay) v.bayRec = v.rec;
+    }
+  }
+
+  /* ---- lane-based mode: merging out of closed lanes, passing a dwelling vehicle ---- */
+  function aheadInLane(v) {
+    const list = entryLists.get(v.eKey);
+    if (!list) return null;
+    for (let k = v.idx - 1, c = 0; k >= 0 && c < 4; k--, c++) { const o = list[k]; if (overlapLat(v, o)) return o; }
+    return null;
+  }
+  function laneGapOk(v, k, forced) {
+    const own = entryLists.get(v.eKey); // nobody may be alongside in the lane being left (filtering two-wheelers sit beside each other)
+    if (own) for (const o of own) { if (o !== v && o.tpos - o.length < v.tpos + 0.6 && o.tpos > v.tpos - v.length - 0.6) return false; }
+    const list = entryLists.get(`${v.from}|${k}`);
+    if (!list) return true;
+    let gA = 1e9, fA = null, gB = 1e9, fB = null;
+    for (const o of list) {
+      if (o.tpos >= v.tpos) { const g = o.tpos - o.length - v.tpos; if (g < gA) { gA = g; fA = o; } }
+      else { const g = v.tpos - v.length - o.tpos; if (g < gB) { gB = g; fB = o; } }
+    }
+    const needA = forced ? 1.0 : 2.0 + v.dyn.s0 * 0.5 + 0.5 * Math.max(0, v.v - (fA ? fA.v : v.v));
+    const needB = fB ? (forced ? 0.8 + 0.3 * fB.v : fB.dyn.s0 + 1.0 + 0.9 * fB.v + 0.8 * Math.max(0, fB.v - v.v)) : 0;
+    return gA > needA && gB > needB;
+  }
+  function changeLane(v, k) {
+    const li = v.m.laneAt(k);
+    if (!li) return false;
+    v.lcOff = v.li.off - li.off; v.lcFrom = v.li.key; v.lcFromLane = v.li.lane;
+    v.li = li; v.lane = k; v.eKey = li.key; v.idx = 0; // (lists are rebuilt next step)
+    return true;
+  }
+  function laneChanges() {
+    if (disc < 1 || !needLC) return;
+    for (const v of vehicles) {
+      if (v.region !== 0 || v.gradeSeparated || v.bayed || v.m.freeLeft || time < v.nextLc) continue;
+      const m = v.m, ai = armInfo.get(v.from);
+      if (!ai) continue;
+      let target = -1, forced = false;
+      if (m.closures.length) {
+        for (const cl of m.closures) {
+          if (v.s >= cl.sNear || v.s < cl.sFar - MERGE_ZONE || !cl.lanes.has(v.li.lane)) continue;
+          // nearest lane that no pending closure of this movement closes
+          const cur = v.li.lane, n = ai.cl.length;
+          let bk = -1;
+          for (let k = 0; k < n; k++) {
+            if (m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) continue;
+            if (bk < 0 || Math.abs(k - cur) < Math.abs(bk - cur) || (Math.abs(k - cur) === Math.abs(bk - cur) && k > bk)) bk = k;
+          }
+          if (bk >= 0 && bk !== cur) target = cur + Math.sign(bk - cur);
+          forced = v.s > cl.sFar - FORCE_ZONE;
+          break;
+        }
+      }
+      if (target < 0 && dwellCount > 0 && m.turn !== "left" && !(v.rec && v.rec.state === 0 && v.rec.so.entry)) {
+        const o = aheadInLane(v);
+        if (o && (o.dwell || (o.rec && o.rec.state === 0 && o.v < 0.5)) && o.tpos - o.length - v.tpos < 28) {
+          const k = v.li.lane + 1;
+          if (typeof v.li.lane === "number" && k < ai.cl.length && m.laneAt(k) && !m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) target = k;
+        }
+      }
+      if (target < 0) continue;
+      v.nextLc = time + 0.4;
+      if (laneGapOk(v, target, forced)) changeLane(v, target);
     }
   }
 
@@ -1079,11 +1398,13 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     for (const v of vehicles) {
       const nv = Math.max(0, v.v + v.acc * dt);
       const os = v.s, ov = v.v, ox = v.x, oy = v.y, oa = v.angle;
+      if (v.lcOff !== 0) { const st = LC_RATE * dt; v.lcOff = Math.abs(v.lcOff) <= st ? 0 : v.lcOff - Math.sign(v.lcOff) * st; }
       v.s += (v.v + nv) * 0.5 * dt;
       v.v = nv;
       v.stopped = nv < 0.5;
       if (nv > 1.0 || v.region !== 1) v.stuckT = 0; else v.stuckT += dt;
-      if (nv < 0.5) { v.stoppedT += dt; if (v.stoppedT > jamThresh) v.jam = true; }
+      if (v.dwell) { v.stoppedT = 0; v.jam = false; }
+      else if (nv < 0.5) { v.stoppedT += dt; if (v.stoppedT > jamThresh) v.jam = true; }
       else if (nv > 2) { v.stoppedT = 0; v.jam = false; }
       if (v.jit !== v.jitT && !(disc < 1 && !v.gradeSeparated && v.region !== 0)) {
         const dj = v.jitT - v.jit, st = (disc < 1 && !v.gradeSeparated ? latRate(v) : 1.0) * dt;
@@ -1152,6 +1473,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       buildLists();
       spawnAll(dt);
       decideGrants();
+      if (hasStops) stopsStep(dt);
+      laneChanges();
       steer(dt);
       accelerate();
       integrate(dt);
@@ -1163,6 +1486,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (history.length > HIST_MAX) history.shift();
       }
     },
+    /** Median-barrier bans: keys of the movements that are not simulated. */
+    get banned() { return bannedKeys.slice(); },
+    /** Per bus stop: how many vehicles of each class passed (seen), were picked to stop (flagged) and actually stopped. */
+    objectStats() { return JSON.parse(JSON.stringify(objStats)); },
+    get dwelling() { return dwellCount; },
     signalState(key) { return sigMap.get(key) || "none"; },
     phaseIndex() { return isSignal ? sigIdx : null; },
     phaseInfo() { return isSignal ? { index: sigIdx, sub: sigSub, remaining: sigRem } : null; },
@@ -1186,7 +1514,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let dsum = 0, dcnt = 0, queueTot = 0, jammed = 0;
       for (const id in appr) per[id] = { queue: 0, throughput_vph: 0, avg_delay_s: 0 };
       for (const v of vehicles) {
-        if (v.region === 0 && v.v < 1) { per[v.from].queue++; queueTot++; }
+        if (v.region === 0 && v.v < 1 && !v.dwell) { per[v.from].queue++; queueTot++; }
         if (v.jam) jammed++;
       }
       const win = Math.min(300, Math.max(time, 1));

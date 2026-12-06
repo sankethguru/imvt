@@ -166,7 +166,7 @@ def test_overpass_query_contents():
     assert "around:150,12.971600,77.594600" in q
     assert "highway" in q and "primary" in q and "residential_link" not in q
     assert "trunk_link" in q
-    assert "service" not in q
+    assert "service" not in q.replace('["highway"="service"]["bus"="yes"]', "")  # only bus=yes service ways (bays)
     assert q.rstrip().endswith("out body;")
     assert "around:120," in osm.overpass_query(LAT0, LON0)
 
@@ -612,3 +612,79 @@ def test_analytic_results_ignore_shape():
         a.shape = []
         a.bearing_deg = by_id(curved)[a.id].bearing_deg
     assert analytic.evaluate(curved).model_dump() == analytic.evaluate(straight).model_dump()
+
+
+# ------------------------------------------------------------------ bus stops (v0.7)
+
+
+def _ll(x: float, y: float) -> tuple[float, float]:
+    """lat/lon of a point x metres east and y metres north of the junction centre."""
+    return LAT0 + y / M_PER_DEG_LAT, LON0 + x / (M_PER_DEG_LAT * math.cos(math.radians(LAT0)))
+
+
+def _bus_fixture() -> dict:
+    """The 4-way cross plus synthetic bus stop nodes (generic, arbitrary positions)."""
+    data = load("cross_4way")
+    els = data["elements"]
+
+    def node(i, x, y, **tags):
+        lat, lon = _ll(x, y)
+        els.append({"type": "node", "id": i, "lat": lat, "lon": lon, **({"tags": tags} if tags else {})})
+
+    node(100, 5, 40, highway="bus_stop")  # N arm, east of the centreline: entry side (left of inbound traffic)
+    node(101, -5, 60, highway="bus_stop")  # N arm, west: exit side
+    node(102, 50, -5, highway="bus_stop")  # E arm, south: entry side
+    node(103, -4, -70, highway="bus_stop", bus_bay="yes")  # S arm, west: entry side, tagged bay
+    node(104, -80, 3, public_transport="platform")  # W arm, north: entry side, bay by a parallel service way
+    node(105, 5, 43, public_transport="platform")  # beside stop 100 on the same arm and side: dropped
+    node(106, 30, 30, highway="bus_stop")  # 30 m from any arm: ignored
+    node(107, 5, 400, highway="bus_stop")  # beyond the arm: ignored
+    node(110, -70, 8)
+    node(111, -90, 8)
+    els.append({"type": "way", "id": 2001, "nodes": [110, 111], "tags": {"highway": "service", "bus": "yes"}})
+    return data
+
+
+def test_bus_stops_land_on_the_right_arm_side_and_kind():
+    sc = osm.extract_junction(_bus_fixture(), LAT0, LON0)
+    stops = {(o.road, o.side): o for o in sc.objects}
+    assert all(o.type == "bus_stop" for o in sc.objects)
+    assert set(stops) == {("N", "entry"), ("N", "exit"), ("E", "entry"), ("S", "entry"), ("W", "entry")}
+    assert len(sc.objects) == 5  # the platform beside stop 100 and the two far nodes are dropped
+    assert stops[("N", "entry")].s_m == pytest.approx(40, abs=2)
+    assert stops[("N", "exit")].s_m == pytest.approx(60, abs=2)
+    assert stops[("E", "entry")].s_m == pytest.approx(50, abs=2)
+    assert stops[("S", "entry")].s_m == pytest.approx(70, abs=2)
+    assert stops[("W", "entry")].s_m == pytest.approx(80, abs=2)
+    kinds = {k: o.stop_kind for k, o in stops.items()}
+    assert kinds[("S", "entry")] == "bay"  # bus_bay tag
+    assert kinds[("W", "entry")] == "bay"  # parallel highway=service + bus=yes way
+    assert kinds[("N", "entry")] == kinds[("N", "exit")] == kinds[("E", "entry")] == "kerbside"
+    assert len({o.id for o in sc.objects}) == 5
+    assert all(o.buses_per_hour is None for o in sc.objects)
+
+
+def test_service_way_far_or_not_parallel_is_not_a_bay():
+    data = _bus_fixture()
+    for el in data["elements"]:
+        if el["id"] in (110, 111):  # move the service way 40 m away from the W arm
+            el["lat"] = el["lat"] + 40 / M_PER_DEG_LAT
+    sc = osm.extract_junction(data, LAT0, LON0)
+    assert next(o for o in sc.objects if o.road == "W").stop_kind == "kerbside"
+
+
+def test_no_bus_stops_means_no_objects():
+    assert osm.extract_junction(load("cross_4way"), LAT0, LON0).objects == []
+
+
+def test_bus_stop_import_runs_through_the_analytic_engine():
+    from imvt.engine import analytic
+
+    sc = osm.extract_junction(_bus_fixture(), LAT0, LON0)
+    res = analytic.evaluate(sc)
+    assert any("bus stop" in n.lower() or "bus bay" in n.lower() for n in res.notes)
+
+
+def test_overpass_query_asks_for_bus_stops():
+    q = osm.overpass_query(LAT0, LON0, 150)
+    assert '"highway"="bus_stop"' in q and '"public_transport"="platform"' in q and '"bus"="yes"' in q

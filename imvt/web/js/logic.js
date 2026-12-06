@@ -1,9 +1,9 @@
 // Pure helper functions for the IMVT frontend. No DOM access: importable from Node.
 
 export const TURNS = ["left", "through", "right", "u_turn"];
-export const VEHICLE_CLASSES = ["two_wheeler", "auto", "car", "bus", "truck", "bicycle"];
+export const VEHICLE_CLASSES = ["two_wheeler", "auto", "car", "taxi", "bus", "truck", "bicycle"];
 export const VEHICLE_LABELS = {
-  two_wheeler: "Two-wheeler", auto: "Auto-rickshaw", car: "Car",
+  two_wheeler: "Two-wheeler", auto: "Auto-rickshaw", car: "Car", taxi: "Taxi",
   bus: "Bus", truck: "Truck", bicycle: "Bicycle",
 };
 export const TURN_LABELS = { left: "Left", through: "Through", right: "Right", u_turn: "U-turn" };

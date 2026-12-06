@@ -27,6 +27,7 @@
  *      play(), pause(), setSpeed(x), reset(seed), setDemand(x), setTwoWheelerShare(f), onTick(fn)->off }
  */
 import { createSim, VEHICLE_TYPES, laneMarkingAlpha } from "./sim.js";
+import * as DR from "./draw-roads.js";
 import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot } from "./draw-roads.js";
 
 const DT = 0.1;
@@ -136,7 +137,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
       <label><input type="checkbox" data-a="heat"> Heat</label>
       <button data-a="theme" title="Toggle light / dark">Theme</button>
     </div>` : ""}
-    <div class="simv-legend">${[["two_wheeler", "2-wheeler"], ["auto", "Auto"], ["car", "Car"], ["bus", "Bus"], ["truck", "Truck"], ["bicycle", "Bicycle"]]
+    <div class="simv-legend">${[["two_wheeler", "2-wheeler"], ["auto", "Auto"], ["car", "Car"], ["taxi", "Taxi"], ["bus", "Bus"], ["truck", "Truck"], ["bicycle", "Bicycle"]]
       .map(([k, n]) => `<span><i style="background:${VEHICLE_TYPES[k].color}"></i>${n}</span>`).join("")}<span><i style="background:#ef4444"></i>Jammed</span></div>`;
   container.appendChild(root);
   const canvas = root.querySelector("canvas.simv-main");
@@ -175,8 +176,10 @@ export function createSimView(container, scenario, geometry, opts = {}) {
   function buildLayer() {
     const off = newCanvas();
     drawRoads(off.getContext("2d"), geometry, frameTf(), { palette: colours(), laneMarkingAlpha: laneMarkingAlpha(scenario.lane_discipline ?? 1) });
+    if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(off.getContext("2d"), geometry, scenario, { tf: frameTf(), palette: colours(), layer: "static" });
     return off;
   }
+  const hasObjects = () => Array.isArray(scenario.objects) && scenario.objects.length > 0;
   function buildDeckLayer() {
     if (!hasDecks(geometry)) return null;
     const off = newCanvas();
@@ -235,6 +238,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     const tf = frameTf();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(layer, 0, 0);
+    if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignalsShared(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (heat) drawHeatShared(ctx, sim.vehicles, tf);
     drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry });

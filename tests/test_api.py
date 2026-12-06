@@ -17,6 +17,7 @@ from imvt.models import (
     Control,
     Movement,
     MovementRef,
+    Placement,
     Results,
     Scenario,
     SignalPhase,
@@ -627,6 +628,57 @@ def test_compare_rejects_oversized_proposed(client, monkeypatch):
     resp = client.post("/api/compare", json=body)
     assert resp.status_code == 422
     assert called == []
+
+
+def _with_objects(scen: Scenario, n: int) -> dict:
+    objs = [Placement(id=f"o{i}", type="speed_breaker", road="N", s_m=10 + i * 5) for i in range(n)]
+    return scen.model_copy(update={"objects": objs}).model_dump(mode="json")
+
+
+def test_evaluate_and_compare_accept_objects(client):
+    base = _volumed("Base", 300)
+    stop = Placement(id="b1", type="bus_stop", road="N", s_m=25)
+    prop = base.model_copy(update={"objects": [stop], "name": "With stop"})
+    resp = client.post("/api/evaluate", json={"scenario": prop.model_dump(mode="json")})
+    assert resp.status_code == 200, resp.text
+    assert any("Kerbside bus stop on N" in n for n in resp.json()["notes"])
+    resp = client.post(
+        "/api/compare", json={"baseline": base.model_dump(mode="json"), "proposed": prop.model_dump(mode="json")}
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["baseline"]["notes"] == [] and data["proposed"]["notes"]
+    assert data["delta_avg_delay_s"] > 0
+
+
+def test_object_limit_is_40(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(engine_pkg, "evaluate", lambda scenario, engine="analytic": called.append(1) or _results("x"))
+    base = _simple_scenario()
+    assert client.post("/api/evaluate", json={"scenario": _with_objects(base, 40)}).status_code == 200
+    resp = client.post("/api/evaluate", json={"scenario": _with_objects(base, 41)})
+    assert resp.status_code == 422 and "at most 40 built objects" in resp.json()["detail"]
+    called.clear()
+    body = {"baseline": _with_objects(base, 41), "proposed": _with_objects(base, 1)}
+    assert client.post("/api/compare", json=body).status_code == 422
+    body = {"baseline": _with_objects(base, 1), "proposed": _with_objects(base, 41)}
+    assert client.post("/api/compare", json=body).status_code == 422
+    assert called == []
+
+
+def test_object_on_unknown_road_is_422(client):
+    body = _simple_scenario().model_dump(mode="json")
+    body["objects"] = [{"id": "x", "type": "bus_stop", "road": "Z"}]
+    assert client.post("/api/evaluate", json={"scenario": body}).status_code == 422
+
+
+@pytest.mark.skipif(not sumo.is_available(), reason="SUMO not installed")
+def test_evaluate_with_objects_on_sumo(client):
+    scen = _volumed("Sumo", 200)
+    scen = scen.model_copy(update={"objects": [Placement(id="b1", type="bus_stop", road="N", s_m=40)]})
+    resp = client.post("/api/evaluate", json={"scenario": scen.model_dump(mode="json"), "engine": "sumo"})
+    assert resp.status_code == 200, resp.text
+    assert any("Bus stop b1 on N" in n for n in resp.json()["notes"])
 
 
 # --- junctions (candidates) ------------------------------------------------------------

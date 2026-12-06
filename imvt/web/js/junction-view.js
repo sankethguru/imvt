@@ -4,11 +4,13 @@ import { underpassShapes } from "./underpass.js";
 import { deckSpines } from "./deck.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { losColor } from "./logic.js";
+import { placementShape, speedBreakerStripes } from "./objects.js";
 
 const NS = "http://www.w3.org/2000/svg";
 export const VIEW_LEN = 46;          // m of each arm shown beyond the stop line
 export const CURVED_VIEW_LEN = 85;   // curved arms are shown further so the bend is visible
-const vl = (a) => (a.curved ? Math.min(CURVED_VIEW_LEN, Math.max(VIEW_LEN, a.length)) : VIEW_LEN);
+let viewExtra = new Map();   // arm id -> metres that its built objects need beyond VIEW_LEN
+const vl = (a) => Math.min(a.length, Math.max(a.curved ? Math.min(CURVED_VIEW_LEN, Math.max(VIEW_LEN, a.length)) : VIEW_LEN, viewExtra.get(a.id) || 0));
 const SIGNAL = { red: "#e5484d", amber: "#f5a623", green: "#2bb673" };
 const TURN_COLOURS = { left: "#7cc6ff", through: "#ffffff", right: "#ffcf70", u_turn: "#e3a6ff" };
 let uid = 0;
@@ -68,6 +70,72 @@ const kindOf = (turn) => (turn === "left" ? "L" : turn === "through" ? "T" : "R"
  * Render the junction into `container`.
  * opts: { phaseIndex = null, highlight = null, results = null }
  */
+/** SVG drawing of the built objects (bus stops, barricades, ...), the same look as draw-roads.js drawObjects. World y is up, SVG y is down. */
+function objectsGroup(geometry, scenario) {
+  const g = el("g", { class: "jv-objects" });
+  const stripe = (pts, w, a, b, dash) => {
+    g.append(el("path", { d: dPath(pts), fill: "none", stroke: a, "stroke-width": w, "stroke-linejoin": "round" }),
+      el("path", { d: dPath(pts), fill: "none", stroke: b, "stroke-width": w, "stroke-dasharray": `${dash} ${dash}` }));
+  };
+  const dots = (pts, step, r, fill, stroke) => {
+    let carry = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [ax, ay] = pts[i], [bx, by] = pts[i + 1], l = Math.hypot(bx - ax, by - ay);
+      for (let d = carry; d <= l; d += step) g.append(el("circle", { cx: r2(ax + ((bx - ax) * d) / (l || 1)), cy: r2(-(ay + ((by - ay) * d) / (l || 1))), r: r, fill, stroke, "stroke-width": 0.08 }));
+      carry = ((carry - l) % step + step) % step;
+    }
+  };
+  const cone = (x, y, r) => g.append(el("circle", { cx: r2(x), cy: r2(-y), r, fill: "#ff7a1a", stroke: "#fff", "stroke-width": r * 0.45 }));
+  const list = scenario.objects || [];
+  const shapes = list.map((o) => placementShape(geometry, o)).filter(Boolean);
+  for (const sh of shapes) {
+    if (sh.type === "bus_stop") {
+      if (sh.bay) g.append(el("path", { d: dPath(sh.bayPolygon, true), class: "jv-bay", stroke: "var(--jv-kerb)", "stroke-width": 0.3 }));
+      g.append(el("path", { d: dPath(sh.box, true), fill: "#f5c400", "fill-opacity": 0.16, stroke: "#f5c400", "stroke-width": 0.22, "stroke-dasharray": "0.9 0.5" }));
+      const mid = sh.boxMid;
+      const ang = 0;
+      g.append(el("text", { transform: `translate(${r2(mid[0])} ${r2(-mid[1])}) rotate(${r2(-ang)})`, "text-anchor": "middle", "dominant-baseline": "central", "font-size": 1.35, "font-weight": 800, fill: "#f5c400", text: "BUS" }));
+    }
+  }
+  for (const sh of shapes) {
+    const o = sh.type;
+    if (o === "speed_breaker") {
+      g.append(el("path", { d: dPath(sh.polygon, true), fill: "#111418", stroke: "rgba(0,0,0,.55)", "stroke-width": 0.12 }));
+      for (const P of speedBreakerStripes(geometry, sh)) g.append(el("path", { d: dPath(P, true), fill: "#f5c400", "clip-path": "none" }));
+      g.append(el("path", { d: dPath(sh.polygon, true), fill: "none", stroke: "rgba(0,0,0,.55)", "stroke-width": 0.14 }));
+    } else if (o === "median_barrier") {
+      g.append(el("path", { d: dPath(sh.path), fill: "none", stroke: "#6f7885", "stroke-width": 0.62, "stroke-linecap": "round" }), el("path", { d: dPath(sh.path), fill: "none", stroke: "#aeb6c1", "stroke-width": 0.3, "stroke-linecap": "round" }));
+      dots(sh.path, 2.5, 0.26, "#e8edf3", "#4a525d");
+    } else if (o === "kerb_railing") {
+      g.append(el("path", { d: dPath(sh.path), fill: "none", stroke: "#c9d1da", "stroke-width": 0.2, "stroke-linecap": "round" }));
+      dots(sh.path, 2, 0.17, "#f2f5f8", "#394049");
+    } else if (o === "barricade") {
+      const poly = sh.polygon, half = poly.length / 2;
+      g.append(el("path", { d: dPath(poly, true), fill: "#ff7a1a", "fill-opacity": 0.2, stroke: "none" }));
+      const A = poly.slice(0, half), B = poly.slice(half).reverse();
+      for (const edge of [A, B]) stripe(edge, 0.5, "#ff7a1a", "#ffffff", 1);
+      stripe([A[0], B[0]], 0.62, "#ff7a1a", "#ffffff", 1); stripe([A[A.length - 1], B[B.length - 1]], 0.62, "#ff7a1a", "#ffffff", 1);
+      for (const [p0, p1] of sh.taper || []) {
+        const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]); if (len < 0.5) continue;
+        const n = Math.max(2, Math.round(len / 4));
+        for (let i = 0; i <= n; i++) cone(p0[0] + ((p1[0] - p0[0]) * i) / n, p0[1] + ((p1[1] - p0[1]) * i) / n, 0.36);
+      }
+    }
+  }
+  for (const sh of shapes) {
+    if (sh.type !== "bus_stop") continue;
+    const s = sh.shelter, deg = -(s.angle * 180) / Math.PI;
+    g.append(el("g", { transform: `translate(${r2(s.x)} ${r2(-s.y)}) rotate(${r2(deg)}) scale(1 ${s.outward > 0 ? 1 : -1})` },
+      el("rect", { x: -2.2, y: -0.75, width: 4.4, height: 1.5, rx: 0.2, fill: "#1f6f8b", stroke: "rgba(0,0,0,.35)", "stroke-width": 0.1 }),
+      el("rect", { x: -1.95, y: -0.5, width: 3.9, height: 0.7, rx: 0.12, fill: "#4db3d3" }),
+      ...[0, 1, 2].map((i) => el("circle", { cx: (i - 1) * 0.95, cy: -1.15, r: 0.3, fill: ["#e05a47", "#2f6fed", "#3a9a5b", "#f2c230"][(sh.id.length + i) % 4], stroke: "#2a2118", "stroke-width": 0.08 }))));
+    const sg = sh.forward > 0 ? 1 : -1, hd = sh.centre.angle;
+    const px = s.x + Math.cos(hd) * 3.6 * sg, py = s.y + Math.sin(hd) * 3.6 * sg;
+    g.append(el("circle", { cx: r2(px), cy: r2(-py), r: 0.6, fill: "#1d5fd0", stroke: "#fff", "stroke-width": 0.1 }), el("rect", { x: r2(px - 0.3), y: r2(-py - 0.16), width: 0.6, height: 0.32, rx: 0.08, fill: "#fff" }));
+  }
+  return g;
+}
+
 export function renderJunction(container, scenario, opts = {}) {
   const id = `jv${++uid}`;
   const svg = el("svg", { class: "jv", role: "img", preserveAspectRatio: "xMidYMid meet", xmlns: NS });
@@ -81,6 +149,11 @@ export function renderJunction(container, scenario, opts = {}) {
     svg.replaceChildren();
     geom = buildGeometry(scenario);
     const { arms, movements } = geom;
+    viewExtra = new Map();
+    for (const o of scenario.objects || []) {   // roads with built objects are shown far enough to see them
+      const sh = placementShape(geom, o);
+      if (sh) viewExtra.set(o.road, Math.max(viewExtra.get(o.road) || 0, sh.s1 + (sh.taper ? 32 : 8)));
+    }
     const control = scenario.control || { type: "signal", phases: [] };
     const isSignal = control.type === "signal";
     const rb = geom.roundabout;
@@ -286,6 +359,7 @@ export function renderJunction(container, scenario, opts = {}) {
       gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbMinus + 0.4), onArm(a, D + 2.7, a.kerbPlus - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
     }
     root.append(gM);
+    root.append(objectsGroup(geom, scenario));
 
     // underpass: cuttings on each side, portals at the junction box, the tunnel as a dashed outline under the junction
     const unders = movements.filter((m) => m.allowed && m.gradeSep === "underpass" && m.tunnel);

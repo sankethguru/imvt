@@ -13,6 +13,7 @@
 import { buildGeometry } from "./geom.js";
 import { createSim, laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
+import * as DR from "./draw-roads.js";
 import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot } from "./draw-roads.js";
 
 /* geo.js (Agent E) with a local fallback of the same signature so this module never fails to load. */
@@ -198,6 +199,8 @@ export function createSimLayer(L, map, opts = {}) {
   }
   const newCanvas = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
 
+  const hasObjects = () => { const sc = core.scenario; return !!(sc && Array.isArray(sc.objects) && sc.objects.length); };
+
   function draw() {
     if (!state.added || !map._loaded) return;
     const geometry = core.geometry, sim = core.sim;
@@ -212,12 +215,14 @@ export function createSimLayer(L, map, opts = {}) {
       const sc = off.getContext("2d");
       sc.setTransform(1, 0, 0, 1, 0, 0); sc.clearRect(0, 0, off.width, off.height);
       drawRoads(sc, geometry, tf, { mode: "map", asphaltOpacity: state.asphaltOpacity, ground: false, createCanvas: newCanvas, laneMarkingAlpha: mark });
+      if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(sc, geometry, core.scenario, { tf, palette: roadPalette("map"), layer: "static" });
       state.staticCanvas = off; state.staticKey = key; state.deckKey = "";
     }
     const cl = roadPalette("map");
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(state.staticCanvas, 0, 0);
+    if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, core.scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignals(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (state.heat) drawHeat(ctx, sim.vehicles, tf);
     drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false });

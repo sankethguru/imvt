@@ -300,3 +300,60 @@ test("setArmBearing rotates a curved road's chain; setLength ignored on curved r
   const geomT = buildGeometry(t);
   assert.ok(geomT.arms.find((a) => a.id === "N").curved);
 });
+
+/* ---------- built objects (v0.7) ---------- */
+import * as O from "../imvt/web/js/objects.js";
+
+test("objects: add, update (clamped), move, remove; old files without objects work; input never mutated", () => {
+  const s = blank();
+  assert.deepEqual(E.getObjects(s), []);
+  const stop = O.newObject(s, O.itemByKey("bus_stop"), { road: "N", side: "entry", s_m: 25 });
+  const a = E.addObject(s, stop);
+  assert.notEqual(a, s); assert.equal(s.objects, undefined); assert.equal(E.getObjects(a).length, 1);
+  assert.equal(E.addObject(a, stop), a, "duplicate id is rejected");
+  assert.equal(E.addObject(a, { ...stop, id: "zz", road: "Q" }), a, "unknown road is rejected");
+  const b = E.updateObject(a, "bs1", { buses_per_hour: 9999, stop_share: { car: 3 }, dwell_s: { bus: -5 }, s_m: 410 });
+  const o = E.getObject(b, "bs1");
+  assert.equal(o.buses_per_hour, 600); assert.equal(o.stop_share.car, 1); assert.equal(o.stop_share.bus, 1); assert.equal(o.dwell_s.bus, 0); assert.equal(o.s_m, 400);
+  assert.equal(E.getObject(a, "bs1").s_m, 25);
+  assert.equal(E.updateObject(a, "bs1", { s_m: 25 }), a, "no-op returns the same scenario");
+  assert.equal(E.getObject(E.moveObject(a, "bs1", 40.26), "bs1").s_m, 40.3);
+  assert.equal(E.getObject(E.updateObject(a, "bs1", { buses_per_hour: null }), "bs1").buses_per_hour, null);
+  const c = E.removeObject(b, "bs1");
+  assert.deepEqual(E.getObjects(c), []);
+  assert.equal(E.removeObject(c, "bs1"), c);
+});
+
+test("objects: road edits prune objects that no longer make sense", () => {
+  let s = blank();
+  const put = (item, f) => { s = E.addObject(s, O.newObject(s, O.itemByKey(item), f)); };
+  put("barricade", { road: "N", side: "entry", s_m: 20, length_m: 40, lanes: [0, 1] });
+  put("bus_stop", { road: "E", side: "exit", s_m: 30 });
+  put("median_barrier", { road: "S", side: "entry", s_m: 15 });
+  put("speed_breaker", { road: "W", side: "entry", s_m: 40 });
+  assert.equal(E.getObjects(s).length, 4);
+  // fewer entry lanes on N: the barricade may no longer close every lane
+  const fewer = E.setLanes(s, "N", "entry", 1);
+  assert.equal(E.getObjects(fewer).some((o) => o.type === "barricade"), false, "one lane left: closing it is not allowed");
+  const two = E.setLanes(E.setLanes(s, "N", "entry", 3), "N", "entry", 2);
+  assert.deepEqual(E.getObject(two, "bar1").lanes, [0, 1].slice(0, 1), "lanes trimmed so one stays open");
+  // exit lanes of E removed: its exit-side stop goes
+  assert.equal(E.getObjects(E.setLanes(s, "E", "exit", 0)).some((o) => o.id.startsWith("bs")), false);
+  // S becomes one-way: no median to put a barrier on
+  assert.equal(E.getObjects(E.setOneWay(s, "S", "entry")).some((o) => o.type === "median_barrier"), false);
+  // deleting a road takes its objects with it
+  const gone = E.deleteArm(s, "W");
+  assert.equal(E.getObjects(gone).some((o) => o.road === "W"), false);
+  assert.equal(E.getObjects(gone).length, 3);
+  assert.deepEqual(E.validateModel(gone), []);
+  // rotating keeps them (they are road-relative)
+  assert.equal(E.getObjects(E.rotateAll(s, 30)).length, 4);
+});
+
+test("objects: clearObjects", () => {
+  let s = blank();
+  s = E.addObject(s, O.newObject(s, O.itemByKey("speed_breaker"), { road: "N", s_m: 30 }));
+  s = E.addObject(s, O.newObject(s, O.itemByKey("speed_breaker"), { road: "E", s_m: 30 }));
+  assert.equal(E.getObjects(E.clearObjects(s, "N")).length, 1);
+  assert.equal(E.getObjects(E.clearObjects(s)).length, 0);
+});

@@ -17,6 +17,7 @@ import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel } 
 import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { deckSpines } from "./deck.js";
+import { placementShape, speedBreakerStripes } from "./objects.js";
 
 export const ARM_LEN = 120;
 export const SIGNAL_COLOURS = { green: "#22d36b", amber: "#ffb020", red: "#ff4040" };
@@ -606,6 +607,7 @@ export function drawSignals(ctx, geometry, signalState, tf, opts = {}) {
 }
 
 /* ------------------------------------ vehicles ------------------------------------ */
+let HAZARD_ON = true;   // blink phase of the hazard lights (set by drawVehicles from opts.time or the wall clock)
 /** Draw one vehicle. The context must already be in the metres transform. `px` = metres per CSS pixel (for minimum sizes). */
 export function drawVehicle(c, v, cl, px = 0.1) {
   const T = VEHICLE_TYPES[v.type];
@@ -634,6 +636,12 @@ export function drawVehicle(c, v, cl, px = 0.1) {
     } else if (v.type === "truck") {
       c.fillRect(len * 0.28, -wid / 2 + 0.25, len * 0.14, wid - 0.5);
       c.fillStyle = "rgba(0,0,0,.18)"; c.fillRect(-len / 2 + 0.2, -wid / 2 + 0.2, len * 0.62, wid - 0.4);
+    } else if (v.type === "taxi") {
+      c.fillRect(len * 0.12, -wid / 2 + 0.18, len * 0.2, wid - 0.36);
+      c.fillRect(-len * 0.4, -wid / 2 + 0.22, len * 0.1, wid - 0.44);
+      c.fillStyle = "#111418"; c.fillRect(-len / 2 + 0.12, -wid * 0.09, len - 0.24, wid * 0.18);           // black stripe along the body
+      c.fillStyle = "#fff4b8"; rrect(c, -len * 0.08, -wid * 0.2, len * 0.16, wid * 0.4, 0.12); c.fill();        // roof sign
+      c.fillStyle = "#111418"; c.fillRect(-len * 0.04, -wid * 0.05, len * 0.08, wid * 0.1);
     } else if (v.type === "auto") {
       c.fillRect(len * 0.18, -wid / 2 + 0.2, len * 0.2, wid - 0.4);
       c.fillStyle = "rgba(15,23,42,.35)"; c.fillRect(-len / 2 + 0.15, -wid / 2 + 0.15, len * 0.5, wid - 0.3);
@@ -642,7 +650,12 @@ export function drawVehicle(c, v, cl, px = 0.1) {
       c.fillRect(-len * 0.4, -wid / 2 + 0.22, len * 0.1, wid - 0.44);
     }
   }
-  if (v.acc < -1.2 || (v.stopped && v.region === 0)) { // brake lights
+  if (v.hazard && HAZARD_ON) { // hazard lights while stopped at a bus stop: amber at all four corners
+    c.fillStyle = "#ffb000"; c.shadowColor = "#ffb000"; c.shadowBlur = 6;
+    const r = Math.max(0.17, 1.6 * px);
+    for (const [x, y] of [[len / 2 - 0.12, -wid / 2 + 0.12], [len / 2 - 0.12, wid / 2 - 0.12], [-len / 2 + 0.12, -wid / 2 + 0.12], [-len / 2 + 0.12, wid / 2 - 0.12]]) { c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill(); }
+    c.shadowBlur = 0;
+  } else if (v.acc < -1.2 || (v.stopped && v.region === 0)) { // brake lights
     c.fillStyle = "rgba(255,60,60,.9)";
     c.fillRect(-len / 2 - 0.02, -wid * 0.42, 0.14, wid * 0.22); c.fillRect(-len / 2 - 0.02, wid * 0.2, 0.14, wid * 0.22);
   }
@@ -668,6 +681,7 @@ function movesByKey(geometry) {
 export function drawVehicles(ctx, vehicles, tf, opts = {}) {
   const cl = opts.palette || roadPalette(opts.mode || "dark");
   const px = (tf.dpr || 1) / tf.scale;
+  HAZARD_ON = Math.floor((opts.time != null ? opts.time : Date.now() / 1000) / 0.45) % 2 === 0;
   const want = opts.gradeSeparated;
   const geo = opts.geometry || activeGeometry;
   const idx = geo && hasUnderpass(geo) ? movesByKey(geo) : null;
@@ -700,4 +714,229 @@ export function drawHeat(ctx, vehicles, tf) {
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(v.x, v.y, 5, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
+}
+
+
+/* ------------------------------------ built objects (Build palette) ------------------------------------ */
+export const OBJECT_COLOURS = {
+  shelter: "#1f6f8b", shelterHi: "#4db3d3", busBox: "#f5c400", cone: "#ff7a1a", stripe: "#ff7a1a", stripeAlt: "#ffffff",
+  rail: "#c9d1da", railShadow: "rgba(0,0,0,.45)", balustrade: "#aeb6c1", hump: "#f5c400", humpAlt: "#111418",
+  ok: "#22c55e", bad: "#ef4444", select: "#2f81f7",
+};
+const PEOPLE = ["#e8b4a0", "#2f6fed", "#e05a47", "#3a9a5b", "#f2c230", "#c084fc"];
+const hashId = (id) => { let h = 7; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h; };
+
+function strokeStriped(c, pts, width, a, b, dash) {
+  if (pts.length < 2) return;
+  c.lineCap = "butt"; c.lineJoin = "round";
+  c.setLineDash([]); c.strokeStyle = a; c.lineWidth = width; strokePath(c, pts);
+  c.setLineDash([dash, dash]); c.strokeStyle = b; c.lineWidth = width; strokePath(c, pts);
+  c.setLineDash([]);
+}
+function dotsAlong(pts, step, offset = 0) {
+  const out = [];
+  let carry = offset;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
+    const l = Math.hypot(bx - ax, by - ay);
+    for (let d = carry; d <= l + 1e-9; d += step) out.push([ax + ((bx - ax) * d) / (l || 1), ay + ((by - ay) * d) / (l || 1), Math.atan2(by - ay, bx - ax)]);
+    carry = ((carry - l) % step + step) % step;
+    if (carry === 0 && out.length) carry = 0;
+  }
+  return out;
+}
+function cone(c, x, y, r) {
+  c.fillStyle = "rgba(0,0,0,.35)"; c.beginPath(); c.arc(x + r * 0.2, y - r * 0.2, r, 0, Math.PI * 2); c.fill();
+  c.fillStyle = OBJECT_COLOURS.cone; c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#fff"; c.beginPath(); c.arc(x, y, r * 0.55, 0, Math.PI * 2); c.fill();
+  c.fillStyle = OBJECT_COLOURS.cone; c.beginPath(); c.arc(x, y, r * 0.25, 0, Math.PI * 2); c.fill();
+}
+/** Text painted on the road, reading along `angle` (math radians). The context is in the y-up metres transform. */
+function roadText(c, text, x, y, angle, size, colour) {
+  c.save(); c.translate(x, y); c.rotate(angle); c.scale(1, -1);
+  c.font = `800 ${size}px system-ui, "Segoe UI", sans-serif`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillStyle = colour;
+  c.fillText(text, 0, size * 0.04);
+  c.restore();
+}
+
+function drawShelter(c, sh, px) {
+  const s = sh.shelter;
+  const k = Math.min(4, Math.max(1, (9 * px) / 1.5));
+  c.save();
+  c.translate(s.x, s.y); c.rotate(s.angle);
+  if (s.outward > 0) c.scale(1, -1);   // local +y points away from the carriageway
+  c.translate(0, (k - 1) * 0.75); c.scale(k, k);
+  c.fillStyle = "rgba(0,0,0,.35)"; rrect(c, -2.2 + 0.2, -0.75 - 0.2, 4.4, 1.5, 0.2); c.fill();
+  c.fillStyle = OBJECT_COLOURS.shelter; rrect(c, -2.2, -0.75, 4.4, 1.5, 0.2); c.fill();
+  c.fillStyle = OBJECT_COLOURS.shelterHi; rrect(c, -1.95, -0.52, 3.9, 0.7, 0.12); c.fill();
+  c.strokeStyle = "rgba(255,255,255,.75)"; c.lineWidth = Math.max(0.06, 1 * px / k);
+  c.beginPath(); c.moveTo(-2.0, 0.62); c.lineTo(2.0, 0.62); c.stroke();
+  c.restore();
+  // sign pole with a round bus sign at the front of the stopping box (where the driver pulls up)
+  const sg = sh.forward > 0 ? 1 : -1;
+  const head = sh.centre.angle;
+  const pole = [s.x + Math.cos(head) * 3.6 * sg, s.y + Math.sin(head) * 3.6 * sg];
+  const r = Math.max(0.55, 4.5 * px);
+  c.fillStyle = "rgba(0,0,0,.35)"; c.beginPath(); c.arc(pole[0] + r * 0.2, pole[1] - r * 0.2, r, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#1d5fd0"; c.beginPath(); c.arc(pole[0], pole[1], r, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = "#fff"; c.lineWidth = Math.max(0.05, r * 0.12); c.stroke();
+  c.fillStyle = "#fff"; rrect(c, pole[0] - r * 0.5, pole[1] - r * 0.28, r, r * 0.56, r * 0.14); c.fill();
+  c.fillStyle = "#1d5fd0"; c.fillRect(pole[0] - r * 0.38, pole[1] - r * 0.12, r * 0.76, r * 0.12);
+}
+
+function drawBusStopGround(c, sh, px, cl) {
+  if (sh.bay) {
+    c.fillStyle = cl.asphalt; tracePoly(c, sh.bayPolygon); c.fill();
+    c.lineJoin = "round"; c.strokeStyle = cl.kerb; c.lineWidth = Math.max(0.2, 1.6 * px); strokePath(c, sh.bayEdge);
+  }
+  // yellow stopping box on the lane (or in the bay)
+  c.fillStyle = "rgba(245,196,0,.16)"; tracePoly(c, sh.box); c.fill();
+  c.strokeStyle = OBJECT_COLOURS.busBox; c.lineWidth = Math.max(0.16, 1.4 * px); c.setLineDash([0.9, 0.5]); c.lineJoin = "miter";
+  tracePoly(c, sh.box); c.stroke(); c.setLineDash([]);
+  const size = 1.35;
+  if (size / px >= 7) {
+    const ang = 0;   // upright on the screen (north-up map), easier to read than road-legend orientation
+    const mid = sh.boxMid;
+    roadText(c, "BUS", mid[0], mid[1], ang, size, OBJECT_COLOURS.busBox);
+  }
+}
+
+function drawBarricade(c, sh, px) {
+  // closed-lane wash with diagonal hatching
+  c.save();
+  tracePoly(c, sh.polygon); c.fillStyle = "rgba(255,122,26,.16)"; c.fill(); c.clip();
+  const xs = sh.polygon.map((p) => p[0]), ys = sh.polygon.map((p) => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys), span = y1 - y0 + x1 - x0;
+  c.strokeStyle = "rgba(255,122,26,.42)"; c.lineWidth = Math.max(0.2, 1.2 * px);
+  const step = Math.max(2.4, 14 * px);
+  for (let d = 0; d <= span; d += step) { c.beginPath(); c.moveTo(x0, y0 + d); c.lineTo(x0 + d, y0); c.stroke(); }
+  c.restore();
+  // striped barrier boards along both long edges and across both ends
+  const poly = sh.polygon, half = poly.length / 2;
+  const edgeA = poly.slice(0, half), edgeB = poly.slice(half).reverse();
+  const bw = Math.max(0.42, 3 * px), dash = Math.max(0.9, 6 * px * 0.4 + 0.5);
+  strokeStriped(c, edgeA, bw, OBJECT_COLOURS.stripe, OBJECT_COLOURS.stripeAlt, dash);
+  strokeStriped(c, edgeB, bw, OBJECT_COLOURS.stripe, OBJECT_COLOURS.stripeAlt, dash);
+  strokeStriped(c, [edgeA[0], edgeB[0]], bw * 1.25, OBJECT_COLOURS.stripe, OBJECT_COLOURS.stripeAlt, dash);
+  strokeStriped(c, [edgeA[edgeA.length - 1], edgeB[edgeB.length - 1]], bw * 1.25, OBJECT_COLOURS.stripe, OBJECT_COLOURS.stripeAlt, dash);
+  // taper of cones on the approach side
+  const r = Math.max(0.34, 4.2 * px);
+  for (const line of sh.taper || []) {
+    const [p0, p1] = line, len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    if (len < 0.5) continue;
+    const n = Math.max(2, Math.round(len / Math.max(4, 18 * px)));
+    for (let i = 0; i <= n; i++) cone(c, p0[0] + ((p1[0] - p0[0]) * i) / n, p0[1] + ((p1[1] - p0[1]) * i) / n, r);
+  }
+  for (const q of [edgeA[0], edgeB[0], edgeA[edgeA.length - 1], edgeB[edgeB.length - 1]]) cone(c, q[0], q[1], r * 1.15);
+}
+
+function drawMedianBarrier(c, sh, px) {
+  const pts = sh.path;
+  c.lineCap = "round"; c.lineJoin = "round";
+  c.strokeStyle = "rgba(0,0,0,.45)"; c.lineWidth = Math.max(0.75, 5.4 * px); strokePath(c, pts.map((p) => [p[0] + 0.12, p[1] - 0.12]));
+  c.strokeStyle = "#6f7885"; c.lineWidth = Math.max(0.6, 4.6 * px); strokePath(c, pts);
+  c.strokeStyle = OBJECT_COLOURS.balustrade; c.lineWidth = Math.max(0.3, 2.4 * px); strokePath(c, pts);
+  const pr = Math.max(0.3, 2.8 * px);
+  for (const [x, y] of dotsAlong(pts, Math.max(2.5, 14 * px))) { c.fillStyle = "#e8edf3"; c.strokeStyle = "#4a525d"; c.lineWidth = Math.max(0.05, px * 0.8); c.beginPath(); c.arc(x, y, pr, 0, Math.PI * 2); c.fill(); c.stroke(); }
+}
+
+function drawKerbRailing(c, sh, px) {
+  const pts = sh.path;
+  c.lineCap = "round"; c.lineJoin = "round";
+  c.strokeStyle = OBJECT_COLOURS.railShadow; c.lineWidth = Math.max(0.16, 1.6 * px); strokePath(c, pts.map((p) => [p[0] + 0.1, p[1] - 0.1]));
+  c.strokeStyle = OBJECT_COLOURS.rail; c.lineWidth = Math.max(0.1, 1.1 * px); strokePath(c, pts);
+  const pr = Math.max(0.17, 1.6 * px);
+  for (const [x, y] of dotsAlong(pts, Math.max(2, 10 * px))) { c.fillStyle = "#f2f5f8"; c.strokeStyle = "#394049"; c.lineWidth = Math.max(0.04, px * 0.7); c.beginPath(); c.arc(x, y, pr, 0, Math.PI * 2); c.fill(); c.stroke(); }
+}
+
+function drawSpeedBreaker(c, sh, px, geometry) {
+  c.save();
+  tracePoly(c, sh.polygon); c.clip();
+  c.fillStyle = OBJECT_COLOURS.humpAlt; tracePoly(c, sh.polygon); c.fill();
+  c.fillStyle = OBJECT_COLOURS.hump;
+  for (const P of speedBreakerStripes(geometry, sh)) { tracePoly(c, P); c.fill(); }
+  c.restore();
+  c.strokeStyle = "rgba(0,0,0,.55)"; c.lineWidth = Math.max(0.08, px); tracePoly(c, sh.polygon); c.stroke();
+}
+
+/** Outline (selection / hover / ghost tint) of an object's footprint. */
+function outline(c, sh, colour, px, fillAlpha, dashed, strokeAlpha = 1) {
+  const polys = [sh.polygon];
+  if (sh.bayPolygon) polys.push(sh.bayPolygon);
+  const pad = Math.max(0.4, 3 * px);
+  for (const poly of polys) {
+    c.save();
+    if (sh.width < 1.2 && !sh.bayPolygon) { c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = colour; c.globalAlpha = 0.28; c.lineWidth = sh.width + pad * 2.2; strokePath(c, sh.path); c.globalAlpha = 1; }
+    c.fillStyle = colour; c.globalAlpha = fillAlpha; tracePoly(c, poly); c.fill(); c.globalAlpha = 1;
+    c.strokeStyle = colour; c.globalAlpha = strokeAlpha; c.lineWidth = Math.max(0.2, 2.2 * px); c.lineJoin = "round";
+    if (dashed) c.setLineDash([Math.max(0.8, 6 * px), Math.max(0.5, 4 * px)]);
+    tracePoly(c, poly); c.stroke();
+    c.restore();
+  }
+}
+
+/**
+ * Draw built objects (bus stops, bays, barricades, median barriers, kerb railings, speed breakers) in the metres space of `geometry`.
+ *   drawObjects(ctx, geometry, scenario, { tf, mode | palette, layer, time, selectedId, hoverId, ghost })
+ *   tf         transform (makeTransform); when omitted the context must already be in the metres transform
+ *   layer      "all" (default) | "static" (everything except the animated waiting people) | "live" (only the waiting people, draw every frame)
+ *   time       seconds, varies the count of waiting people
+ *   selectedId / hoverId  highlight an object by id
+ *   ghost      { ok: boolean }: draw scenario.objects as a translucent placement ghost tinted green (ok) or red
+ *   outlineOnly  draw only the highlight / ghost tint outlines (no object bodies); alpha (0..1) scales those outlines
+ * Roads must already be drawn. Objects on missing roads are skipped.
+ */
+export function drawObjects(ctx, geometry, scenario, opts = {}) {
+  const list = scenario && Array.isArray(scenario.objects) ? scenario.objects : [];
+  if (!list.length || !geometry) return;
+  const cl = opts.palette || roadPalette(opts.mode || "map");
+  const tf = opts.tf;
+  const px = tf ? (tf.dpr || 1) / tf.scale : (opts.px || 0.1);
+  const layer = opts.layer || "all";
+  const shapes = [];
+  for (const o of list) { const sh = placementShape(geometry, o); if (sh) shapes.push([o, sh, geometry.arms.find((a) => a.id === o.road)]); }
+  if (!shapes.length) return;
+  ctx.save();
+  if (tf) applyTransform(ctx, tf);
+  const time = opts.time || 0;
+  if (layer === "live") {
+    for (const [, sh] of shapes) if (sh.type === "bus_stop") drawShelterPeople(ctx, sh, px, time);
+    ctx.restore();
+    return;
+  }
+  const ghost = opts.ghost || null;
+  const k = opts.alpha == null ? 1 : opts.alpha;
+  if (!opts.outlineOnly) {
+    if (ghost) ctx.globalAlpha = 0.82;
+    const byType = (t) => shapes.filter(([, sh]) => sh.type === t);
+    for (const [, sh] of byType("bus_stop")) drawBusStopGround(ctx, sh, px, cl);
+    for (const [, sh] of byType("speed_breaker")) drawSpeedBreaker(ctx, sh, px, geometry);
+    for (const [, sh] of byType("median_barrier")) drawMedianBarrier(ctx, sh, px);
+    for (const [, sh] of byType("kerb_railing")) drawKerbRailing(ctx, sh, px);
+    for (const [, sh] of byType("barricade")) drawBarricade(ctx, sh, px);
+    for (const [, sh] of byType("bus_stop")) drawShelter(ctx, sh, px);
+    ctx.globalAlpha = 1;
+    if (layer === "all") for (const [, sh] of byType("bus_stop")) drawShelterPeople(ctx, sh, px, time);
+  }
+  for (const [o, sh] of shapes) {
+    if (ghost) outline(ctx, sh, ghost.ok ? OBJECT_COLOURS.ok : OBJECT_COLOURS.bad, px, (ghost.ok ? 0.28 : 0.38) * k, true, k);
+    else if (opts.selectedId === o.id) outline(ctx, sh, OBJECT_COLOURS.select, px, 0.2 * k, false, k);
+    else if (opts.hoverId === o.id) outline(ctx, sh, OBJECT_COLOURS.select, px, 0.1 * k, true, k);
+  }
+  ctx.restore();
+}
+
+function drawShelterPeople(c, sh, px, time) {
+  // people only (the shelter itself is drawn in the static layer)
+  const s = sh.shelter, k = Math.min(4, Math.max(1, (9 * px) / 1.5));
+  const seed = hashId(sh.id), n = Math.round(1 + 2.4 * (1 + Math.sin(time / 7 + (seed % 13))) + 0.9 * Math.sin(time / 2.3 + (seed % 7)));
+  c.save(); c.translate(s.x, s.y); c.rotate(s.angle); if (s.outward > 0) c.scale(1, -1); c.translate(0, (k - 1) * 0.75);
+  const pr = Math.max(0.27, (2.1 * px) / k);
+  for (let i = 0; i < Math.max(0, Math.min(6, n)); i++) {
+    const x = (-1.7 + ((i * 7 + (seed % 5)) % 6) * 0.68) * k, y = (-0.95 + 0.28 * (((seed >> 3) + i) % 2)) * k;
+    c.fillStyle = "rgba(0,0,0,.35)"; c.beginPath(); c.arc(x + pr * 0.25 * k, y - pr * 0.25 * k, pr * k, 0, Math.PI * 2); c.fill();
+    c.fillStyle = PEOPLE[(seed + i) % PEOPLE.length]; c.beginPath(); c.arc(x, y, pr * k, 0, Math.PI * 2); c.fill();
+    c.fillStyle = "#2a2118"; c.beginPath(); c.arc(x, y, pr * k * 0.5, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
 }
