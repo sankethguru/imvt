@@ -305,3 +305,133 @@ class Comparison(BaseModel):
 class LatLon(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Networks (v0.8): up to four junctions (a 2x2 grid) joined by link roads.
+#
+# Traffic is entered as Option A: veh/h entering from outside at each boundary arm (``inflows``) plus turn percentages
+# at every arm (``turns``). Movement volumes inside each junction's Scenario are derived by the network solver
+# (imvt/network.py) and overwritten on evaluation, so what leaves one junction is exactly what arrives at the next.
+# --------------------------------------------------------------------------------------------------------------------
+
+MAX_NETWORK_JUNCTIONS = 4
+
+
+class ArmRef(BaseModel):
+    junction: str
+    arm: str
+
+    def key(self) -> str:
+        return f"{self.junction}:{self.arm}"
+
+
+class Link(BaseModel):
+    """A link road joining arm ``a`` of one junction to arm ``b`` of another (both directions)."""
+
+    id: str = Field(min_length=1, max_length=16)
+    a: ArmRef
+    b: ArmRef
+
+
+class NetJunction(BaseModel):
+    id: str = Field(min_length=1, max_length=8, description="e.g. J1")
+    scenario: Scenario
+    offset_s: float = Field(default=0, ge=0, le=300, description="Signal offset relative to the network clock")
+
+
+class GreenWave(BaseModel):
+    enabled: bool = False
+    route: list[str] = Field(default_factory=list, description="Junction ids in travel order along the corridor")
+    speed_kmh: float = Field(default=30, ge=10, le=80)
+    direction: Literal["forward", "both"] = "both"
+
+
+class Network(BaseModel):
+    name: str = "Network"
+    junctions: list[NetJunction]
+    links: list[Link] = Field(default_factory=list)
+    inflows: dict[str, float] = Field(
+        default_factory=dict, description='veh/h entering from outside, keyed "J1:N" (boundary arms only)'
+    )
+    turns: dict[str, dict[str, float]] = Field(
+        default_factory=dict,
+        description='Turn percentages per arm, keyed "J1:N" -> {"left": 20, "through": 60, "right": 20}; normalised',
+    )
+    green_wave: GreenWave = Field(default_factory=GreenWave)
+
+    @model_validator(mode="after")
+    def _check_network(self) -> Network:
+        if not 1 <= len(self.junctions) <= MAX_NETWORK_JUNCTIONS:
+            raise ValueError(f"a network has 1 to {MAX_NETWORK_JUNCTIONS} junctions")
+        jids = [j.id for j in self.junctions]
+        if len(set(jids)) != len(jids):
+            raise ValueError("junction ids must be unique")
+        arms = {j.id: {a.id for a in j.scenario.approaches} for j in self.junctions}
+        used: set[str] = set()
+        lids: set[str] = set()
+        for link in self.links:
+            if link.id in lids:
+                raise ValueError(f"duplicate link id {link.id!r}")
+            lids.add(link.id)
+            if link.a.junction == link.b.junction:
+                raise ValueError(f"link {link.id} must join two different junctions")
+            for end in (link.a, link.b):
+                if end.junction not in arms or end.arm not in arms[end.junction]:
+                    raise ValueError(f"link {link.id} refers to unknown arm {end.key()}")
+                if end.key() in used:
+                    raise ValueError(f"arm {end.key()} is already joined by another link")
+                used.add(end.key())
+        all_arms = {f"{j}:{a}" for j, ids in arms.items() for a in ids}
+        for key in self.inflows:
+            if key not in all_arms:
+                raise ValueError(f"inflow for unknown arm {key!r}")
+            if key in used:
+                raise ValueError(f"inflow given for {key!r}, but that arm is a link road (its traffic is derived)")
+            if self.inflows[key] < 0:
+                raise ValueError(f"inflow for {key} must be >= 0")
+        for key, pct in self.turns.items():
+            if key not in all_arms:
+                raise ValueError(f"turn percentages for unknown arm {key!r}")
+            bad = set(pct) - {"left", "through", "right", "u_turn"}
+            if bad or any(v < 0 for v in pct.values()):
+                raise ValueError(f"turn percentages for {key} must be non-negative left/through/right/u_turn values")
+        for jid in self.green_wave.route:
+            if jid not in arms:
+                raise ValueError(f"green wave route refers to unknown junction {jid!r}")
+        return self
+
+
+class LinkResult(BaseModel):
+    id: str
+    length_m: float
+    volume_ab_vph: float
+    volume_ba_vph: float
+    queue_ab_m: float
+    queue_ba_m: float
+    spillback_ab: bool = False
+    spillback_ba: bool = False
+
+
+class NetworkResults(BaseModel):
+    network_name: str
+    engine: Literal["analytic", "sumo"]
+    junctions: dict[str, Results]
+    links: list[LinkResult]
+    avg_delay_s: float
+    total_delay_veh_h: float
+    throughput_vph: float
+    worst_v_c: float
+    los: LOS
+    offsets_s: dict[str, float] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class NetworkComparison(BaseModel):
+    baseline: NetworkResults
+    proposed: NetworkResults
+    delta_avg_delay_s: float
+    delta_avg_delay_pct: float | None
+    delta_total_delay_veh_h: float
+    summary: str
