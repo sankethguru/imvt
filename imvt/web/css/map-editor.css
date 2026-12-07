@@ -67,15 +67,15 @@
 /* ---- handles on the map ---- */
 .ime-end-wrap { background: transparent; border: 0; }
 .ime-end { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; cursor: pointer; }
-.ime-end > span { width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid var(--ime-accent, #2f81f7); box-shadow: 0 1px 6px rgba(0,0,0,.45);
+.ime-end > span { width: calc(18px * var(--ime-k, 1)); height: calc(18px * var(--ime-k, 1)); border-radius: 50%; background: #fff; border: 3px solid var(--ime-accent, #2f81f7); box-shadow: 0 1px 6px rgba(0,0,0,.45);
   display: flex; align-items: center; justify-content: center; color: #fff; transition: transform .12s; }
 .ime-end:hover > span { transform: scale(1.25); }
 .ime-handle { cursor: grab; }
-.ime-handle > span { width: 34px; height: 34px; background: #2f81f7; border: 3px solid #fff; box-shadow: 0 0 0 2px #2f81f7, 0 3px 10px rgba(0,0,0,.5); }
+.ime-handle > span { width: calc(34px * var(--ime-k, 1)); height: calc(34px * var(--ime-k, 1)); min-width: 14px; min-height: 14px; background: #2f81f7; border: 3px solid #fff; box-shadow: 0 0 0 2px #2f81f7, 0 3px 10px rgba(0,0,0,.5); }
 .ime-handle:active { cursor: grabbing; }
 .ime-free > .ime-handle > span, .ime-free .ime-handle > span { background: #f5a623; box-shadow: 0 0 0 2px #f5a623, 0 3px 10px rgba(0,0,0,.5); }
 .ime-bad .ime-handle > span { background: #e5484d; box-shadow: 0 0 0 2px #e5484d, 0 3px 10px rgba(0,0,0,.5); }
-.ime-centre > span, .ime-img-handle > span { width: 40px; height: 40px; background: #0f3d4c; border: 3px solid #fff; box-shadow: 0 0 0 2px #0f3d4c, 0 3px 10px rgba(0,0,0,.5); }
+.ime-centre > span, .ime-img-handle > span { width: calc(40px * var(--ime-k, 1)); height: calc(40px * var(--ime-k, 1)); min-width: 16px; min-height: 16px; background: #0f3d4c; border: 3px solid #fff; box-shadow: 0 0 0 2px #0f3d4c, 0 3px 10px rgba(0,0,0,.5); }
 .ime-img-handle > span { background: #7c3aed; box-shadow: 0 0 0 2px #7c3aed, 0 3px 10px rgba(0,0,0,.5); }
 .ime-chip-wrap { background: transparent; border: 0; }
 .ime-chip { position: absolute; transform: translate(-50%, -50%); padding: 1px 7px; border-radius: 10px; background: rgba(15, 61, 76, .88); color: #fff; font: 700 11px/1.5 system-ui, sans-serif; white-space: nowrap; pointer-events: none; }
@@ -91,6 +91,10 @@
   background: rgba(15, 61, 76, .92); color: #fff; box-shadow: 0 4px 14px rgba(0,0,0,.3); font-size: 13px; font-weight: 600; }
 .ime-hint { top: 12px; }
 .ime-toast { bottom: 58px; background: #b3262c; }
+.ime-toast.ime-toast-info { background: rgba(15, 61, 76, .96); }
+.ime-toast.ime-toast-act { pointer-events: auto; display: flex; align-items: center; gap: 12px; padding: 4px 6px 4px 14px; }
+.ime-toast-undo { min-height: 44px; min-width: 64px; padding: 0 14px; border: 1px solid rgba(255,255,255,.5); border-radius: 12px; background: rgba(255,255,255,.14); color: #fff; font: inherit; font-weight: 700; cursor: pointer; }
+.ime-toast-undo:hover { background: rgba(255,255,255,.28); }
 .ime-hint[hidden], .ime-toast[hidden] { display: none; }
 
 /* ---- My image ---- */
@@ -127,11 +131,11 @@
 
 /* ---- v0.4 breakpoints: small white circles with a blue ring; translucent "+" midpoints (44 px touch targets) ---- */
 .ime-bp, .ime-mid { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
-.ime-bp > span { width: 15px; height: 15px; border-radius: 50%; background: #fff; border: 3px solid #2f81f7; box-shadow: 0 1px 5px rgba(0,0,0,.5); transition: transform .12s; }
+.ime-bp > span { width: calc(15px * var(--ime-k, 1)); height: calc(15px * var(--ime-k, 1)); min-width: 9px; min-height: 9px; border-radius: 50%; background: #fff; border: 3px solid #2f81f7; box-shadow: 0 1px 5px rgba(0,0,0,.5); transition: transform .12s; }
 .ime-bp:hover > span, .ime-bp:active > span { transform: scale(1.35); }
 .ime-bp:active { cursor: grabbing; }
 .ime-mid { cursor: copy; }
-.ime-mid > span { width: 15px; height: 15px; border-radius: 50%; background: rgba(255,255,255,.55); border: 2px solid rgba(47,129,247,.8); color: #1558b8; font: 700 14px/11px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .12s, background .12s; }
+.ime-mid > span { width: calc(15px * var(--ime-k, 1)); height: calc(15px * var(--ime-k, 1)); min-width: 9px; min-height: 9px; border-radius: 50%; background: rgba(255,255,255,.55); border: 2px solid rgba(47,129,247,.8); color: #1558b8; font: 700 14px/11px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .12s, background .12s; }
 .ime-mid:hover > span { transform: scale(1.4); background: rgba(255,255,255,.95); }
 .ime-curve-hint { font-size: .8em; color: var(--ime-muted); margin: 2px 0 6px; }
 .ime-straighten { width: 100%; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid var(--ime-border); border-radius: 10px; background: var(--ime-soft); color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
@@ -164,11 +168,11 @@
 .ime-menu-note { font-size: 11px; color: var(--ime-muted, #5a6b73); padding: 2px 6px; }
 
 .ime-join { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
-.ime-join > span { width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 3px solid #e08a00; box-shadow: 0 1px 5px rgba(0,0,0,.5); transition: transform .12s; }
+.ime-join > span { width: calc(14px * var(--ime-k, 1)); height: calc(14px * var(--ime-k, 1)); min-width: 9px; min-height: 9px; border-radius: 50%; background: #fff; border: 3px solid #e08a00; box-shadow: 0 1px 5px rgba(0,0,0,.5); transition: transform .12s; }
 .ime-join:hover > span, .ime-join.sel > span { transform: scale(1.3); }
 .ime-ring-dot { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
-.ime-ring-dot > span { width: 16px; height: 16px; border-radius: 50%; background: #fff; border: 3px solid #2f6fed; box-shadow: 0 1px 5px rgba(0,0,0,.5); }
-.ime-end.ime-centre > span { width: 30px; height: 30px; background: #2f6fed; border: 3px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.45); color: #fff; }
+.ime-ring-dot > span { width: calc(16px * var(--ime-k, 1)); height: calc(16px * var(--ime-k, 1)); min-width: 10px; min-height: 10px; border-radius: 50%; background: #fff; border: 3px solid #2f6fed; box-shadow: 0 1px 5px rgba(0,0,0,.5); }
+.ime-end.ime-centre > span { width: calc(30px * var(--ime-k, 1)); height: calc(30px * var(--ime-k, 1)); min-width: 14px; min-height: 14px; background: #2f6fed; border: 3px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.45); color: #fff; }
 .ime-pop-item.active, .ime-pop-item[aria-checked=true] { background: var(--ime-accent); color: #fff; }
 .ime-join-text { font-size: 12px; color: var(--ime-muted); }
 .ime-confirm { margin: 8px 0; padding: 8px; border-radius: 10px; border: 1px solid var(--ime-bad); background: var(--ime-bad-bg, #fbdcde); color: #5a1013; }
@@ -268,3 +272,25 @@
 /* v0.8: the rail grew (Add junction, Connect), so the Control popover opens upwards from the bottom of the rail */
 .ime-rail .ime-pop { top: auto; bottom: 0; max-height: calc(100vh - 160px); overflow: auto; }
 .ime-rail.ime-fab .ime-pop { left: 0; top: calc(100% + 6px); bottom: auto; }
+
+/* ---- v0.9: precise editing (bearing / length / speed fields, snap control, Fit to map road) ---- */
+.ime-unit { font-size: 12px; font-weight: 600; color: var(--ime-muted); min-width: 10px; }
+.ime-fstepper { display: inline-flex; align-items: center; gap: 4px; }
+.ime-fstepper .ime-num { width: 82px; padding: 0 4px; font-variant-numeric: tabular-nums; -moz-appearance: textfield; appearance: textfield; }
+.ime-fstepper .ime-unit { min-width: 30px; }
+.ime-bearing-row .ime-step { font-size: 15px; }
+.ime-num::-webkit-outer-spin-button, .ime-num::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.ime-switch .ime-lbl { flex: 1; line-height: 1.25; }
+.ime-fit { margin-top: 6px; }
+.ime-fit:disabled { opacity: .55; cursor: progress; }
+.ime-pop-title { padding: 6px 10px 2px; font-size: 11px; letter-spacing: .06em; color: var(--ime-muted); font-weight: 700; }
+.ime-pop-section { display: flex; flex-direction: column; gap: 4px; padding: 4px 4px 6px; border-top: 1px solid var(--ime-border); margin-top: 4px; }
+.ime-pop-note { padding: 0 6px; font-size: 11px; color: var(--ime-muted); max-width: 190px; }
+.ime-snap { flex-wrap: nowrap; }
+.ime-snap .ime-seg { min-height: 36px; padding: 0; }
+.ime-snap .ime-seg[aria-checked="true"] { background: var(--ime-accent); border-color: var(--ime-accent); color: #fff; }
+.ime-fit-all { border-top: 1px solid var(--ime-border); border-radius: 0 0 9px 9px; margin-top: 4px; }
+.ime-menu-rot { display: flex; align-items: center; gap: 4px; padding: 2px 4px; }
+.ime-menu-rot[hidden] { display: none; }
+.ime-menu-rot .ime-num { width: 64px; padding: 0 4px; -moz-appearance: textfield; appearance: textfield; }
+.ime-menu-rot .ime-step { width: 40px; height: 40px; font-size: 14px; }

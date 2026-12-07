@@ -103,11 +103,10 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
       accept(v, delay) {
         const x = planOf(v);
         if (!x) { onExit(v, delay); return true; } // dead end: the vehicle leaves the network here
-        const T = VEHICLE_TYPES[v.type];
         const wA = (A.armById.get(armA).exit[x.laneIdx] || {}).width || 3.5, wB = x.plan.li.width || 3.5;
         const jB = typeof x.plan.li.lane === "number" ? x.plan.li.lane : 0;
         const nv = B.sim.inject(x.plan, {
-          id: v.id, type: v.type, svf: v.v0 / T.vmax, u1: hash2(v.id, 5), u3: ((v.variant || 0) + 0.5) / 4,
+          id: v.id, type: v.type, svf: v.svf, u1: hash2(v.id, 5), u3: ((v.variant || 0) + 0.5) / 4,
           carry: (v.carry || 0) + delay, v: v.v, s: Math.max(0, v.s - v.m.L),
           dev: v.lateral - v.li.exitOff, laneShift: jB * wB - x.laneIdx * wA,
         });
@@ -164,11 +163,11 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
     /** Network totals; per-link figures need a scan of the vehicles, so call it at UI rate, not per step. */
     stats() {
       const per = {}, junctions = {};
-      let spawned = 0, injected = 0, transferred = 0, inNet = 0, queue = 0, jammed = 0, dropped = 0, exited = 0;
+      let waiting = 0, spawned = 0, injected = 0, transferred = 0, inNet = 0, queue = 0, jammed = 0, dropped = 0, exited = 0;
       for (const [id, j] of J) {
         const st = j.sim.stats();
         junctions[id] = st;
-        spawned += st.spawned; injected += st.injected; transferred += st.transferred; inNet += st.inNetwork; queue += st.queue; jammed += st.jammed; dropped += st.dropped; exited += st.exited;
+        waiting += st.waiting; spawned += st.spawned; injected += st.injected; transferred += st.transferred; inNet += st.inNetwork; queue += st.queue; jammed += st.jammed; dropped += st.dropped; exited += st.exited;
         for (const a in st.perApproach) per[armKey(id, a)] = st.perApproach[a];
       }
       exited = netExit.n + 0 * exited;
@@ -213,7 +212,7 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
       for (const b of bins) last6 += b.exited;
       const span = bins.length * HIST_BIN + (time - binStart);
       return {
-        time, spawned, exited, injected, transferred, dropped, inNetwork: inNet, queue, jammed,
+        time, spawned, exited, injected, transferred, dropped, inNetwork: inNet, onScreen: inNet, waiting, queue, jammed,
         avg_delay_s: netExit.n ? netExit.delaySum / netExit.n : 0,
         throughput_vpm: span > 0 ? ((last6 + binCount) * 60) / span : 0, throughput_vph: (netExit.times.length * 3600) / win,
         perApproach: per, junctions, links, spillback: spill, history: hist.map((h) => ({ ...h })),

@@ -91,8 +91,12 @@ def menu_item(pg, menu_btn, item):
 
 
 def confirm_ok(pg):
-    pg.wait_for_selector("#confirm-dlg[open]")
-    pg.click("#confirm-ok")
+    """Accept the open confirmation: a plain confirm, or the Save-first start-over dialog (Save is its default button)."""
+    pg.wait_for_selector("#confirm-dlg[open], #fresh-dlg[open]")
+    if pg.locator("#fresh-dlg[open]").count():
+        pg.click("#fresh-save")
+    else:
+        pg.click("#confirm-ok")
 
 
 def new_blank(pg, arms):
@@ -332,7 +336,7 @@ def test_table_edit_reaches_map_and_sim(page):
 def test_map_edit_reaches_table(page):
     open_advanced(page)
     select_road(page, "S")
-    page.click(".ime-stepper >> nth=0 >> button >> nth=1")  # lanes in: +
+    page.click(".ime-card .ime-step[aria-label='Lanes in: more']")  # lanes in: +
     page.wait_for_function("window.__imvt.state.scenarios.baseline.approaches.find(a => a.id === 'S').lanes === 3")
     assert page.locator("#editor input[aria-label='Entry lanes, approach S']").input_value() == "3"
     assert page.errors == []
@@ -666,11 +670,11 @@ def test_mobile_road_sheet_and_fab(browser, base_url):
     pg.evaluate("window.__imvt.ws.editors.baseline.select('S')")
     pg.wait_for_selector(".ime-card:not([hidden])")
     pg.wait_for_timeout(300)
-    card = pg.locator(".ime-card").bounding_box()
+    card = pg.locator("#road-dock").bounding_box()  # v0.9: the whole dock is the sheet (road card, Parallel with, Traffic split)
     assert abs(card["x"]) < 2 and abs(card["width"] - 390) < 3, card  # full-width bottom sheet
     assert abs(card["y"] + card["height"] - 844) < 3, card  # sits on the bottom edge
     assert card["height"] < 0.7 * 844
-    assert pg.evaluate("(() => { const c = document.querySelector('.ime-card'); return getComputedStyle(c).overflowY === 'auto' && c.scrollHeight > c.clientHeight; })()")  # scrolls inside
+    assert pg.evaluate("(() => { const c = document.getElementById('road-dock'); return getComputedStyle(c).overflowY === 'auto' && c.scrollHeight > c.clientHeight; })()")  # scrolls inside
     assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     pg.screenshot(path="/tmp/v05-ui-sheet-390.png")
     assert errors == []
@@ -738,8 +742,8 @@ def test_new_menu_blank_replaces_and_fits(page):
     assert abs(c[0]) < 1e-3 and abs(c[1]) < 1e-3
     # cancel keeps the work
     menu_item(page, "#new-btn", "#blank4-btn")
-    page.wait_for_selector("#confirm-dlg[open]")
-    page.click("#confirm-cancel")
+    page.wait_for_selector("#fresh-dlg[open]")
+    page.click("#fresh-cancel")
     assert n_arms(page) == 3
     assert page.errors == []
 
@@ -1262,3 +1266,305 @@ def test_network_mobile(browser, base_url):
     pg.screenshot(path="/tmp/v08-ui-mobile.png")
     assert pg.errors == []
     pg.close()
+
+
+# ---------------------------------------------------------------- v0.9: Start fresh, explicit parallel groups, road card fields
+
+
+def legacy_parallel_file(pg, tmp_path, name="legacy.json", s2_bearing=188.0, grouped=False):
+    """An old-style export (no parallel_group anywhere): the 4-arm template plus an exit-only road S2 beside S."""
+    sc = pg.request.get(pg.url.split("#")[0] + "api/template?arms=4").json()
+    s2 = dict(next(a for a in sc["approaches"] if a["id"] == "S"))
+    s2.update({"id": "S2", "name": "Service lane", "bearing_deg": s2_bearing, "lanes": 0, "exit_lanes": 2, "exit_only": True})
+    sc["approaches"].append(s2)
+    if grouped:
+        for a in sc["approaches"]:
+            if a["id"] in ("S", "S2"):
+                a["parallel_group"] = "P1"
+    path = tmp_path / name
+    path.write_text(json.dumps({"baseline": sc, "proposed": None}))
+    return path
+
+
+def import_file(pg, path):
+    pg.set_input_files("#import-file", str(path))
+    confirm_ok(pg)
+    pg.wait_for_function("window.__imvt.state.scenarios.baseline.approaches.some(a => a.id === 'S2')", timeout=8000)
+
+
+def arm_state(pg, road, key="parallel_group"):
+    return pg.evaluate(f"window.__imvt.state.scenarios.baseline.approaches.find(a => a.id === {json.dumps(road)})[{json.dumps(key)}]")
+
+
+def right_split(pg):
+    return pg.evaluate("(() => { const m = window.__imvt.state.scenarios.baseline.movements.find(m => m.from_approach === 'W' && m.turn === 'right'); return m && m.split; })()")
+
+
+def test_start_fresh_both_paths(page, tmp_path):
+    assert page.locator("#fresh-btn").is_visible()
+    # cancel keeps everything
+    page.click("#fresh-btn")
+    page.wait_for_selector("#fresh-dlg[open]")
+    summary = page.inner_text("#fresh-summary")
+    assert "junction" in summary and "Your design" in summary, summary
+    page.screenshot(path="/tmp/v09-app-fresh-dialog-desktop.png")
+    page.click("#fresh-cancel")
+    assert n_arms(page) == 4
+    # Save and start fresh: the export is downloaded, then everything is gone
+    enter_compare(page)
+    page.click("#fresh-btn")
+    page.wait_for_selector("#fresh-dlg[open]")
+    assert "Option A and B" in page.inner_text("#fresh-summary")
+    with page.expect_download() as dl:
+        page.click("#fresh-save")
+    path = tmp_path / "fresh.json"
+    dl.value.save_as(str(path))
+    saved = json.loads(path.read_text())
+    assert saved["version"] == 2 and len(saved["baseline"]["junctions"][0]["scenario"]["approaches"]) == 4 and saved["proposed"]
+    page.wait_for_function("window.__imvt.ws.cores.baseline === null && window.__imvt.state.networks.baseline === null")
+    assert page.evaluate("window.__imvt.state.compare") is False and page.evaluate("window.__imvt.state.networks.proposed") is None
+    assert page.evaluate("localStorage.getItem('imvt.state.v1')") is None
+    assert page.locator("#empty-hint").is_visible() and "Paste a map link or pick a spot to start" in page.inner_text("#empty-hint")
+    assert page.locator("#est-badge").is_hidden() and page.locator("#results").is_hidden() and page.locator("#tab-proposed").is_hidden()
+    assert page.locator("#road-dock .ime-card:not([hidden])").count() == 0
+    assert page.evaluate("window.__imvt.ws.maps.baseline.getZoom()") <= 6  # neutral zoom, no junction
+    page.screenshot(path="/tmp/v09-app-empty-state.png")
+    page.reload()
+    page.wait_for_selector("#empty-hint", state="visible")
+    page.wait_for_timeout(800)
+    assert page.evaluate("window.__imvt.state.networks.baseline") is None  # a reload stays empty (no demo junction)
+    # the New menu still works from the empty state, with no prompt, and the work then autosaves again
+    menu_item(page, "#new-btn", "#blank3-btn")
+    page.wait_for_function("window.__imvt.ws.cores.baseline && window.__imvt.ws.cores.baseline.geometry.arms.length === 3", timeout=8000)
+    assert page.locator("#fresh-dlg[open]").count() == 0
+    page.reload()
+    wait_sim(page)
+    assert n_arms(page) == 3
+    # Start fresh without saving: no download
+    downloads = []
+    page.on("download", lambda d: downloads.append(d))
+    page.click("#fresh-btn")
+    page.wait_for_selector("#fresh-dlg[open]")
+    page.click("#fresh-nosave")
+    page.wait_for_function("window.__imvt.state.networks.baseline === null")
+    page.wait_for_timeout(300)
+    assert downloads == []
+    assert page.errors == []
+
+
+def test_start_fresh_removes_the_image_overlay_and_objects_are_counted(page):
+    page.evaluate("""() => { const s = window.__imvt.state.networks.baseline.junctions[0].scenario;
+      s.objects = [{ kind: 'bus_stop', road: 'N', at_m: 30, side: 'left' }, { kind: 'bus_stop', road: 'S', at_m: 30, side: 'left' }]; }""")
+    page.click("#fresh-btn")
+    page.wait_for_selector("#fresh-dlg[open]")
+    assert "2 objects" in page.inner_text("#fresh-summary")
+    page.click("#fresh-cancel")
+
+
+def test_start_fresh_in_the_phone_menu(browser, base_url):
+    pg = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.evaluate("localStorage.clear()")
+    pg.reload()
+    wait_sim(pg)
+    assert pg.locator("#fresh-btn").is_hidden()
+    pg.click("#more-btn")
+    assert pg.locator("#fresh-menu-btn").is_visible()
+    pg.click("#fresh-menu-btn")
+    pg.wait_for_selector("#fresh-dlg[open]")
+    pg.wait_for_timeout(200)
+    box = pg.locator("#fresh-dlg").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 391
+    pg.screenshot(path="/tmp/v09-app-fresh-dialog-mobile.png")
+    pg.click("#fresh-nosave")
+    pg.wait_for_function("window.__imvt.state.networks.baseline === null")
+    assert pg.locator("#empty-hint").is_visible()
+    pg.screenshot(path="/tmp/v09-app-empty-state-mobile.png")
+    assert errors == []
+    pg.close()
+
+
+def test_legacy_import_migrates_once_and_never_again(page, tmp_path):
+    import_file(page, legacy_parallel_file(page, tmp_path))
+    assert arm_state(page, "S") and arm_state(page, "S") == arm_state(page, "S2")  # the old 12-degree rule, once
+    assert arm_state(page, "N") is None and arm_state(page, "E") is None
+    # the user ungroups; a reload (autosave) and a re-import of the export must not regroup them
+    select_road(page, "S2")
+    page.locator('#parallel-with input[data-road="S"]').uncheck()
+    assert arm_state(page, "S") is None
+    page.reload()
+    wait_sim(page)
+    assert arm_state(page, "S") is None and arm_state(page, "S2")
+    with page.expect_download() as dl:
+        menu_item(page, "#more-btn", "#export-btn")
+    path = tmp_path / "again.json"
+    dl.value.save_as(str(path))
+    import_file(page, path)
+    assert arm_state(page, "S") is None and arm_state(page, "S2")
+    assert page.errors == []
+
+
+def test_legacy_single_scenario_without_groups_gets_explicit_mode(page, tmp_path):
+    """A plain old junction has nothing parallel: it is still switched to explicit grouping, so rotating never regroups."""
+    sc = page.request.get(page.url + "api/template?arms=3").json()
+    for a in sc["approaches"]:
+        a["parallel_group"] = None
+    path = tmp_path / "plain.json"
+    path.write_text(json.dumps(sc))  # a bare scenario file
+    page.set_input_files("#import-file", str(path))
+    confirm_ok(page)
+    wait_arms(page, 3)
+    groups = page.evaluate("window.__imvt.state.scenarios.baseline.approaches.map(a => a.parallel_group).filter(Boolean)")
+    assert len(groups) == 1  # a single-road group: no sharing, only the explicit-mode marker
+    assert page.errors == []
+
+
+def test_parallel_with_group_split_is_stable_while_rotating(page, tmp_path):
+    import_file(page, legacy_parallel_file(page, tmp_path))
+    select_road(page, "S2")
+    # Parallel with...: the grouped road is ticked; the Traffic split sliders are visible at once
+    page.wait_for_selector("#parallel-with input[data-road='S']")
+    assert page.locator('#parallel-with input[data-road="S"]').is_checked()
+    assert page.locator("#road-split").is_visible()
+    page.evaluate("document.getElementById('road-parallel').scrollIntoView({ block: 'start' })")
+    page.screenshot(path="/tmp/v09-app-split-sliders.png")
+    group = page.locator('.split-group[data-from="W"][data-turn="right"]')
+    assert group.count() == 1
+    group.locator('input[data-to="S2"]').fill("70")
+    page.wait_for_timeout(300)
+    split = right_split(page)
+    assert split and abs(split["S2"] - 70) < 1 and abs(split["S"] - 30) < 1, split
+    # rotate S2 through 0..40 degrees away from S: the group, the sliders and the shares never change
+    # (the editor keeps ordinary roads 15 degrees apart, so the typed angles start at 20; the group never depends on the angle)
+    for d in (20, 30, 40, 25, 35):
+        bearing = page.locator(".ime-card input.ime-bearing")
+        bearing.fill(str(180 + d))
+        bearing.press("Enter")
+        bearing.evaluate("e => e.dispatchEvent(new Event('change', { bubbles: true }))")
+        page.wait_for_timeout(150)
+        assert abs(arm_state(page, "S2", "bearing_deg") - (180 + d)) < 0.2, d
+        assert arm_state(page, "S2") == arm_state(page, "S") == "P1" or arm_state(page, "S2") == arm_state(page, "S")
+        assert page.locator("#road-split").is_visible(), d
+        s = right_split(page)
+        assert s and abs(s["S2"] - 70) < 1 and abs(s["S"] - 30) < 1, (d, s)
+        assert abs(float(page.locator('.split-group[data-from="W"][data-turn="right"] input[data-to="S2"]').input_value()) - 70) < 1, d
+    # a road that is not in the group (E) shows no sliders even when another road sits within a few degrees of it
+    select_road(page, "E")
+    assert page.locator("#road-split").is_hidden()
+    assert page.errors == []
+
+
+def test_parallel_with_tick_untick_and_suggested_chip(page, tmp_path):
+    import_file(page, legacy_parallel_file(page, tmp_path, s2_bearing=186.0))
+    select_road(page, "S2")
+    assert page.locator('#parallel-with input[data-road="S"]').is_checked()
+    assert page.locator("#road-split").is_visible()
+    page.locator('#parallel-with input[data-road="S"]').uncheck()
+    assert arm_state(page, "S") is None and page.locator("#road-split").is_hidden()
+    chip = page.locator('#parallel-with label:has(input[data-road="S"]) .pw-chip')
+    assert chip.is_visible() and chip.inner_text() == "Suggested"
+    page.evaluate("document.getElementById('road-parallel').scrollIntoView({ block: 'start' })")
+    page.screenshot(path="/tmp/v09-app-parallel-with.png")
+    page.locator('#parallel-with input[data-road="S"]').check()
+    assert arm_state(page, "S") == arm_state(page, "S2") and arm_state(page, "S")
+    assert page.locator("#road-split").is_visible() and page.locator('#parallel-with .pw-chip').count() == 0
+    # only roads within 45 degrees are offered
+    ids = page.locator("#parallel-with input[data-road]").evaluate_all("els => els.map(e => e.dataset.road)")
+    assert ids == ["S"], ids
+    assert page.errors == []
+
+
+def test_mobile_split_in_the_bottom_sheet(browser, base_url, tmp_path):
+    pg = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.evaluate("localStorage.clear()")
+    pg.reload()
+    wait_sim(pg)
+    import_file(pg, legacy_parallel_file(pg, tmp_path))
+    pg.evaluate("window.__imvt.ws.editors.baseline.select('S2')")
+    pg.wait_for_selector(".ime-card:not([hidden])")
+    pg.wait_for_selector("#road-split", state="visible")
+    pg.locator("#road-split").scroll_into_view_if_needed()
+    dock = pg.locator("#road-dock").bounding_box()
+    sp = pg.locator("#road-split").bounding_box()
+    assert abs(dock["y"] + dock["height"] - 844) < 3 and dock["height"] < 0.7 * 844
+    assert sp["y"] >= dock["y"] - 1 and sp["y"] + sp["height"] <= dock["y"] + dock["height"] + 1, (sp, dock)  # inside the sheet
+    pg.evaluate("document.getElementById('road-parallel').scrollIntoView({ block: 'start' })")
+    pg.screenshot(path="/tmp/v09-app-split-sheet-mobile.png")
+    slider = pg.locator('.split-group[data-from="W"][data-turn="right"] input[data-to="S2"]')
+    slider.fill("80")
+    pg.wait_for_timeout(300)
+    s = right_split(pg)
+    assert s and abs(s["S2"] - 80) < 1, s
+    pg.locator('#parallel-with input[data-road="S"]').scroll_into_view_if_needed()
+    pg.locator('#parallel-with input[data-road="S"]').uncheck()
+    assert pg.locator("#road-split").is_hidden()
+    assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+    assert errors == []
+    pg.close()
+
+
+def test_road_card_free_left_kerb_left_and_speed_round_trip(page):
+    select_road(page, "N")
+    free = page.locator('.ime-card [data-field="free_left"]')
+    kerb = page.locator('.ime-card [data-field="kerb_lane_left_only"]')
+    speed = page.locator('.ime-card [data-field="speed_kmh"]')
+    for el in (free, kerb, speed):
+        el.wait_for(state="attached")
+    free.check(force=True)
+    kerb.check(force=True)
+    speed.fill("65")
+    speed.evaluate("e => e.dispatchEvent(new Event('change', { bubbles: true }))")
+    page.wait_for_timeout(200)
+    assert arm_state(page, "N", "free_left") is True and arm_state(page, "N", "kerb_lane_left_only") is True
+    assert arm_state(page, "N", "speed_kmh") == 65
+    # reselect: the card shows what was stored
+    select_road(page, "E")
+    select_road(page, "N")
+    assert page.locator('.ime-card [data-field="free_left"]').is_checked()
+    assert page.locator('.ime-card [data-field="kerb_lane_left_only"]').is_checked()
+    assert page.locator('.ime-card [data-field="speed_kmh"]').input_value() == "65"
+    # export round trip and a reload keep them
+    page.reload()
+    wait_sim(page)
+    assert arm_state(page, "N", "free_left") is True and arm_state(page, "N", "speed_kmh") == 65
+    page.locator('.ime-card [data-field="kerb_lane_left_only"]').count()  # card closed after the reload: nothing to assert
+    assert page.errors == []
+
+
+def test_fit_to_map_road_with_a_mocked_nearby_roads(page):
+    import math
+
+    sc = page.evaluate("(() => { const s = window.__imvt.state.scenarios.baseline; return { lat: s.lat, lon: s.lon }; })()")
+    brg = math.radians(190.0)  # S is at 180: the map road leaves the junction 10 degrees off
+    pts = [[sc["lon"] + d * math.sin(brg) / (111320 * math.cos(math.radians(sc["lat"]))), sc["lat"] + d * math.cos(brg) / 111320] for d in (0, 60, 120, 180)]
+    fc = {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"name": "Map road", "highway": "secondary", "oneway": False, "bridge": False, "tunnel": False, "layer": 0}, "geometry": {"type": "LineString", "coordinates": pts}}]}
+    calls = []
+
+    def handler(route):
+        calls.append(route.request.url)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(fc))
+
+    page.route("**/api/nearby_roads*", handler)
+    select_road(page, "S")
+    page.click('.ime-card [data-action="fit-road"]')
+    page.wait_for_function("Math.abs(window.__imvt.state.scenarios.baseline.approaches.find(a => a.id === 'S').bearing_deg - 190) < 1.5", timeout=8000)
+    assert calls and "radius_m=250" in calls[0]
+    assert "Aligned" in page.inner_text(".ime-toast")
+    assert page.errors == []
+
+
+@pytest.mark.parametrize(("offset", "grouped"), [(3.0, True), (12.0, True), (13.0, False), (20.0, False)])
+def test_legacy_twelve_degree_rule_on_import(page, tmp_path, offset, grouped):
+    import_file(page, legacy_parallel_file(page, tmp_path, s2_bearing=180.0 + offset))
+    same = arm_state(page, "S") is not None and arm_state(page, "S") == arm_state(page, "S2")
+    assert same is grouped
+    select_road(page, "S2")
+    assert page.locator("#road-split").is_visible() is grouped
+    assert page.errors == []

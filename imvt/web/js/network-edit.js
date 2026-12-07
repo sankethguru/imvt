@@ -9,6 +9,7 @@
 // a one-junction network with no links, so every file and every saved state has the same shape.
 import { cloneScenario, TURNS } from "./logic.js";
 import { destinations } from "./destinations.js";
+import { migrateNetwork } from "./parallel-groups.js";
 import { buildGeometry, armPoint } from "./geom.js";
 import { toLatLon, toXY, bearingOfXY } from "./geo.js";
 import * as E from "./scenario-edit.js";
@@ -137,6 +138,8 @@ export function normalizeNetworkImport(obj) {
     prop = obj.proposed ? wrap(obj.proposed) : null;
   }
   if (!base) throw new Error("No baseline scenario or network with approaches found.");
+  // v0.9: older files have no explicit parallel groups: convert them once, here (every load and import passes through)
+  migrateNetwork(base); if (prop) migrateNetwork(prop);
   return { baseline: base, proposed: prop };
 }
 

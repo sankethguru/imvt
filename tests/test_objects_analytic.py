@@ -112,13 +112,21 @@ def test_median_barrier_bans_with_warnings():
 
 
 def test_speed_breaker_delay():
-    # L/v_b - L/v_free + 2 s = 20/(15/3.6) - 20/(50/3.6) + 2 = 4.8 - 1.44 + 2 = 5.36 s on every N movement
-    assert analytic.breaker_delay_s(15) == pytest.approx(5.36)
+    # L/v_b - L/v_road + 2 s; the road's speed limit (default 40 km/h) is the free speed:
+    # 20/(15/3.6) - 20/(40/3.6) + 2 = 4.8 - 1.8 + 2 = 5.0 s on every N movement
+    assert analytic.breaker_delay_s(15, 40) == pytest.approx(5.0)
+    assert analytic.breaker_delay_s(15, 50) == pytest.approx(5.36)  # 4.8 - 1.44 + 2
+    assert analytic.breaker_delay_s(15, 80) == pytest.approx(4.8 - 0.9 + 2)  # faster road, bigger drop: 5.9 s
+    assert analytic.breaker_delay_s(30, 20) == 0.0
     brk = Placement(id="s1", type="speed_breaker", road="N", s_m=40, speed_kmh=15)
     base = analytic.evaluate(scenario([]))
     res = analytic.evaluate(scenario([brk]))
     for t in ("left", "through", "right"):
-        assert mv(res, "N", t).delay_s - mv(base, "N", t).delay_s == pytest.approx(5.36)
+        assert mv(res, "N", t).delay_s - mv(base, "N", t).delay_s == pytest.approx(5.0)
+    fast = scenario([brk])
+    fast.approaches[0].speed_kmh = 80
+    res80 = analytic.evaluate(fast)
+    assert mv(res80, "N", "through").delay_s - mv(base, "N", "through").delay_s == pytest.approx(5.9)
     assert mv(res, "E", "through").delay_s == pytest.approx(mv(base, "E", "through").delay_s)
     assert any("Speed breaker on N" in n for n in res.notes)
 

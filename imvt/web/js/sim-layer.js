@@ -14,7 +14,7 @@ import { buildGeometry } from "./geom.js";
 import { createSim, laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
 import * as DR from "./draw-roads.js";
-import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot } from "./draw-roads.js";
+import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot, vehicleLod } from "./draw-roads.js";
 
 /* geo.js (Agent E) with a local fallback of the same signature so this module never fails to load. */
 let geo;
@@ -22,6 +22,26 @@ try { geo = await import("./geo.js"); } catch { geo = null; }
 const DEG = Math.PI / 180;
 const mpd = (lat) => ({ lat: 111132.92 - 559.82 * Math.cos(2 * lat * DEG), lon: 111412.84 * Math.cos(lat * DEG) });
 export const toLatLon = (o, x, y) => (geo && geo.toLatLon ? geo.toLatLon(o, x, y) : { lat: o.lat + y / mpd(o.lat).lat, lon: o.lon + x / mpd(o.lat).lon });
+
+/** "Vehicles: N on screen · M waiting to enter" for the metric strip. `st` = any stats() / live() object. */
+export const vehicleCounterText = (st) => `Vehicles: ${Math.round(st.onScreen ?? st.inNetwork ?? 0)} on screen \u00b7 ${Math.round(st.waiting ?? 0)} waiting to enter`;
+/**
+ * DOM hook for the metric strip: creates (once) or updates a `<div class="m-tile m-vehicles" data-v="vehicles">` inside `stripEl` with the counter.
+ * Call it from the strip's repaint with the layer's stats(). Returns the element (or null without a DOM).
+ */
+export function paintVehicleCounter(stripEl, st) {
+  if (!stripEl || !st || typeof document === "undefined") return null;
+  let n = stripEl.querySelector('[data-v="vehicles"]');
+  if (!n) {
+    n = document.createElement("div");
+    n.className = "m-tile m-vehicles"; n.dataset.v = "vehicles";
+    n.setAttribute("aria-live", "off");
+    stripEl.appendChild(n);
+  }
+  const t = vehicleCounterText(st);
+  if (n.textContent !== t) n.textContent = t;
+  return n;
+}
 
 export const DEFAULT_DEBOUNCE_MS = 120;
 export const MAX_WAIT_MS = 300;
@@ -141,6 +161,7 @@ export function createSimCore(opts = {}) {
       return {
         ...st, simTime: Math.max(0, st.time - warmedTo), avgQueue: avgQ, series: qSamples.slice(-60),
         twShare: sim.getTwoWheelerShare(), demand: clock.demand, speed: clock.speed, playing: clock.playing,
+        onScreen: st.onScreen, waiting: st.waiting,
       };
     },
     onTick(fn) { tickFns.add(fn); return () => tickFns.delete(fn); },
@@ -162,7 +183,7 @@ export function createSimLayer(L, map, opts = {}) {
   const state = {
     asphaltOpacity: opts.asphaltOpacity == null ? 0.85 : opts.asphaltOpacity,
     heat: !!opts.heat, badges: opts.badges !== false, added: false, dpr: 1,
-    staticCanvas: null, staticKey: "", deckCanvas: null, deckKey: "", lastDraw: 0,
+    staticCanvas: null, staticKey: "", deckCanvas: null, deckKey: "", lastDraw: 0, frameMs: 0, lod: false,
   };
   const PANE = "imvt-sim";
   const pane = map.getPane(PANE) || map.createPane(PANE);
@@ -225,7 +246,9 @@ export function createSimLayer(L, map, opts = {}) {
     if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, core.scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignals(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (state.heat) drawHeat(ctx, sim.vehicles, tf);
-    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false });
+    const tv0 = performance.now();
+    const lod = state.lod || vehicleLod(sim.vehicles.length);
+    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, lod });
     if (hasDecks(geometry)) {
       if (state.deckKey !== key) {
         const off = newCanvas(tf.width, tf.height);
@@ -233,10 +256,13 @@ export function createSimLayer(L, map, opts = {}) {
         state.deckCanvas = off; state.deckKey = key;
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(state.deckCanvas, 0, 0);
-      drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true });
+      drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, lod });
     }
-    if (state.badges) drawQueueBadges(ctx, geometry, sim.stats(), tf, cl);
+    if (state.badges) drawQueueBadges(ctx, geometry, sim.live(), tf, cl);
     state.lastDraw = performance.now();
+    // level of detail: frames slower than 20 ms switch to plain rectangles (back to full detail below 12 ms)
+    state.frameMs = state.frameMs * 0.8 + (state.lastDraw - tv0) * 0.2;
+    if (state.frameMs > 20) state.lod = true; else if (state.frameMs < 12 && state.lod && sim.vehicles.length <= 800) state.lod = false;
   }
   core.handlers.draw = draw;
 

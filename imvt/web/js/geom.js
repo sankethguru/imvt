@@ -165,11 +165,17 @@ function joinPieces(pieces) {
 }
 
 /* ---------- lane assignment ---------- */
-/** Distribute n entry lanes among left/through/right groups. Lane 0 = kerbside. */
-export function assignLanes(n, has) {
+/** Distribute n entry lanes among left/through/right groups. Lane 0 = kerbside.
+ *  `leftOnly` reserves the kerbside lane for left turns (when there are other lanes and other movements to give them to). */
+export function assignLanes(n, has, leftOnly = false) {
   const out = { L: [], T: [], R: [] };
   const kinds = ["L", "T", "R"].filter((k) => has[k]);
   if (!kinds.length || n < 1) return out;
+  if (leftOnly && n >= 2 && has.L && (has.T || has.R)) {
+    const rest = assignLanes(n - 1, { L: false, T: has.T, R: has.R });
+    out.L = [0]; out.T = rest.T.map((i) => i + 1); out.R = rest.R.map((i) => i + 1);
+    return out;
+  }
   const all = Array.from({ length: n }, (_, i) => i);
   if (n === 1) { for (const k of kinds) out[k] = [0]; return out; }
   if (n >= kinds.length) {
@@ -413,7 +419,8 @@ function buildArms(scenario, roundabout) {
     const ao = roundabout ? [0, 0] : offsetOf(a);
     const off = [clamp(Number(ao[0]) || 0, -MAX_OFFSET, MAX_OFFSET), clamp(Number(ao[1]) || 0, -MAX_OFFSET, MAX_OFFSET)];
     return { id: a.id, role: a.role || "main", serviceOf: a.service_of || null, flyover: isOver(a), gradeSep: gradeSepOf(a), oneWay, kerbPlus, kerbMinus, off, shape: Array.isArray(a.shape) ? a.shape : [], _ax: null, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
-             freeLeftFlag: !!a.free_left && !roundabout, stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
+             freeLeftFlag: !!a.free_left && !roundabout, leftOnlyFlag: !!a.kerb_lane_left_only && !roundabout && nEntry >= 2, leftOnly: false,
+             speedKmh: clamp(Number(a.speed_kmh) || 40, 10, 120), stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
   });
   // stop-line distance: clear of the neighbouring road's kerb at both corners (arms with near-equal bearings, e.g. a main road and its
   // service roads, form one cluster whose outermost kerbs meet the neighbouring clusters)
@@ -521,41 +528,6 @@ function junctionPolygon(arms, roundabout, rOuter, corners) {
     }
   }
   return poly;
-}
-
-function slipPath(ai, aj, laneIdx, exitIdx) {
-  // Free-left: peel off the kerbside lane ~40 m upstream into a separate slip lane (island gap 3 m),
-  // sweep round the corner, then run as an extra lane beside the exit and merge by a taper.
-  const w = ai.laneWidth;
-  const GAP = 3;
-  const off0 = entryOffset(ai, laneIdx);
-  const slipOffI = off0 + w + GAP;
-  const exOff = exitOffset(aj, exitIdx);
-  const slipOffJ = exOff - (w + GAP);
-  const Di = ai.stopDist, Dj = aj.stopDist;
-  const start = pointOnArm(ai, Di + ai.len, off0);
-  const A = pointOnArm(ai, Di + Math.min(44, ai.len - 4), off0);
-  const B = pointOnArm(ai, Di + 24, slipOffI);
-  const C = pointOnArm(aj, Dj + 24, slipOffJ);
-  const C2 = pointOnArm(aj, Dj + 34, slipOffJ);
-  const C3 = pointOnArm(aj, Dj + Math.min(58, aj.len - 3), exOff);
-  const end = pointOnArm(aj, Dj + aj.len, exOff);
-  const din = mul(ai.u, -1);
-  const taper = bezier3(A, add(A, mul(din, 10)), sub(B, mul(din, 10)), B);
-  const k = Math.max(4, dist(B, C) * 0.4);
-  const corner = bezier3(B, add(B, mul(din, k)), sub(C, mul(aj.u, k)), C);
-  const mergeTaper = bezier3(C2, add(C2, mul(aj.u, 10)), sub(C3, mul(aj.u, 10)), C3);
-  const j = joinPieces([armLine(ai, Di + Math.min(44, ai.len - 4), Di + ai.len, off0).reverse(), taper, corner, [C, C2], mergeTaper, armLine(aj, Dj + Math.min(58, aj.len - 3), Dj + aj.len, exOff)]);
-  // stop line / box exit measured by projection onto the arm axes
-  const cum = cumulative(j.path);
-  let stopS = j.marks[1], exitS = j.marks[2];
-  for (let i = 0; i < j.path.length; i++) {
-    if (cum[i] >= j.marks[1] && dot(j.path[i], ai.u) <= Di) { stopS = cum[i]; break; }
-  }
-  for (let i = 0; i < j.path.length; i++) {
-    if (cum[i] >= stopS && dot(j.path[i], aj.u) >= Dj) { exitS = cum[i]; break; }
-  }
-  return { path: j.path, stopS, exitS };
 }
 
 function normalPath(ai, aj, laneIdx, exitIdx, turn, gs = false, gsLanes = null, gsExit = null) {
@@ -775,10 +747,11 @@ export function buildGeometry(scenario) {
       // an underpass reserves its through lanes at grade level (the cutting runs in them); flyovers keep the whole carriageway
       if (arm.gradeSep === "underpass" && m.allowed !== false && m.turn === "through" && isGradeSeparated(scenario, m)) { has.T = true; continue; }
       if (m.allowed === false || isGradeSeparated(scenario, m)) continue;
-      if (m.turn === "left" && arm.freeLeftFlag) continue;
       has[kindOf(m.turn)] = true;
     }
-    laneMap.set(id, assignLanes(arm.nEntry, has));
+    // a free left (no signal, no slip road) still starts in the kerbside lane; "left only" keeps through and right traffic out of it
+    arm.leftOnly = arm.leftOnlyFlag && has.L && (has.T || has.R);
+    laneMap.set(id, assignLanes(arm.nEntry, has, arm.leftOnly));
   }
 
   const rInner = roundabout ? Math.max(2, rOuter - (control.circulating_lanes || 1) * 3.5) : 0;
@@ -796,10 +769,8 @@ export function buildGeometry(scenario) {
       const gradeSep = movementGradeSep(scenario, m);
       if (gradeSeparated) lanes = gradeSep === "underpass" && groups.T.length ? groups.T.slice() : Array.from({ length: ai.nEntry }, (_, i) => i);
       else if (!allowed) lanes = [];
-      else if (isFree) lanes = [0];
       else lanes = groups[kind].slice();
-      const entryLane = isFree ? 0
-        : gradeSeparated ? representativeLane("T", lanes)
+      const entryLane = gradeSeparated ? representativeLane("T", lanes)
         : representativeLane(kind, lanes.length ? lanes : (kind === "L" ? [0] : kind === "R" ? [ai.nEntry - 1] : [Math.floor((ai.nEntry - 1) / 2)]));
       const f = ai.nEntry > 1 ? entryLane / (ai.nEntry - 1) : 0.5;
       const key = `${id}:${m.turn}`;
@@ -808,10 +779,9 @@ export function buildGeometry(scenario) {
       for (const { to, share } of ds) {
         const aj = armById.get(to);
         if (!aj || aj.nExit < 1) continue;
-        const exitLane = isFree ? 0 : Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
+        const exitLane = Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
         let built;
         if (roundabout) built = roundaboutPath(ai, aj, entryLane, exitLane, rc);
-        else if (isFree) built = slipPath(ai, aj, entryLane, exitLane);
         else {
         // a flyover rides over the median zone: its path runs down the inner (median-side) lanes, the outer lanes stay at grade beside the deck
         const fly = gradeSeparated && gradeSep === "flyover" && ai.oneWay === "both";
@@ -825,7 +795,7 @@ export function buildGeometry(scenario) {
           to, share, exitLane, path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
           rb: roundabout ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin } : null,
         });
-        if (isFree && paths.length === 1) ai.freeLeft = { path: built.path };
+        if (isFree && allowed && paths.length === 1) ai.freeLeft = { lane: lanes.length ? lanes[0] : 0 };
       }
       if (!paths.length) continue;
       const p0 = paths[0];
@@ -868,7 +838,7 @@ export function buildGeometry(scenario) {
 
   const outArms = arms.map((a) => ({
     id: a.id, role: a.role, serviceOf: a.serviceOf, flyover: a.flyover, gradeSep: a.gradeSep, oneWay: a.oneWay, kerbPlus: a.kerbPlus, kerbMinus: a.kerbMinus, off: a.off, bearing: a.bearing, name: a.name, curved: !!a._ax, axis: a._ax ? a._ax.pts : null, _ax: a._ax, entry: a.entry, exit: a.exit,
-    kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft,
+    kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, speedKmh: a.speedKmh,
     stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),
   }));

@@ -159,15 +159,52 @@ def test_unserved_movement_raises(tmp_path):
         sumo.build_files(sc, tmp_path)
 
 
-def test_free_left_connection_passes(tmp_path):
+def test_free_left_is_a_permissive_connection_without_slip_edge(tmp_path):
     sc = make()
     sc.approaches[0].free_left = True
     f = sumo.build_files(sc, tmp_path)
-    free = [c for c in root(f["con"]).findall("connection") if c.get("pass") == "true"]
-    assert len(free) == 1 and free[0].get("from") == "in_N" and free[0].get("to") == "out_E"
+    cons = root(f["con"]).findall("connection")
+    free = [c for c in cons if c.get("from") == "in_N" and c.get("to") == "out_E"]
+    assert len(free) == 1 and free[0].get("pass") is None  # it yields to conflicting streams
+    assert all(c.get("pass") is None for c in cons)
     idx = int(free[0].get("linkIndex"))
     for p in root(f["tll"]).find("tlLogic").findall("phase"):
-        assert p.get("state")[idx] == "g"
+        assert p.get("state")[idx] == "g"  # permissive green in every phase (green, amber, all-red)
+    # exactly the normal edges: in_/out_ per road, nothing extra for a slip road
+    assert {e.get("id") for e in root(f["edg"]).findall("edge")} == {f"{d}_{a}" for d in ("in", "out") for a in "NESW"}
+    # the kerbside lane (SUMO lane 1 of 2) is shared with through traffic, so through traffic can block the left
+    n_lanes = {(c.get("from"), c.get("to")): c.get("fromLane") for c in cons}
+    assert n_lanes[("in_N", "out_E")] == "1"
+    assert any(c.get("from") == "in_N" and c.get("to") == "out_S" and c.get("fromLane") == "1" for c in cons)
+    assert any("no slip road" in n for n in sumo._layout(sc).notes)
+
+
+def test_kerb_lane_left_only_connects_only_to_the_left(tmp_path):
+    for free in (True, False):
+        sc = make()
+        sc.approaches[0].kerb_lane_left_only = True
+        sc.approaches[0].free_left = free
+        f = sumo.build_files(sc, tmp_path / str(free))
+        from_n = [c for c in root(f["con"]).findall("connection") if c.get("from") == "in_N"]
+        kerb = [c for c in from_n if c.get("fromLane") == "1"]
+        assert {c.get("to") for c in kerb} == {"out_E"}, free  # left only (E is N's left turn)
+        assert {c.get("to") for c in from_n if c.get("fromLane") == "0"} == {"out_S", "out_W"}
+        assert any("only to the left turn" in n for n in sumo._layout(sc).notes)
+
+
+def test_road_speed_limit_is_the_edge_speed(tmp_path):
+    sc = make()
+    sc.approaches[0].speed_kmh = 80
+    sc.approaches[1].speed_kmh = 20
+    f = sumo.build_files(sc, tmp_path)
+    edges = {e.get("id"): float(e.get("speed")) for e in root(f["edg"]).findall("edge")}
+    assert edges["in_N"] == pytest.approx(80 / 3.6, abs=1e-3) and edges["out_N"] == pytest.approx(80 / 3.6, abs=1e-3)
+    assert edges["in_E"] == pytest.approx(20 / 3.6, abs=1e-3)
+    assert edges["in_S"] == pytest.approx(40 / 3.6, abs=1e-3)  # the default limit
+    vt = {v.get("id"): float(v.get("maxSpeed")) for v in root(f["rou"]).findall("vType")}
+    assert vt["car"] == pytest.approx(120 / 3.6, abs=0.01) and vt["two_wheeler"] == pytest.approx(25.0)
+    assert vt["auto"] == pytest.approx(50 / 3.6, abs=0.01) and vt["bus"] == pytest.approx(80 / 3.6, abs=0.01)
+    assert vt["truck"] == pytest.approx(70 / 3.6, abs=0.01) and vt["bicycle"] < 6
 
 
 def test_uncontrolled_and_roundabout_nodes(tmp_path):
@@ -250,7 +287,7 @@ def test_curved_arm_edge_shape_and_node(tmp_path):
     assert "shape" not in edges["out_E"].attrib and "shape" not in edges["in_E"].attrib
     nodes = {n.get("id"): n for n in root(f["nod"]).findall("node")}
     assert (float(nodes["n_N"].get("x")), float(nodes["n_N"].get("y"))) == pytest.approx((60.62, 85.0))
-    assert (float(nodes["n_E"].get("x")), float(nodes["n_E"].get("y"))) == pytest.approx((200.0, 0.0), abs=1e-6)
+    assert (float(nodes["n_E"].get("x")), float(nodes["n_E"].get("y"))) == pytest.approx((120.0, 0.0), abs=1e-6)
 
 
 def test_straight_scenario_has_no_shape_attributes(tmp_path):
@@ -358,7 +395,7 @@ def test_speed_breaker_is_an_edge_segment_speed(tmp_path):
     sc.objects = [Placement(id="s1", type="speed_breaker", road="N", s_m=40, speed_kmh=18)]
     f = sumo.build_files(sc, tmp_path)
     edges = {e.get("id"): e for e in root(f["edg"]).findall("edge")}
-    slow = [e for e in edges.values() if float(e.get("speed")) < 13.0]
+    slow = [e for e in edges.values() if float(e.get("speed")) < 10.0]
     assert [e.get("id") for e in slow] == ["in_N_u1"] and float(slow[0].get("speed")) == pytest.approx(5.0)
     nodes = {n.get("id"): n for n in root(f["nod"]).findall("node")}
     assert float(nodes["x_N_2"].get("y")) - float(nodes["x_N_1"].get("y")) == pytest.approx(20.0)  # +-10 m
@@ -416,9 +453,10 @@ def test_e2e_kerbside_stop_stops_vehicles_and_adds_delay():
 
 @needs_sumo
 def test_e2e_bay_blocks_less_than_kerbside_but_not_nothing():
-    base = mean_n_delay([])
-    kerb = mean_n_delay([stop_obj(buses_per_hour=60)])
-    bay = mean_n_delay([stop_obj(buses_per_hour=60, stop_kind="bay")])
+    seeds = (1, 2, 3, 4, 5, 6)  # the bay/kerb gap is a few seconds, so average more seeds than the other tests
+    base = mean_n_delay([], seeds=seeds)
+    kerb = mean_n_delay([stop_obj(buses_per_hour=60)], seeds=seeds)
+    bay = mean_n_delay([stop_obj(buses_per_hour=60, stop_kind="bay")], seeds=seeds)
     assert base + 3 < bay < kerb
 
 

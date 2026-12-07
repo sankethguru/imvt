@@ -13,7 +13,7 @@
 // Palettes: mode "dark" | "light" (opaque ground, for the stand-alone sim view) and "map" (no ground, dark asphalt that
 // reads over OSM / satellite / user images). Medians come from geometry.arms[].median (polygon) as built by geom.js.
 import { VEHICLE_TYPES } from "./sim.js";
-import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel } from "./geom.js";
+import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel, pointAt, pathLength } from "./geom.js";
 import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { deckSpines } from "./deck.js";
@@ -98,38 +98,11 @@ function mixHex(h, to, k) {
   return `rgb(${Math.round(a[0] + (b[0] - a[0]) * k)},${Math.round(a[1] + (b[1] - a[1]) * k)},${Math.round(a[2] + (b[2] - a[2]) * k)})`;
 }
 
-/** Slip-lane centre line trimmed to the stretch between leaving the entry lane and merging into the exit lane. */
-function slipSegment(geometry, mv) {
-  const seg = [];
-  let acc = 0;
-  for (let i = 0; i < mv.path.length; i++) {
-    if (i) acc += Math.hypot(mv.path[i][0] - mv.path[i - 1][0], mv.path[i][1] - mv.path[i - 1][1]);
-    seg.push({ p: mv.path[i], s: acc });
-  }
-  const dLine = (pt, L) => {
-    const ax = L[0][0], ay = L[0][1], dx = L[1][0] - ax, dy = L[1][1] - ay, l = Math.hypot(dx, dy) || 1;
-    return Math.abs((pt[0] - ax) * dy - (pt[1] - ay) * dx) / l;
-  };
-  const fromArm = geometry.arms.find((x) => x.id === mv.from), toArm = geometry.arms.find((x) => x.id === mv.to);
-  let ia = 0, ib = seg.length - 1;
-  if (fromArm && fromArm.entry[0]) { while (ia < seg.length - 1 && dLine(seg[ia].p, fromArm.entry[0].centre) < 0.4) ia++; ia = Math.max(0, ia - 6); }
-  if (toArm && toArm.exit.length) {
-    const endP = seg[seg.length - 1].p;
-    let bestL = toArm.exit[0].centre, bd = Infinity;
-    for (const e of toArm.exit) { const d = dLine(endP, e.centre); if (d < bd) { bd = d; bestL = e.centre; } }
-    while (ib > 0 && dLine(seg[ib].p, bestL) > 0.4) ib--;
-    ib = Math.min(seg.length - 1, ib + 4);
-  }
-  seg.splice(ib + 1); seg.splice(0, ia);
-  return { seg, dLine, fromArm };
-}
 /** A lane of a flyover road that no at-grade movement uses: traffic in it goes over, so it has no stop line. */
 function overFlyLane(geometry, a, i) {
   const mine = geometry.movements.filter((m) => m.from === a.id && m.allowed);
   return mine.some((m) => m.gradeSeparated) && !mine.some((m) => !m.gradeSeparated && m.lanes.includes(i));
 }
-const slipMoves = (geometry) => geometry.movements.filter((mv) => mv.freeLeft && mv.allowed && mv.path && mv.path.length > 2);
-
 /* ------------------------------------ asphalt (opaque shapes; may be composited with opacity) ------------------------------------ */
 export function drawAsphalt(c, geometry, cl) {
   const rb = geometry.roundabout;
@@ -151,14 +124,6 @@ export function drawAsphalt(c, geometry, cl) {
   }
   c.fillStyle = cl.asphalt;
   tracePoly(c, geometry.junction.polygon); c.fill();
-  // slip-lane carriageways (outlined so the kerb shows through when asphalt is translucent)
-  for (const mv of slipMoves(geometry)) {
-    const { seg } = slipSegment(geometry, mv);
-    if (seg.length < 3) continue;
-    const trace = () => { c.beginPath(); seg.forEach((q, i) => (i ? c.lineTo(q.p[0], q.p[1]) : c.moveTo(q.p[0], q.p[1]))); };
-    c.lineJoin = "round"; c.lineCap = "butt";
-    c.strokeStyle = cl.asphalt; c.lineWidth = 4.0; trace(); c.stroke();
-  }
 }
 
 /* ------------------------------------ medians ------------------------------------ */
@@ -205,55 +170,6 @@ export function drawMarkings(c, geometry, cl) {
     c.strokeStyle = cl.kerb; c.lineWidth = 0.4;
     c.beginPath(); c.arc(0, 0, rb.rOuter, 0, Math.PI * 2); c.stroke();
   }
-  // free-left slip lanes: kerb outline, triangular island, give-way marking
-  for (const mv of slipMoves(geometry)) {
-    const { seg, dLine, fromArm } = slipSegment(geometry, mv);
-    if (seg.length < 3) continue;
-    const trace = () => { c.beginPath(); seg.forEach((q, i) => (i ? c.lineTo(q.p[0], q.p[1]) : c.moveTo(q.p[0], q.p[1]))); };
-    c.lineJoin = "round"; c.lineCap = "butt";
-    c.strokeStyle = cl.kerb; c.globalAlpha = 0.85; c.lineWidth = 0.4;
-    for (const sg of [-1, 1]) {
-      c.beginPath();
-      seg.forEach((q, i) => {
-        const a = seg[Math.max(0, i - 1)].p, b = seg[Math.min(seg.length - 1, i + 1)].p;
-        const tx = b[0] - a[0], ty = b[1] - a[1], l = Math.hypot(tx, ty) || 1;
-        const x = q.p[0] + (ty / l) * 2.1 * sg, y = q.p[1] - (tx / l) * 2.1 * sg;
-        i ? c.lineTo(x, y) : c.moveTo(x, y);
-      });
-      c.stroke();
-    }
-    c.globalAlpha = 1;
-    const right = (i) => {
-      const a = seg[Math.max(0, i - 1)].p, b = seg[Math.min(seg.length - 1, i + 1)].p;
-      const tx = b[0] - a[0], ty = b[1] - a[1], l = Math.hypot(tx, ty) || 1;
-      return [ty / l, -tx / l];
-    };
-    let i0 = 0;
-    if (fromArm && fromArm.entry[0]) while (i0 < seg.length - 1 && dLine(seg[i0].p, fromArm.entry[0].centre) < 4.4) i0++;
-    let i1 = i0;
-    while (i1 < seg.length - 1 && seg[i1].s < mv.stopS - 2) i1++;
-    if (i1 - i0 < 4) { i0 = 0; i1 = seg.length - 1; }
-    const inner = [], outer = [];
-    for (let i = i0; i <= i1; i += 2) {
-      const n = right(i), t = (i - i0) / Math.max(1, i1 - i0);
-      const wdt = 4.5 * Math.pow(Math.sin(Math.PI * t), 0.8);
-      inner.push([seg[i].p[0] + n[0] * 2.45, seg[i].p[1] + n[1] * 2.45]);
-      outer.push([seg[i].p[0] + n[0] * (2.45 + wdt), seg[i].p[1] + n[1] * (2.45 + wdt)]);
-    }
-    const isl = [...inner, ...outer.reverse()];
-    c.fillStyle = cl.island; c.strokeStyle = cl.kerb; c.lineWidth = 0.4;
-    tracePoly(c, isl); c.fill(); c.stroke();
-    const hs = seg.reduce((b, q) => (Math.abs(q.s - mv.stopS) < Math.abs(b.s - mv.stopS) ? q : b), seg[0]);
-    const n = right(seg.indexOf(hs));
-    const A = [hs.p[0] + n[0] * 2.0, hs.p[1] + n[1] * 2.0], B = [hs.p[0] - n[0] * 2.0, hs.p[1] - n[1] * 2.0];
-    c.strokeStyle = cl.stop; c.lineWidth = 0.35; c.setLineDash([0.7, 0.5]); lineXY(c, A, B); c.setLineDash([]);
-    c.fillStyle = cl.stop;
-    const tx = -n[1], ty = n[0];
-    for (const d of [-1.2, 0, 1.2]) {
-      const bx = hs.p[0] + n[0] * d - tx * 1.0, by = hs.p[1] + n[1] * d - ty * 1.0;
-      c.beginPath(); c.moveTo(bx - n[0] * 0.45, by - n[1] * 0.45); c.lineTo(bx + n[0] * 0.45, by + n[1] * 0.45); c.lineTo(bx - tx * 0.9, by - ty * 0.9); c.closePath(); c.fill();
-    }
-  }
   drawSeparators(c, geometry, cl);
   // kerbs along arms
   c.strokeStyle = cl.kerb; c.lineWidth = 0.45; c.lineCap = "butt";
@@ -290,6 +206,7 @@ export function drawMarkings(c, geometry, cl) {
       strokePath(c, armLine(a, s0, far, (k - 0.3) * sg));
     }
     drawChevrons(c, a, cl);
+    if (!rb) drawLaneMarks(c, a, cl);
     if (rb) {
       const r0 = rb.rOuter + 0.8, r1 = s0 + 9;
       c.fillStyle = cl.island; c.strokeStyle = cl.islandEdge; c.lineWidth = 0.2;
@@ -322,6 +239,46 @@ export function drawMarkings(c, geometry, cl) {
         c.fillRect(-1.5, -0.3, 3, 0.6); c.restore();
       }
     }
+  }
+}
+
+/** Painted left-turn arrow in a lane: stem along the travel direction, bending to the driver's left. (x, y) = the tail, `ang` = travel heading (math radians). */
+export function leftArrow(c, x, y, ang, colour, k = 1) {
+  const fx = Math.cos(ang), fy = Math.sin(ang), lx = -fy, ly = fx;
+  const P = (f, l) => [x + (fx * f + lx * l) * k, y + (fy * f + ly * l) * k];
+  c.save();
+  c.strokeStyle = colour; c.fillStyle = colour; c.lineWidth = 0.26 * k; c.lineCap = "butt"; c.lineJoin = "miter";
+  const a = P(0, 0), b = P(1.5, 0), q = P(2.3, 0), e = P(2.3, 0.8);
+  c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.quadraticCurveTo(q[0], q[1], e[0], e[1]); c.stroke();
+  const h0 = P(1.8, 0.8), h1 = P(2.8, 0.8), h2 = P(2.3, 1.55);
+  c.beginPath(); c.moveTo(h0[0], h0[1]); c.lineTo(h1[0], h1[1]); c.lineTo(h2[0], h2[1]); c.closePath(); c.fill();
+  c.restore();
+}
+
+/** Lane paint of an arm: the "free left" arrow on the kerbside lane, and for a left-only kerbside lane a left arrow with "LEFT ONLY" text. */
+export function drawLaneMarks(c, a, cl) {
+  if (!a || (!a.freeLeft && !a.leftOnly)) return;
+  const e = a.entry && a.entry[a.freeLeft && a.freeLeft.lane != null ? a.freeLeft.lane : 0];
+  if (!e || !e.centre || e.centre.length < 2) return;
+  const len = pathLength(e.centre);
+  const at = (t) => pointAt(e.centre, Math.max(0, len - t));   // t metres from the stop line, upstream
+  const colour = cl.stop;
+  const word = (txt, t, size) => {
+    const q = at(t), r = q.angle - Math.PI / 2;     // letters stand up towards the driver's heading
+    roadText(c, txt, q.x, q.y, r, size, colour);
+  };
+  if (a.leftOnly) {
+    const q = at(5.0);
+    leftArrow(c, q.x, q.y, q.angle, colour, 1.0);
+    if (len > 14) { word("LEFT", 12.0, 0.95); word("ONLY", 10.6, 0.95); }
+  }
+  if (a.freeLeft && !a.leftOnly) {
+    const q = at(5.4);
+    leftArrow(c, q.x, q.y, q.angle, colour, 1.0);
+    if (len > 14) word("FREE", 11.0, 0.9);
+  }
+  if (a.freeLeft && a.leftOnly) {
+    if (len > 14) word("FREE", 14.0, 0.8);
   }
 }
 
@@ -662,6 +619,35 @@ export function drawVehicle(c, v, cl, px = 0.1) {
   c.restore();
 }
 
+/** Level of detail: above LOD_COUNT vehicles (or when the caller says `lod: true`, e.g. frames are slow) vehicles are drawn as one plain rectangle each. */
+export const LOD_COUNT = 800;
+export const vehicleLod = (n, opts = {}) => (opts.lod != null ? !!opts.lod : n > LOD_COUNT);
+const LOD_TYPES = Object.keys(VEHICLE_TYPES);
+/** Simplified vehicles: a single filled rectangle, no shadow, windscreen or lights; one path per class (cars first, two-wheelers on top). Context in the metres transform. */
+function drawSimple(c, list, cl, px) {
+  const minL = 2.2 * px * 1.2, minW = 3.4 * px;
+  const order = ["truck", "bus", "car", "taxi", "auto", "bicycle", "two_wheeler"].filter((t) => LOD_TYPES.includes(t));
+  for (let pass = 0; pass < 2; pass++) {           // pass 0: normal colours, pass 1: jammed vehicles in red
+    for (const t of order) {
+      const small = t === "two_wheeler" || t === "bicycle";
+      let any = false;
+      c.beginPath();
+      for (let i = 0; i < list.length; i++) {
+        const v = list[i];
+        if (v.type !== t || (pass === 1) !== !!v.jam) continue;
+        const len = Math.max(v.length, minL) * (small ? 1.15 : 1), wid = Math.max(v.width * (small ? 1.3 : 1), minW) * (small ? 0.62 : 1);
+        const co = Math.cos(v.angle), si = Math.sin(v.angle), hl = len / 2, hw = wid / 2;
+        c.moveTo(v.x + co * hl - si * hw, v.y + si * hl + co * hw);
+        c.lineTo(v.x + co * hl + si * hw, v.y + si * hl - co * hw);
+        c.lineTo(v.x - co * hl + si * hw, v.y - si * hl - co * hw);
+        c.lineTo(v.x - co * hl - si * hw, v.y - si * hl + co * hw);
+        c.closePath(); any = true;
+      }
+      if (any) { c.fillStyle = pass === 1 ? "#ef4444" : t === "car" ? CAR_COLOURS[0] : VEHICLE_TYPES[t].color; c.fill(); }
+    }
+  }
+}
+
 /** Opacity of a vehicle inside an underpass tunnel (it is under the at-grade layer). */
 export const TUNNEL_ALPHA = 0.45;
 
@@ -689,7 +675,9 @@ export function drawVehicles(ctx, vehicles, tf, opts = {}) {
   ctx.save(); applyTransform(ctx, tf);
   const ok = (v) => want === undefined || (under(v) ? want === false : !!v.gradeSeparated === want);
   const small = (v) => v.type === "two_wheeler" || v.type === "bicycle";
+  const lod = vehicleLod(vehicles.length, opts);
   const pass = (list) => {
+    if (lod && !idx) { drawSimple(ctx, list, cl, px); return; }
     for (const v of list) if (!small(v)) drawOne(v);
     for (const v of list) if (small(v)) drawOne(v);
   };

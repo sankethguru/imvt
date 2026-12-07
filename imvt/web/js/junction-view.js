@@ -203,8 +203,6 @@ export function renderJunction(container, scenario, opts = {}) {
     for (const a of arms) shapes.push(dPath(armPoly(a), true));
     if (rb) shapes.push(`M${r2(rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(-rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(rb.rOuter)} 0 Z`);
     else shapes.push(dPath(geom.junction.polygon, true));
-    // free-left slip lanes are asphalt too
-    const slips = arms.filter((a) => a.freeLeft).map((a) => a.freeLeft.path);
     for (const sh of shapes) {
       gKerb.append(el("path", { d: sh, "stroke-width": 1.8, "stroke-linejoin": "round" }));
       gAsph.append(el("path", { d: sh }));
@@ -215,44 +213,10 @@ export function renderJunction(container, scenario, opts = {}) {
       gAsph.append(el("path", { d: dPath(armPoly(a), true), style: "fill:#fff;fill-opacity:.13;stroke:none" }));
     }
     if (!rb) gAsph.append(el("path", { d: dPath(geom.junction.polygon, true), style: "stroke:none" }));
-    for (const path of slips) {
-      const d = dPath(path.filter((_, i) => i % 2 === 0 || i === path.length - 1));
-      gKerb.append(el("path", { d, fill: "none", "stroke-width": 3.5 + 1.8, "stroke-linejoin": "round", "stroke-linecap": "butt", class: "jv-stroke-kerb" }));
-      gAsph.append(el("path", { d, fill: "none", "stroke-width": 3.5, "stroke-linejoin": "round", "stroke-linecap": "butt", class: "jv-stroke-asph" }));
-    }
     root.append(gKerb, gAsph);
 
-    // islands: free-left triangles and roundabout centre
+    // roundabout splitter islands
     const gIsl = el("g", { class: "jv-island" });
-    for (const a of arms) {
-      if (!a.freeLeft) continue;
-      const corner = geom.junction.corners.find((c) => c.from === a.id);
-      if (!corner) continue;
-      const B = pointAt(a.freeLeft.path, 0);
-      const pts = [];
-      const kerbI = a.kerbPlus, D = a.stopDist;
-      pts.push(onArm(a, D + 40, kerbI), onArm(a, corner.T1[0] * a.u[0] + corner.T1[1] * a.u[1], kerbI));
-      const steps = 14;
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps, u = 1 - t;
-        pts.push([u * u * corner.T1[0] + 2 * u * t * corner.Q[0] + t * t * corner.T2[0], u * u * corner.T1[1] + 2 * u * t * corner.Q[1] + t * t * corner.T2[1]]);
-      }
-      const aj = arms.find((x) => x.id === corner.to);
-      if (aj) pts.push(onArm(aj, aj.stopDist + 40, -aj.kerbMinus));
-      // outer edge: inner side of the slip lane
-      const slip = a.freeLeft.path;
-      const inner = [];
-      for (let i = 0; i < slip.length; i += 2) {
-        const p = pointAt(slip, i);
-        const dp = Math.hypot(p.x, p.y);
-        if (dp > 70) continue;
-        const nx = Math.sin(p.angle), ny = -Math.cos(p.angle); // right of travel
-        inner.push([p.x + nx * 1.75, p.y + ny * 1.75]);
-      }
-      void B;
-      const isl = [...pts, ...inner.reverse()];
-      gIsl.append(el("path", { d: dPath(isl, true), class: "jv-island-shape" }));
-    }
     if (rb) {
       for (const a of arms) {
         const s0 = rb.rOuter + 0.8, s1 = a.stopDist + 18;
@@ -303,7 +267,7 @@ export function renderJunction(container, scenario, opts = {}) {
       for (const a of arms) {
         const worst = new Map();
         for (const m of movements) {
-          if (m.from !== a.id || !m.allowed || m.gradeSeparated || m.freeLeft) continue;
+          if (m.from !== a.id || !m.allowed || m.gradeSeparated) continue;
           const los = losByMove.get(m.key);
           if (!los) continue;
           for (const ln of m.lanes) {
@@ -468,7 +432,7 @@ export function renderJunction(container, scenario, opts = {}) {
     for (const a of arms) {
       const kinds = a.entry.map(() => new Set());
       for (const m of movements) {
-        if (m.from !== a.id || !m.allowed || m.gradeSeparated || m.freeLeft) continue;
+        if (m.from !== a.id || !m.allowed || m.gradeSeparated) continue;
         for (const ln of m.lanes) if (kinds[ln]) kinds[ln].add(kindOf(m.turn));
       }
       const hx = -a.u[0], hy = -a.u[1];
@@ -476,6 +440,15 @@ export function renderJunction(container, scenario, opts = {}) {
         const c = onArm(a, a.stopDist + 9.5, entryOffset(a, i));
         for (const k of kinds[i]) {
           gA.append(el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(hx, hy))}) scale(1.25)`, color: "var(--jv-mark)" }, arrowGlyph(k)));
+        }
+        // lane words: "LEFT ONLY" on a reserved kerbside lane, "FREE" on the lane of a free left (letters stand up towards the driver's heading)
+        const words = [];
+        if (a.leftOnly && i === 0) words.push(["LEFT", -6.4], ["ONLY", -5.0]);
+        if (a.freeLeft && i === (a.freeLeft.lane || 0)) words.push(["FREE", a.leftOnly ? 4.6 : -5.0]);
+        if (words.length) {
+          const gW = el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(hx, hy))})`, class: "jv-lane-words", fill: "var(--jv-mark)" });
+          for (const [txt, y] of words) gW.append(el("text", { x: 0, y, "text-anchor": "middle", "dominant-baseline": "middle", "font-size": 1.15, "font-weight": 800, "font-family": "system-ui, sans-serif", text: txt }));
+          gA.append(gW);
         }
       });
     }
@@ -499,8 +472,8 @@ export function renderJunction(container, scenario, opts = {}) {
     };
     const live = movements.filter((m) => m.allowed && !m.gradeSeparated);
     const drawPath = (m, bright) => {
-      const s0 = m.freeLeft ? m.stopS - 36 : m.stopS - 9;
-      const s1 = m.freeLeft ? m.exitS + 26 : m.exitS + 9;
+      const s0 = m.stopS - 9;
+      const s1 = m.exitS + 9;
       const pts = segment(m, s0, s1);
       const d = dPath(pts);
       const isServed = served.has(m.key) || m.freeLeft;
@@ -551,7 +524,7 @@ export function renderJunction(container, scenario, opts = {}) {
         let state1 = "none";
         if (phase) state1 = st.includes("green") ? "green" : "red";
         const s = Math.max(a.stopDist + 6, a.kerbClear + 1.5);
-        const off = a.kerbPlus + 2.6 + (a.freeLeft ? 2 : 0);
+        const off = a.kerbPlus + 2.6;
         const c = onArm(a, s, off);
         const g = el("g", { transform: `translate(${r2(c[0])} ${r2(-c[1])}) rotate(${r2(rotFor(-a.u[0], -a.u[1]))})` });
         g.append(el("rect", { x: -1.5, y: -4.2, width: 3, height: 8.4, rx: 1.1, class: "jv-head" }));

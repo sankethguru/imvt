@@ -378,8 +378,9 @@ button.danger { color: var(--bad); }
   .road-dock, .road-dock:has(.ime-card:not([hidden])), .road-dock:has(.imb-card:not([hidden])) { transition: none; border-left-width: 0; width: auto; padding: 0; overflow: visible; }
   .road-dock { position: fixed; z-index: 1500; left: 0; right: 0; bottom: 0; width: auto; max-height: none; padding: 0; border: 0; background: transparent; pointer-events: none; overflow: visible; }
   .dock-empty { display: none; }
-  .road-dock .ime-card, .road-dock .imb-card { position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 56vh; overflow: auto; pointer-events: auto; background: var(--panel); border-radius: 18px 18px 0 0; box-shadow: 0 -8px 24px rgba(10, 30, 40, .18); padding: 10px 16px calc(18px + env(safe-area-inset-bottom, 0px)); }
-  .road-dock .ime-card, .road-dock .imb-card { min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+  /* v0.9: the whole dock is the bottom sheet (road card, then "Parallel with..." and the Traffic split sliders) and scrolls as one */
+  .road-dock:has(.ime-card:not([hidden])), .road-dock:has(.imb-card:not([hidden])) { pointer-events: auto; max-height: 62vh; overflow-y: auto; overscroll-behavior: contain; background: var(--panel); border-radius: 18px 18px 0 0; box-shadow: 0 -8px 24px rgba(10, 30, 40, .18); padding: 10px 16px calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .road-dock .ime-card, .road-dock .imb-card { position: static; left: auto; right: auto; width: auto; max-height: none; overflow: visible; pointer-events: auto; background: transparent; border-radius: 0; box-shadow: none; padding: 0; min-width: 0; }
   .road-dock .ime-card-head { position: sticky; top: -10px; z-index: 2; background: var(--panel); padding: 6px 0 8px; margin-top: -6px; }
   .road-dock .ime-card::before, .road-dock .imb-card::before { display: block; content: ""; width: 40px; height: 4px; border-radius: 2px; background: var(--border); margin: 0 auto 10px; }
   .stage { --map-h: clamp(360px, 58vh, 560px); }
@@ -390,6 +391,9 @@ button.danger { color: var(--bad); }
 .metric-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.4fr); gap: 10px; align-items: stretch; }
 .m-name { display: flex; align-items: center; gap: 8px; font-weight: 600; padding: 0 14px; border-radius: 12px; background: var(--panel); border: 1px solid #DDE4E7; white-space: nowrap; }
 .m-name .dot { margin: 0; width: 9px; height: 9px; }
+.m-name-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.m-vehicles { font-size: 12px; font-weight: 500; color: var(--muted, #5A6B73); overflow: hidden; text-overflow: ellipsis; }
+.m-vehicles:empty { display: none; }
 .m-tile { background: var(--panel); border: 1px solid #DDE4E7; border-radius: 12px; padding: 10px 14px; display: flex; flex-direction: column; justify-content: center; min-width: 0; }
 .m-k { font-size: 11px; letter-spacing: .5px; text-transform: uppercase; color: var(--muted); font-weight: 500; }
 .m-v { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
@@ -446,6 +450,19 @@ details.how { margin-top: 12px; }
 .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .dlg-actions button { height: 38px; padding: 0 16px; border-radius: 9px; }
 
+/* Start fresh: a top-bar button on wide screens, an item in the More menu on phones */
+.fresh-menu-item { display: none; }
+.fresh-btn svg { flex: none; }
+.fresh-summary { font-weight: 600; color: var(--text); }
+.fresh-dlg { width: min(520px, calc(100vw - 32px)); }
+.fresh-dlg .dlg-actions { flex-wrap: wrap; }
+@media (max-width: 700px) { .fresh-dlg .dlg-actions { flex-direction: column-reverse; align-items: stretch; } .fresh-dlg .dlg-actions button { height: 44px; } }
+.empty-hint { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.empty-hint strong { font-size: 1.05rem; }
+.empty-hint span { font-size: .9rem; opacity: .9; }
+.empty-hint button { pointer-events: auto; margin-top: 4px; }
+.empty-hint[hidden] { display: none; }
+
 /* =========================== narrow screens (the mobile mockup: 390 px) =========================== */
 @media (max-width: 1499px) {
   .app-header .titles p { display: none; }
@@ -461,6 +478,8 @@ details.how { margin-top: 12px; }
   .searchbar .go { padding: 0 16px; }
   .app-header > .menu-host { grid-area: new; }
   .header-actions { grid-area: more; margin: 0; }
+  .fresh-btn { display: none; }
+  .fresh-menu-item { display: block; }
   .header-actions > .engine-wrap { display: none; }
   .hbtn { height: 36px; border-radius: 9px; font-size: 13px; padding: 0 12px; }
   .hbtn.icon { width: 36px; padding: 0; }
@@ -500,17 +519,23 @@ details.how { margin-top: 12px; }
 @media (min-width: 701px) { .zoomj-ctl { display: none; } }
 @media (prefers-reduced-motion: no-preference) { button { transition: border-color .15s, background .15s; } }
 
-/* Traffic split (road panel, below the docked road card) */
-.road-split { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 304px; }
-.road-split[hidden] { display: none; }
-.road-split h3 { margin: 0 0 4px; font-size: 14px; }
+/* Parallel with... and Traffic split (road panel, below the docked road card; in the bottom sheet on phones) */
+.road-parallel { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 304px; }
+.road-parallel[hidden], .road-split[hidden], .parallel-with[hidden] { display: none; }
+.road-parallel h3 { margin: 0 0 4px; font-size: 14px; }
+.parallel-with .hint, .road-split .hint { margin: 2px 0 8px; }
+.pw-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 2px 0; font-size: 13px; cursor: pointer; }
+.pw-row input { width: 20px; height: 20px; flex: none; }
+.pw-row .pw-deg { color: var(--muted, #5a6872); font-size: 12px; }
+.pw-chip { margin-left: auto; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent, #1c7ed6) 16%, transparent); color: var(--accent, #1c7ed6); }
+.road-split { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
 .split-group { margin: 10px 0; }
 .split-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .split-text { display: block; font-size: 12px; color: var(--muted, #5a6872); margin: 2px 0 4px; }
 .split-row { display: grid; grid-template-columns: 90px 1fr; align-items: center; gap: 8px; font-size: 12px; }
 .split-row input[type=range] { width: 100%; }
 .split-auto { font-size: 11px; padding: 2px 8px; }
-@media (max-width: 1023px) { .road-split { display: none; } }
+@media (max-width: 1023px) { .road-parallel { min-width: 0; } .split-row { grid-template-columns: 96px 1fr; min-height: 40px; } }
 .split-cell .split-inputs { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .split-in { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
 .split-in input { width: 52px; }

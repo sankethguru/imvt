@@ -7,6 +7,36 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
+### Added
+- **Precise road alignment**: free dragging by default (an optional 1° or 5° snap), an exact **Bearing** field to 0.1°
+  with ◀ ▶ nudges (0.5°, Shift 0.1°), arrow-key nudges, finer dragging as you zoom in, and an exact **Length** field.
+- **Fit to map road**: lines a road up with the real street from OpenStreetMap (angle, bends and joining point), with
+  Undo. **Fit all roads to map** is in the Control menu.
+- **Rotate the whole junction precisely**: a "Rotate by" field and ◀ ▶ nudges in Rotate mode, arrow keys, and an Alt
+  fine mode for ring dragging.
+- **Parallel with…**: you choose which roads are parallel (split carriageways, service roads, parallel roads), with
+  suggestions. Groups and traffic split percentages stay fixed however you rotate roads, also on phones.
+- **Speed limit per road** (10–120 km/h), used by the live simulation, the numbers and SUMO. Imports read speed limits
+  from OpenStreetMap.
+- **Kerbside lane: left turns only**, with LEFT ONLY lane markings.
+- **Highway volumes**: 15,000 veh/h per road runs smoothly (60 fps at 1× and 5× in testing). A "N on screen · M waiting
+  to enter" counter shows in the metric strip, and vehicles are drawn simply when there are very many.
+- **Start fresh** button: Save and start fresh, Start fresh without saving, or Cancel, with a summary of what will be lost.
+
+### Changed
+- **Free left** no longer builds a separate slip road. Left-turning traffic uses the normal junction corner without
+  waiting for the signal, gives way to crossing traffic, and can be held up by a through vehicle waiting at red in the
+  kerbside lane. The numbers report how often that happens. Older designs open the new way automatically.
+- Older designs are converted once to explicit parallel groups when opened or imported.
+
+### Fixed
+- The traffic split section appeared and disappeared while aligning roads, because parallel roads were decided by angle.
+- Roads couldn't be rotated to within 15° of a parallel road, even when grouped or joining the junction apart.
+- SUMO could switch the wrong turning movements at signals under left-hand traffic, which skewed some SUMO results.
+- SUMO roads now use each road's length (at least 60 m) instead of a fixed 200 m, so long queues have room.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

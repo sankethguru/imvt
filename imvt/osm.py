@@ -23,7 +23,7 @@ from pathlib import Path
 import httpx
 
 from imvt import __version__
-from imvt.engine.geometry import destination
+from imvt.engine.geometry import assign_legacy_groups, destination
 from imvt.models import (
     Approach,
     Control,
@@ -94,6 +94,12 @@ LANE_VPH_BY_CLASS: dict[str, float] = {
     "living_street": 150,
 }
 DEFAULT_LANE_VPH = 450.0  # secondary; used for blank templates and unknown classes
+# Speed limit (km/h) when a way has no usable ``maxspeed`` tag, by highway class (links and other classes: 40).
+DEFAULT_SPEED_KMH: dict[str, float] = {"motorway": 100.0, "trunk": 80.0, "primary": 60.0, "secondary": 50.0}
+FALLBACK_SPEED_KMH = 40.0
+MPH_TO_KMH = 1.609344
+MIN_SPEED_KMH = 10.0  # Approach.speed_kmh bounds
+MAX_SPEED_KMH = 120.0
 # Share of an approach's flow by turn, renormalised over the turns that exist.
 ESTIMATED_TURN_SPLIT: dict[str, float] = {"through": 0.6, "left": 0.2, "right": 0.2}
 
@@ -543,6 +549,43 @@ def _directional_lanes(tags: dict, ow: int) -> tuple[int, int]:
     return fwd, bwd
 
 
+def parse_maxspeed(value: object) -> float | None:
+    """A ``maxspeed`` tag in km/h, or None when it has no number (``none``, ``signals``, ``walk``, empty).
+
+    Plain numbers are km/h (``"50"``, ``"50 km/h"``); ``"30 mph"`` is converted (x 1.609344, rounded to a whole
+    km/h). Lists such as ``"50;60"`` give the lowest. The result is clamped to 10-120 km/h (``Approach.speed_kmh``).
+    """
+    if value is None:
+        return None
+    speeds: list[float] = []
+    for part in str(value).split(";"):
+        m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(km/h|kmh|kph|mph)?\s*", part.lower())
+        if not m:
+            continue
+        v = float(m.group(1).replace(",", "."))
+        if m.group(2) == "mph":
+            v *= MPH_TO_KMH
+        speeds.append(round(v))
+    if not speeds:
+        return None
+    return float(min(MAX_SPEED_KMH, max(MIN_SPEED_KMH, min(speeds))))
+
+
+def default_speed_kmh(highway: str) -> float:
+    """Class default speed limit: motorway 100, trunk 80, primary 60, secondary 50, everything else 40 km/h."""
+    return DEFAULT_SPEED_KMH.get(highway, FALLBACK_SPEED_KMH)
+
+
+def way_speed_kmh(tags: dict) -> float:
+    """Speed limit of a way: ``maxspeed`` (else the lower directional tag), else the class default."""
+    tagged = parse_maxspeed(tags.get("maxspeed"))
+    if tagged is None:
+        both = [v for v in (parse_maxspeed(tags.get("maxspeed:forward")), parse_maxspeed(tags.get("maxspeed:backward")))
+                if v is not None]
+        tagged = min(both) if both else None
+    return tagged if tagged is not None else default_speed_kmh(str(tags.get("highway", "")))
+
+
 def _lane_vph(highway: str) -> float:
     """Estimated veh/h per entry lane for a highway class; ``*_link`` uses its parent class."""
     base = highway[: -len("_link")] if highway.endswith("_link") else highway
@@ -586,6 +629,7 @@ class _Arm:
     lateral: float | None = None  # signed distance (m) of the arm's far point from the nearest flyover axis
     corridor: int = -1  # index of the flyover corridor the arm runs along, -1 for none
     flyover: bool = False
+    speed_kmh: float = FALLBACK_SPEED_KMH  # from the way's maxspeed tag, else the class default
 
 
 @dataclass
@@ -702,6 +746,7 @@ def _merge_arms(arms: list[_Arm], centre: tuple[float, float] = (0.0, 0.0)) -> l
                 side=g[0].side,
                 lateral=sum(laterals) / len(laterals) if laterals else None,
                 corridor=g[0].corridor,
+                speed_kmh=best.speed_kmh,
             )
         )
     return sorted(merged, key=lambda a: a.bearing)
@@ -937,6 +982,7 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                         divider_tag=divider_tag,
                         paths=[path],
                         mouth=mouth,
+                        speed_kmh=way_speed_kmh(tags),
                     )
                 )
 
@@ -983,6 +1029,7 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
                 role="service" if arm.role == "service" and parent is not None else "main",
                 service_of=ids[parent] if parent is not None else None,
                 flyover=arm.flyover,
+                speed_kmh=arm.speed_kmh,
             )
         )
     lane_vph = {ap.id: _lane_vph(arm.highway) for ap, arm in zip(approaches, arms, strict=True)}
@@ -998,6 +1045,9 @@ def _build_junction(net: _Network, cluster: set[int]) -> Scenario:
         control_type="signal" if has_signals else "uncontrolled",
     )
     _apply_flyover_movements(sc)
+    # explicit parallel groups, chosen once here: roads within 12 degrees of each other (split carriageways that were
+    # not merged, parallel roads) and service roads with their main road
+    sc = assign_legacy_groups(sc)
     if ring_nodes:
         radius = sum(haversine_m(c_lat, c_lon, *coords[n]) for n in ring_nodes) / len(ring_nodes)
         control = Control(type="roundabout", inscribed_diameter_m=min(200.0, max(10.0, round(2 * radius, 1))))
@@ -1494,7 +1544,7 @@ def nearby_roads(osm: dict, lat: float, lon: float, radius_m: float = NEARBY_ROA
     """Drivable ways within ``radius_m`` of the point as a GeoJSON FeatureCollection of LineStrings.
 
     Properties: ``id``, ``name``, ``highway`` class, ``oneway`` (bool), ``bridge``, ``tunnel`` (bool flags) and
-    ``layer`` (int). Coordinates are ``[lon, lat]``.
+    ``layer`` (int) and ``maxspeed_kmh`` (the ``maxspeed`` tag or the class default). Coordinates are ``[lon, lat]``.
     """
     net = _parse_network(osm)
     features = []
@@ -1512,6 +1562,7 @@ def nearby_roads(osm: dict, lat: float, lon: float, radius_m: float = NEARBY_ROA
                     "bridge": str(tags.get("bridge", "no")).lower() not in ("", "no", "false", "0"),
                     "tunnel": str(tags.get("tunnel", "no")).lower() not in ("", "no", "false", "0"),
                     "layer": _signed_layer(tags),
+                    "maxspeed_kmh": way_speed_kmh(tags),
                 },
                 "geometry": {
                     "type": "LineString",

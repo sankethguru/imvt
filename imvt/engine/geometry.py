@@ -146,14 +146,68 @@ def _service_for_flyover(scenario: Scenario, origin: Approach, main: Approach) -
     return services[0][2]
 
 
+def has_explicit_groups(scenario: Scenario) -> bool:
+    """True if any approach has a ``parallel_group`` (explicit grouping); False for legacy files (automatic rule)."""
+    return any(a.parallel_group for a in scenario.approaches)
+
+
+def legacy_groups(scenario: Scenario) -> dict[str, str]:
+    """Parallel groups the automatic rule would form: roads within ``PARALLEL_SPLIT_DEG`` of each other (chained)
+    and service roads with their main road. Returns ``{road id: "P1" | "P2" | ...}`` for roads that share a group
+    with at least one other road, numbered in road order."""
+    arms = scenario.approaches
+    parent = list(range(len(arms)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    index = {a.id: i for i, a in enumerate(arms)}
+    for i, a in enumerate(arms):
+        for j in range(i + 1, len(arms)):
+            if angular_difference(a.bearing_deg, arms[j].bearing_deg) <= PARALLEL_SPLIT_DEG:
+                parent[find(j)] = find(i)
+        if a.role == "service" and a.service_of in index:
+            parent[find(i)] = find(index[a.service_of])
+    members: dict[int, list[int]] = {}
+    for i in range(len(arms)):
+        members.setdefault(find(i), []).append(i)
+    out: dict[str, str] = {}
+    n = 0
+    for i in range(len(arms)):
+        grp = members[find(i)]
+        if len(grp) > 1 and grp[0] == i:
+            n += 1
+            for k in grp:
+                out[arms[k].id] = f"P{n}"
+    return out
+
+
+def assign_legacy_groups(scenario: Scenario) -> Scenario:
+    """A copy of ``scenario`` with explicit groups assigned by ``legacy_groups``, unless it already has any group."""
+    if has_explicit_groups(scenario):
+        return scenario
+    groups = legacy_groups(scenario)
+    if not groups:
+        return scenario
+    return scenario.model_copy(update={
+        "approaches": [a.model_copy(update={"parallel_group": groups.get(a.id)}) for a in scenario.approaches]
+    })
+
+
 def destinations(scenario: Scenario, from_id: str, turn: Turn) -> list[tuple[str, float]]:
     """Every road a movement's traffic reaches, with its share (shares sum to 1, largest first).
 
-    Candidates are the roads whose bearing is within ``PARALLEL_SPLIT_DEG`` of the best-matching road
-    (and within ``MAX_TARGET_GAP_DEG`` of the target), with exit lanes, excluding the origin. This
-    covers split carriageways (two one-way roads) and separate parallel roads. The flyover rule still
-    holds: a flyover road's through movement only considers main roads, and a flyover main road that
-    has service roads is replaced by the one service road that ``destination`` would pick.
+    With explicit grouping (any approach has a ``parallel_group``) the candidates are the best-matching road
+    (see ``destination``) plus every other road in its ``parallel_group`` that has exit lanes and is not the
+    origin, at any angle; a road without a group has only itself. Otherwise (legacy files) candidates are
+    the roads whose bearing is within ``PARALLEL_SPLIT_DEG`` of the best-matching road (and within
+    ``MAX_TARGET_GAP_DEG`` of the target), with exit lanes, excluding the origin. This covers split
+    carriageways and separate parallel roads. The flyover rule still holds: a flyover road's through movement
+    only considers main roads, and a flyover main road that has service roads is replaced by the one service
+    road that ``destination`` would pick.
 
     Shares come from ``Movement.split`` when set (restricted to the candidates, unknown or zero
     entries ignored, normalised); otherwise they are proportional to ``exit_lanes``. Ties keep the
@@ -171,21 +225,33 @@ def destinations(scenario: Scenario, from_id: str, turn: Turn) -> list[tuple[str
     primary = destination(scenario, from_id, turn)
     if primary is None:
         return []
-    target = (origin.bearing_deg + _TURN_OFFSET[turn]) % 360.0
     over = turn == "through" and origin.flyover
-    cands: list[tuple[float, int, Approach]] = []
-    for idx, arm in enumerate(scenario.approaches):
-        if arm.id == from_id or arm.exit_lanes == 0:
-            continue
-        if over and arm.role != "main":
-            continue
-        cands.append((angular_difference(arm.bearing_deg, target), idx, arm))
-    best = min(cands, key=lambda c: (_q(c[0], 1e9), c[1]))[2]
-    group = [
-        c for c in cands
-        if c[0] <= MAX_TARGET_GAP_DEG and angular_difference(c[2].bearing_deg, best.bearing_deg) <= PARALLEL_SPLIT_DEG
-    ]
-    arms = [c[2] for c in group]
+    if has_explicit_groups(scenario):
+        # explicit grouping: the best-matching road plus every other road of its parallel_group, at any angle
+        first = _approach(scenario, primary)
+        arms = [first]
+        if first.parallel_group:
+            arms += [
+                a for a in scenario.approaches
+                if a.id not in (from_id, primary) and a.parallel_group == first.parallel_group
+                and a.exit_lanes > 0 and not (over and a.role != "main")
+            ]
+    else:
+        target = (origin.bearing_deg + _TURN_OFFSET[turn]) % 360.0
+        cands: list[tuple[float, int, Approach]] = []
+        for idx, arm in enumerate(scenario.approaches):
+            if arm.id == from_id or arm.exit_lanes == 0:
+                continue
+            if over and arm.role != "main":
+                continue
+            cands.append((angular_difference(arm.bearing_deg, target), idx, arm))
+        best = min(cands, key=lambda c: (_q(c[0], 1e9), c[1]))[2]
+        group = [
+            c for c in cands
+            if c[0] <= MAX_TARGET_GAP_DEG
+            and angular_difference(c[2].bearing_deg, best.bearing_deg) <= PARALLEL_SPLIT_DEG
+        ]
+        arms = [c[2] for c in group]
     if not over:
         # a flyover main road with service roads hands its at-grade turns to one service road
         for main in [a for a in arms if a.role == "main" and a.flyover]:

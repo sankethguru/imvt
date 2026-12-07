@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildGeometry, pathLength, pointAt, ARM_LENGTH, destination, projectOnPolyline, polylineLength } from "../imvt/web/js/geom.js";
+import { buildGeometry, assignLanes, pathLength, pointAt, ARM_LENGTH, destination, projectOnPolyline, polylineLength } from "../imvt/web/js/geom.js";
 
 function scen(bearings, { lanes = 2, ids, control = {}, ban = [], flyover = [], freeLeft = [] } = {}) {
   const names = ids || { 0: "N", 90: "E", 180: "S", 270: "W" };
@@ -157,14 +157,29 @@ test("roundabout paths circulate clockwise and conflicts are yield points", () =
   assert.ok(g.conflicts.every((c) => c.kind === "yield"));
 });
 
-test("free-left uses a slip path that avoids junction crossing conflicts", () => {
+test("free left has no slip road: the normal corner path from the kerbside lane", () => {
   const g = buildGeometry(four({ freeLeft: ["N"] }));
   const m = mv(g, "N:left");
   assert.ok(m.freeLeft);
-  assert.ok(arm(g, "N").freeLeft && arm(g, "N").freeLeft.path.length > 50);
-  assert.ok(!g.conflicts.some((c) => (c.a === "N:left" || c.b === "N:left") && c.kind === "crossing"));
-  // lane assignment of the other N movements ignores the free left
-  assert.deepEqual(mv(g, "N:through").lanes, [0]);
+  assert.ok(arm(g, "N").freeLeft && !arm(g, "N").freeLeft.path, "no slip path or island");
+  const plain = buildGeometry(four());
+  assert.deepEqual(m.path, mv(plain, "N:left").path, "same path as an ordinary left turn");
+  assert.deepEqual(m.lanes, mv(plain, "N:left").lanes);
+  assert.deepEqual(mv(g, "N:through").lanes, mv(plain, "N:through").lanes, "other movements keep their lanes");
+});
+
+test("kerb_lane_left_only keeps through and right traffic out of lane 0", () => {
+  assert.deepEqual(assignLanes(3, { L: true, T: true, R: true }, true), { L: [0], T: [1], R: [2] });
+  assert.deepEqual(assignLanes(4, { L: true, T: true, R: true }, true), { L: [0], T: [1, 2], R: [3] });
+  assert.deepEqual(assignLanes(2, { L: true, T: true, R: true }, true), { L: [0], T: [1], R: [1] });
+  assert.deepEqual(assignLanes(1, { L: true, T: true, R: true }, true), { L: [0], T: [0], R: [0] }, "one lane: nothing to reserve");
+  const sc = four({ lanes: 3 });
+  sc.approaches.find((a) => a.id === "N").kerb_lane_left_only = true;
+  const g = buildGeometry(sc);
+  assert.ok(arm(g, "N").leftOnly);
+  assert.deepEqual(mv(g, "N:left").lanes, [0]);
+  assert.ok(!mv(g, "N:through").lanes.includes(0) && !mv(g, "N:right").lanes.includes(0));
+  assert.ok(!arm(g, "E").leftOnly);
 });
 
 test("pointAt interpolates and reports heading", () => {

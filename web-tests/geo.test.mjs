@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { toLatLon, toXY, bearingOf, bearingOfXY, destinationPoint, distanceFrom, snapAngle, metresPerDegree } from "../imvt/web/js/geo.js";
+import { toLatLon, toXY, bearingOf, bearingOfXY, destinationPoint, distanceFrom, snapAngle, metresPerDegree, effectiveSnap, angleDiff, fmtBearing } from "../imvt/web/js/geo.js";
 
 const origins = [{ lat: 12.9716, lon: 77.5946 }, { lat: 0, lon: 0 }, { lat: 51.5, lon: -0.12 }, { lat: -33.9, lon: 151.2 }];
 
@@ -45,4 +45,28 @@ test("destinationPoint, distanceFrom and snapAngle", () => {
   assert.equal(snapAngle(33), 35);
   assert.equal(snapAngle(358), 0);
   assert.equal(snapAngle(-2), 0);
+});
+
+test("snap modes: Off passes the angle through, 1 and 5 degrees snap, Shift toggles", () => {
+  assert.equal(snapAngle(47.35, 0), 47.35);
+  assert.equal(snapAngle(-0.3, 0), 359.7);
+  assert.equal(snapAngle(47.35, null), 47.35);
+  assert.equal(snapAngle(47.35, 1), 47);
+  assert.equal(snapAngle(47.6, 1), 48);
+  assert.equal(snapAngle(47.35, 5), 45);
+  assert.equal(effectiveSnap(0, false), 0);
+  assert.equal(effectiveSnap(0, true), 5, "Shift turns snapping on when Off");
+  assert.equal(effectiveSnap(1, false), 1);
+  assert.equal(effectiveSnap(1, true), 0, "Shift frees a snapped drag");
+  assert.equal(effectiveSnap(5, true), 0);
+});
+
+test("angleDiff and fmtBearing", () => {
+  assert.equal(angleDiff(350, 10), 20);
+  assert.equal(angleDiff(10, 350), -20);
+  assert.equal(angleDiff(0, 180), 180);
+  assert.equal(angleDiff(90, 90), 0);
+  assert.equal(fmtBearing(47.3), "47.3");
+  assert.equal(fmtBearing(47.349999), "47.35");
+  assert.equal(fmtBearing(90), "90");
 });

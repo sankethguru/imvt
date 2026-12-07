@@ -18,8 +18,18 @@ Modelling notes / simplifications (also surfaced as result warnings):
 * Signals: a static ``tlLogic`` with, per phase, a green state (``G`` for served
   links), an amber state (``y``) and, if ``all_red_s > 0``, an all-red state. Greens
   come from ``auto_timing`` (Webster, via the analytic engine) when requested.
-* Free-left slip lanes: modelled as a connection that is always ``g`` (permanently
-  green, yields to conflicting streams) in every signal state.
+* Free left (v0.9, no slip road or island): the left connection leaves the kerbside lane through the normal
+  junction corner and is permissive ``g`` in every phase of the tlLogic, so it ignores the signal but yields to
+  conflicting streams (it has no ``pass`` flag). Unless ``kerb_lane_left_only`` is set the kerbside lane is shared with
+  through traffic, so a through vehicle stopped at red can block it. With ``kerb_lane_left_only`` the kerbside lane
+  connects only to the left turn (also without ``free_left``, where the left stays signalised); through and right
+  traffic use the other lanes.
+* Speed limits: every edge gets ``Approach.speed_kmh`` as its speed (breakers still lower their stretch), and the
+  vehicle types' ``maxSpeed`` are the type caps (two-wheeler 90, car/taxi 120, auto 50, bus 80, truck 70,
+  bicycle 20 km/h), so the limit, not the type, governs on a highway. Vehicles drive at about the limit +-10%
+  (SUMO's default ``speedDev`` 0.1). Flows use ``departLane="best"`` and ``departSpeed="max"`` so high demand
+  (15,000 veh/h on six lanes) inserts; vehicles that cannot enter yet wait in SUMO's insertion backlog and the
+  wait is counted as delay.
 * Roundabout: a ring is not synthesised; the centre is a ``priority`` node (entering
   traffic yields to conflicting streams). A warning is emitted. Uncontrolled
   junctions use ``right_before_left``.
@@ -58,6 +68,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -82,7 +93,8 @@ from imvt.models import (
     SignalTiming,
 )
 
-ARM_LENGTH_M = 200.0
+ARM_LENGTH_M = 200.0  # fallback; arms use Approach.length_m
+MIN_ARM_M = 60.0
 MOUTH_M = 10.0  # arm distance (from the centre node) of the junction mouth; object positions are measured from it
 BUS_STOP_LEN_M = 14.0
 BAY_RUNWAY_M = 30.0  # a bay adds one kerbside lane from this far before the stop (travel direction) ...
@@ -90,7 +102,13 @@ BAY_APPROACH_M = 30.0  # ... to this far after it, so vehicles can merge back ou
 BREAKER_HALF_M = 10.0  # a speed breaker slows the edge segment [s - 10, s + 10]
 MIN_SEG_M = 2.0
 MAX_STOPS_PER_ROUTE = 3
-KERB_SPEED = 13.9
+def road_speed_ms(a: Approach) -> float:
+    """Edge speed of a road in m/s: its speed limit (``Approach.speed_kmh``)."""
+    return a.speed_kmh / 3.6
+
+
+def _speed_attr(v: float) -> str:
+    return f"{v:.3f}"
 NETCONVERT_TIMEOUT_S = 120
 SUMO_TIMEOUT_S = 600
 LATERAL_RESOLUTION = 0.8
@@ -99,25 +117,25 @@ VC_NOISE_TOL = 1.05
 
 # vehicle class -> (vClass, length, width, maxSpeed m/s, accel, decel, extra attrs)
 VTYPES: dict[str, dict[str, str]] = {
-    "two_wheeler": dict(vClass="motorcycle", length="2.0", width="0.8", maxSpeed="16.7",
+    "two_wheeler": dict(vClass="motorcycle", length="2.0", width="0.8", maxSpeed="25.0",
                         accel="3.0", decel="4.5", minGap="1.0", minGapLat="0.2",
                         latAlignment="compact", guiShape="motorcycle"),
-    "auto": dict(vClass="passenger", length="2.8", width="1.4", maxSpeed="12.5",
+    "auto": dict(vClass="passenger", length="2.8", width="1.4", maxSpeed="13.889",
                  accel="1.8", decel="4.0", minGap="1.5", minGapLat="0.3",
                  latAlignment="center", guiShape="passenger"),
-    "car": dict(vClass="passenger", length="4.5", width="1.8", maxSpeed="16.7",
+    "car": dict(vClass="passenger", length="4.5", width="1.8", maxSpeed="33.333",
                 accel="2.6", decel="4.5", minGap="2.0", minGapLat="0.3",
                 latAlignment="center", guiShape="passenger"),
-    "taxi": dict(vClass="passenger", length="4.3", width="1.8", maxSpeed="16.7",
+    "taxi": dict(vClass="passenger", length="4.3", width="1.8", maxSpeed="33.333",
                  accel="2.6", decel="4.5", minGap="2.0", minGapLat="0.3",
                  latAlignment="center", guiShape="passenger", color="1,0.85,0"),
-    "bus": dict(vClass="bus", length="12.0", width="2.5", maxSpeed="13.9",
+    "bus": dict(vClass="bus", length="12.0", width="2.5", maxSpeed="22.222",
                 accel="1.2", decel="4.0", minGap="2.5", minGapLat="0.3",
                 latAlignment="center", guiShape="bus"),
-    "truck": dict(vClass="truck", length="8.0", width="2.4", maxSpeed="12.5",
+    "truck": dict(vClass="truck", length="8.0", width="2.4", maxSpeed="19.444",
                   accel="1.0", decel="4.0", minGap="2.5", minGapLat="0.3",
                   latAlignment="center", guiShape="truck"),
-    "bicycle": dict(vClass="bicycle", length="1.8", width="0.6", maxSpeed="5.5",
+    "bicycle": dict(vClass="bicycle", length="1.8", width="0.6", maxSpeed="5.556",
                     accel="1.0", decel="3.0", minGap="0.5", minGapLat="0.2",
                     latAlignment="right", guiShape="bicycle"),
 }
@@ -162,11 +180,11 @@ def _arm_xy(bearing_deg: float, r: float = ARM_LENGTH_M) -> tuple[float, float]:
 def _arm_path(a: Approach) -> list[tuple[float, float]]:
     """Centreline of one arm in the synthetic frame, from the centre (0, 0) to the arm node.
 
-    With ``shape`` empty the arm is straight along ``bearing_deg`` for ARM_LENGTH_M.
+    With ``shape`` empty the arm is straight along ``bearing_deg`` for ``length_m`` (at least MIN_ARM_M).
     """
     if a.shape:
         return [(0.0, 0.0)] + [(round(x, 3), round(y, 3)) for x, y in a.shape]
-    return [(0.0, 0.0), _arm_xy(a.bearing_deg)]
+    return [(0.0, 0.0), _arm_xy(a.bearing_deg, max(MIN_ARM_M, a.length_m))]
 
 
 def _shape_attr(pts: list[tuple[float, float]]) -> str:
@@ -281,7 +299,7 @@ def _layout(scenario: Scenario) -> _Layout:
                 lo, hi = bounds[k], bounds[k + 1]
                 mid = (lo + hi) / 2
                 closed: set[int] = set()
-                speed = KERB_SPEED
+                speed = road_speed_ms(a)
                 bay = False
                 for o in scenario.objects:
                     if o.road != a.id or (o.side == "entry") != (side == "in"):
@@ -348,6 +366,18 @@ def _layout(scenario: Scenario) -> _Layout:
             )
         elif o.type == "speed_breaker":
             notes.append(f"Speed breaker on {o.road} ({where}) limits a 20 m stretch to {o.speed_kmh:.0f} km/h")
+    for a in scenario.approaches:
+        if a.free_left:
+            notes.append(
+                f"Free left on {a.id} simulated as a permissive green (yielding) left connection in every phase, "
+                "through the normal junction corner (no slip road)"
+                + ("; the kerbside lane connects only to the left turn" if analytic.kerb_left_only(a) else
+                   "; the kerbside lane is shared with through traffic")
+            )
+        elif analytic.kerb_left_only(a):
+            notes.append(f"Kerbside lane on {a.id} connects only to the left turn; other movements use the other lanes")
+        if a.speed_kmh != 40:
+            notes.append(f"Speed limit on {a.id}: {a.speed_kmh:.0f} km/h (the edge speed in the simulation)")
     notes = analytic.ban_notes(scenario) + notes
     return _Layout(cut_list, chains, stops, warnings, notes)
 
@@ -378,15 +408,18 @@ def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[st
     for a in scenario.approaches:
         group = by_from.get(a.id, [])
         n = a.lanes
-        has_l = any(m.turn == "left" for m in group)
+        has_l = any(m.turn == "left" and m.kind != "free" for m in group)  # a free left shares the kerbside lane
         has_r = any(m.turn == "right" for m in group)
+        left_only = analytic.kerb_left_only(a)
         taken = set()
         if n > 1:
-            if has_l:
+            if has_l or left_only:
                 taken.add(n - 1)
             if has_r:
                 taken.add(0)
-        through_lanes = [i for i in range(n) if i not in taken] or list(range(n))
+        through_lanes = [i for i in range(n) if i not in taken] or (
+            [i for i in range(n) if not (left_only and i == n - 1)] or list(range(n))
+        )
         for m, to_id in [(mv, d) for mv in group for d, _sh in mv.dests]:
             e = appr[to_id].exit_lanes
             if m.turn == "left":
@@ -489,7 +522,7 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                 if curved:
                     pts = _shape_for(a, g.lo, g.hi)
                     attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
-                speed = f"{g.speed:.3f}" if g.speed != KERB_SPEED else "13.9"
+                speed = _speed_attr(g.speed)
                 el = ET.SubElement(edges, "edge", attrs, id=g.edge, numLanes=str(n + 1 if g.bay else n),
                                    width=str(a.lane_width_m), speed=speed, priority="1")
                 for ln in sorted(g.closed):
@@ -505,8 +538,6 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
         if ctl.type == "signal":
             attrs["tl"] = "C"
             attrs["linkIndex"] = str(lk.index)
-        if lk.free:
-            attrs["pass"] = "true"
         ET.SubElement(cons, "connection", attrs)
     con = outdir / "imvt.con.xml"
     _write(cons, con)
@@ -669,6 +700,56 @@ def _run(cmd: list[str], timeout: int, cwd: Path) -> None:
         raise RuntimeError(f"{Path(cmd[0]).name} failed (exit {proc.returncode}): {tail}")
 
 
+def _remap_tl_states(net: Path, orders: dict[str, list[tuple[str, str, int, int]]]) -> None:
+    """Reorder every tlLogic phase state in ``net`` from our link order to the order netconvert gave the links.
+
+    netconvert ignores the ``linkIndex`` of the connections file and numbers the links itself (with ``--lefthand`` the
+    order differs from ours), so a state written in our order would switch the wrong links. ``orders`` maps a
+    traffic-light id to its links in our order, as ``(from edge, to edge, from lane, to lane)``.
+    """
+    index: dict[tuple[str, str, str, int, int], int] = {}
+    count: dict[str, int] = {}
+    for _ev, el in ET.iterparse(net, events=("end",)):
+        if el.tag == "connection" and el.get("tl"):
+            tl = el.get("tl", "")
+            i = int(el.get("linkIndex", "0"))
+            index[(tl, el.get("from", ""), el.get("to", ""), int(el.get("fromLane", "0")),
+                   int(el.get("toLane", "0")))] = i
+            count[tl] = max(count.get(tl, 0), i + 1)
+    text = net.read_text(encoding="utf-8")
+
+    def fix_logic(m: re.Match[str]) -> str:
+        tl = m.group("id")
+        order = orders.get(tl)
+        if order is None:
+            return m.group(0)
+        pos = [index.get((tl, *key)) for key in order]
+
+        def fix_state(sm: re.Match[str]) -> str:
+            old = sm.group(2)
+            new = ["r"] * max(count.get(tl, 0), len(old))
+            for i, j in enumerate(pos):
+                if j is not None and i < len(old):
+                    new[j] = old[i]
+            return f'{sm.group(1)}{"".join(new)}{sm.group(3)}'
+
+        body = re.sub(r'(\bstate=")([^"]*)(")', fix_state, m.group("body"))
+        return f"{m.group('head')}{body}{m.group('tail')}"
+
+    text = re.sub(r'(?P<head><tlLogic\b[^>]*\bid="(?P<id>[^"]+)"[^>]*>)(?P<body>.*?)(?P<tail></tlLogic>)',
+                  fix_logic, text, flags=re.S)
+    net.write_text(text, encoding="utf-8")
+
+
+def _tl_orders(njs: dict[str, tuple[str, list[_Link]]]) -> dict[str, list[tuple[str, str, int, int]]]:
+    """``{tl id: [(from edge, to edge, from lane, to lane) per link in our order]}`` from (prefix, links) pairs."""
+    return {
+        f"{prefix}C": [(f"{prefix}in_{lk.from_id}", f"{prefix}out_{lk.to_id}", lk.from_lane, lk.to_lane)
+                       for lk in sorted(links, key=lambda k: k.index)]
+        for prefix, links in njs.values()
+    }
+
+
 def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Results:
     """Simulate ``scenario`` in SUMO and return metrics (engine="sumo")."""
     if not is_available():
@@ -696,6 +777,8 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
         if not has_u:
             nc += ["--no-turnarounds", "true"]
         _run(nc, NETCONVERT_TIMEOUT_S, d)
+        if ctl.type == "signal":
+            _remap_tl_states(files["net"], _tl_orders({"C": ("", links)}))
 
         tripinfo = d / "tripinfo.xml"
         sm = [_find_binary("sumo") or "sumo", "-c", files["sumocfg"].name,
@@ -1150,7 +1233,7 @@ def build_network_files(
                     if curved:
                         pts = [(ox + x, oy + y) for x, y in _shape_for(a, g.lo, g.hi)]
                         attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
-                    speed = f"{g.speed:.3f}" if g.speed != KERB_SPEED else "13.9"
+                    speed = _speed_attr(g.speed)
                     ne = n + 1 if g.bay else n
                     nlanes[f"{jid}_{g.edge}"] = ne
                     el = ET.SubElement(edges, "edge", attrs, id=f"{jid}_{g.edge}", numLanes=str(ne),
@@ -1170,8 +1253,6 @@ def build_network_files(
             if signal:
                 attrs["tl"] = f"{jid}_C"
                 attrs["linkIndex"] = str(lk.index)
-            if lk.free:
-                attrs["pass"] = "true"
             ET.SubElement(cons, "connection", attrs)
     for li in plan.links:
         for chain, half in ((li.ab, li.n_out_ab), (li.ba, li.n_out_ba)):
@@ -1488,6 +1569,8 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
         if not has_u:
             nc += ["--no-turnarounds", "true"]
         _run(nc, NETCONVERT_TIMEOUT_S, d)
+        _remap_tl_states(files["net"], _tl_orders(
+            {jid: (f"{jid}_", nj.links) for jid, nj in plan.njs.items() if nj.sc.control.type == "signal"}))
         netinfo = _read_net(files["net"])
         _write_detectors(files["add"], plan, netinfo)
         sm = [_find_binary("sumo") or "sumo", "-c", files["sumocfg"].name,

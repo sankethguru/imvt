@@ -155,7 +155,9 @@ def test_free_left_reduces_left_delay():
     s = make(approaches_kw={"N": {"free_left": True}})
     r = analytic.evaluate(s)
     left = mv(r, "N", "left")
-    assert left.capacity_pcu == 1200
+    # merge capacity 1800 exp(-500/1800) = 1363.4 (v_conf = W through 400 + S right 100), blocking p = 5/7 x 39/70
+    # = 0.398, so c = 1363.4 x 0.602 = 820.8 PCU/h (details in tests/test_free_left.py)
+    assert left.capacity_pcu == pytest.approx(820.8, abs=0.1)
     assert left.delay_s < mv(base, "N", "left").delay_s
     # through movement now gets all lanes: V = 500
     assert mv(r, "N", "through").capacity_pcu == pytest.approx(525 * 3.5 * (2 * 400 / 500) * 31 / 70)

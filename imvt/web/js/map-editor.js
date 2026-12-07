@@ -3,7 +3,8 @@
 import { buildGeometry, armLine, armPoint, projectOnPolyline, laneSeparators } from "./geom.js";
 import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
-import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint } from "./geo.js";
+import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint, effectiveSnap, fmtBearing, angleDiff } from "./geo.js";
+import { fitRoadToMap, fitRoadsToMap, fitMessage } from "./fit-road.js";
 import * as E from "./scenario-edit.js";
 import { cloneScenario, compassLabel } from "./logic.js";
 import { createBuildTool } from "./build.js";
@@ -95,6 +96,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   let activeHandle = null;     // { kind: "join" | "bp", id, idx } target of the arrow keys
   let confirmDelete = false;
   let followServices = true;   // shape edits of a main road are copied to its service roads
+  let snapMode = 0;            // "Snap angles": 0 = Off (free dragging, the default), 1 or 5 degrees. Holding Shift toggles it for one drag.
+  let lastMerge = { key: "", t: 0 };   // consecutive keyboard / button nudges of one road share one undo step
+  let fitBusy = false;
+  const snapNow = (shift) => effectiveSnap(snapMode, !!shift);
   const markers = new Map();
   const joinMarkers = new Map();
   let centreMarker = null, ringMarker = null, ringCircle = null;
@@ -114,6 +119,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const gHandles = L.layerGroup().addTo(map);
   const gBp = L.layerGroup().addTo(map);   // breakpoint + midpoint handles of the selected road
   let bpKey = "";
+  /** Handles keep their 44 px touch target, but their visible dot shrinks as you zoom in (--ime-k scales the dots) so the road stays visible underneath. */
+  const updateHandleScale = () => container.style.setProperty("--ime-k", String(+clamp(1 - (map.getZoom() - 17) * 0.14, 0.42, 1).toFixed(2)));
+  map.on("zoom zoomend", updateHandleScale);
+  updateHandleScale();
 
   const scenario = () => getScenario();
   const origin = () => { const s = scenario(); return s && s.lat != null && s.lon != null ? { lat: s.lat, lon: s.lon } : fallbackOrigin; };
@@ -136,7 +145,19 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   function commit(next, rejectMsg) {
     const cur = scenario();
     if (next === cur) { if (rejectMsg) toast(rejectMsg); return false; }
+    lastMerge = { key: "", t: 0 };
     history.push(cur);
+    setScenario(next);
+    after();
+    return true;
+  }
+  /** Like commit, but a run of edits with the same `key` within 1.2 s (key repeat, nudge buttons) is one undo step. */
+  function commitMerge(next, key, rejectMsg) {
+    const cur = scenario();
+    if (next === cur) { if (rejectMsg) toast(rejectMsg); return false; }
+    const now = Date.now();
+    if (!(lastMerge.key === key && now - lastMerge.t < 1200 && history.canUndo())) history.push(cur);
+    lastMerge = { key, t: now };
     setScenario(next);
     after();
     return true;
@@ -248,7 +269,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         const isSel = a.id === selected;
         const m = L.marker([0, 0], {
           draggable: isSel && tool === "select", keyboard: false, autoPan: false, zIndexOffset: isSel ? 1000 : 0,
-          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-end${isSel ? " ime-handle" : ""}" title="${isSel ? "Drag to move the end of the road (turn and resize)" : "Select road " + esc(a.id)}"><span>${isSel ? arrowSvg : ""}</span></div>`, iconSize: [48, 48], iconAnchor: [24, 24] }),
+          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-end${isSel ? " ime-handle" : ""}" title="${isSel ? "Drag to move the end of the road (turn and resize). Arrow keys turn it 0.5°, Shift 0.1°; Alt+arrows move it 1 m." : "Select road " + esc(a.id)}"><span>${isSel ? arrowSvg : ""}</span></div>`, iconSize: [48, 48], iconAnchor: [24, 24] }),
         });
         if (isSel) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
         markers.set(a.id, m);
@@ -265,7 +286,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         ringCircle = L.circleMarker([0, 0], { radius: RING_PX, interactive: false, color: "#2f6fed", weight: 2, dashArray: "6 6", fill: false, pane: "imvt-sel", renderer: selRenderer });
         gHandles.addLayer(ringCircle);
         ringMarker = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 1100,
-          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-ring-dot" title="Drag round the ring to rotate the whole junction (1° steps, Shift = free)"><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
+          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-ring-dot" title="Drag round the ring to rotate the whole junction. Drag further from the centre for finer control."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
         wireRing(ringMarker);
         gHandles.addLayer(ringMarker);
         centreMarker = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 1000,
@@ -296,10 +317,17 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   /* ---------- centre chip menu ---------- */
+  let rotRow, rotInput;
   const menuEl = h("div", { class: "ime-menu", role: "menu", "aria-label": "Junction centre", hidden: true });
   const modeBtn = (mode, label, sub) => h("button", { type: "button", class: "ime-menu-item", role: "menuitemradio", "data-mode": mode, onclick: () => setMode(mode) }, label, sub ? h("span", { class: "ime-menu-sub", text: ` ${sub}` }) : null);
   menuEl.append(h("div", { class: "ime-menu-title", text: "JUNCTION CENTRE" }),
     modeBtn("centre", "Move centre only", "(road ends stay)"), modeBtn("all", "Move everything"), modeBtn("rotate", "Rotate", "(drag the ring dot)"),
+    rotRow = h("div", { class: "ime-menu-rot", hidden: true },
+      h("span", { class: "ime-menu-sub", text: "Rotate by" }),
+      h("button", { type: "button", class: "ime-step ime-rot-minus", "aria-label": "Rotate junction anticlockwise 0.5° (Shift-click 0.1°)", onclick: (e) => rotateJunction(-(e.shiftKey ? 0.1 : 0.5)) }, "◀"),
+      rotInput = h("input", { type: "number", step: 0.1, class: "ime-num ime-rot-input", value: "0", "aria-label": "Rotate whole junction by degrees",
+        onchange: () => { const v = Number(rotInput.value); rotInput.value = "0"; if (Number.isFinite(v) && v) commit(E.rotateAll(scenario(), v)); } }),
+      h("button", { type: "button", class: "ime-step ime-rot-plus", "aria-label": "Rotate junction clockwise 0.5° (Shift-click 0.1°)", onclick: (e) => rotateJunction(e.shiftKey ? 0.1 : 0.5) }, "▶")),
     h("div", { class: "ime-menu-note", text: "Orange dots: drag a road's joining point to offset it from the centre. Arrow keys nudge 1 m." }));
   L.DomEvent.disableClickPropagation(menuEl);
   container.append(menuEl);
@@ -308,7 +336,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     else { centreMode = mode; if (tool !== "move") setTool("move"); else { handleKey = ""; render(); } }
     updateMenu();
   }
+  function rotateJunction(d) { if (commitMerge(E.rotateAll(scenario(), d), "rotjunc")) { handleKey = ""; bpKey = ""; render(); return true; } return false; }
   function updateMenu() {
+    if (rotRow) rotRow.hidden = tool !== "rotate";
     for (const b of menuEl.querySelectorAll(".ime-menu-item")) {
       const on = b.dataset.mode === "rotate" ? tool === "rotate" : tool === "move" && b.dataset.mode === centreMode;
       b.setAttribute("aria-checked", String(on)); b.classList.toggle("on", on);
@@ -358,18 +388,22 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   function wireRing(marker) {
     const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -20], className: "ime-tip" });
     const angleOf = (ll_) => { const c = map.latLngToContainerPoint(ll(origin(), [0, 0])), p = map.latLngToContainerPoint(ll_); return (Math.atan2(p.x - c.x, -(p.y - c.y)) * 180) / Math.PI; };
-    marker.on("dragstart", () => { gesture = { kind: "rotate", before: cloneScenario(scenario()), a0: angleOf(marker.getLatLng()), o: origin() }; marker.bindTooltip(tip).openTooltip(); });
+    marker.on("dragstart", () => { const a0 = angleOf(marker.getLatLng()); gesture = { kind: "rotate", before: cloneScenario(scenario()), a0, last: a0, applied: 0, o: origin() }; marker.bindTooltip(tip).openTooltip(); });
     marker.on("drag", (ev) => {
       if (!gesture || gesture.kind !== "rotate") return;
-      const free = !!(ev.originalEvent && ev.originalEvent.shiftKey);
-      let d = angleOf(marker.getLatLng()) - gesture.a0;
-      d = ((d + 540) % 360) - 180;
-      d = free ? Math.round(d * 10) / 10 : Math.round(d);
+      const step = snapNow(ev.originalEvent && ev.originalEvent.shiftKey);
+      // angle from the junction centre to the pointer: finer the further out you drag. Alt = fine mode (x0.1).
+      const raw = angleOf(marker.getLatLng());
+      const dr = ((raw - gesture.last + 540) % 360) - 180;
+      gesture.last = raw;
+      gesture.applied += dr * (ev.originalEvent && ev.originalEvent.altKey ? 0.1 : 1);
+      let d = gesture.applied;
+      d = step ? Math.round(d / step) * step : Math.round(d * 100) / 100;
       live(E.rotateAll(gesture.before, d));
       const c = map.latLngToContainerPoint(ll(gesture.o, [0, 0])), p = map.latLngToContainerPoint(marker.getLatLng());
       const r = Math.hypot(p.x - c.x, p.y - c.y) || 1;
       marker.setLatLng(map.containerPointToLatLng(L.point(c.x + ((p.x - c.x) / r) * RING_PX, c.y + ((p.y - c.y) / r) * RING_PX)));
-      tip.setContent(`${d >= 0 ? "+" : ""}${d}°${free ? " · free" : ""}`);
+      tip.setContent(`${d >= 0 ? "+" : ""}${step ? d : d.toFixed(2)}°${step ? ` · snap ${step}°` : ""}${ev.originalEvent && ev.originalEvent.altKey ? " · fine" : ""}`);
     });
     marker.on("dragend", () => {
       const g = gesture; gesture = null;
@@ -439,12 +473,12 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       if (!gesture || gesture.kind !== "bp") return;
       const cur = scenario(), o = origin(), pos = marker.getLatLng();
       const [x, y] = toXY(o, pos.lat, pos.lng);
-      const free = !!(ev.originalEvent && ev.originalEvent.shiftKey);
-      const next = E.moveShapePoint(cur, id, idx, [x, y], { free, stopDist, followServices });
+      const step = snapNow(ev.originalEvent && ev.originalEvent.shiftKey);
+      const next = E.moveShapePoint(cur, id, idx, [x, y], { snap: step, stopDist, followServices });
       if (next !== cur) live(next);
       const d = scenario().approaches.find((q) => q.id === id);
       if (d && d.shape[idx]) marker.setLatLng(ll(o, d.shape[idx]));
-      tip.setContent(idx === 0 ? `${String(Math.round(d.bearing_deg)).padStart(3, "0")}° ${compassLabel(d.bearing_deg)}${free ? " · free" : ""}` : `${Math.round(Math.hypot(...d.shape[idx]))} m out`);
+      tip.setContent(idx === 0 ? `${fmtBearing(d.bearing_deg)}° ${compassLabel(d.bearing_deg)}${step ? ` · snap ${step}°` : ""}` : `${Math.round(Math.hypot(...d.shape[idx]))} m out`);
     });
     marker.on("dragend", () => {
       cancel();
@@ -457,62 +491,46 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   function wireEndHandle(marker, id) {
-    let downAt = 0, timer = null, free = false, bad = false;
-    const attach = () => {
-      const el = marker.getElement(); if (!el) return;
-      el.addEventListener("pointerdown", (ev) => {
-        free = !!ev.shiftKey; downAt = Date.now();
-        clearTimeout(timer);
-        timer = setTimeout(() => { free = true; el.classList.add("ime-free"); }, 550);
-      });
-      const stop = () => { clearTimeout(timer); };
-      el.addEventListener("pointerup", stop); el.addEventListener("pointercancel", stop);
-    };
-    marker.on("add", attach);
+    let bad = false;
     const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -22], className: "ime-tip" });
+    marker.on("click", () => { activeHandle = { kind: "end", id }; });
     marker.on("dragstart", () => {
-      clearTimeout(timer);
       gesture = { kind: "end", id, before: cloneScenario(scenario()) };
+      activeHandle = { kind: "end", id };
       marker.bindTooltip(tip).openTooltip();
     });
+    // The handle position is used as-is (map coordinates, no pixel or degree rounding): bearing to 0.01 deg, length to 0.01 m.
     marker.on("drag", (ev) => {
       const cur = scenario();
       const o = origin();
       const pos = marker.getLatLng();
       const [x, y] = toXY(o, pos.lat, pos.lng);
-      const shift = !!(ev.originalEvent && ev.originalEvent.shiftKey);
-      const isFree = free || shift;
+      const step = snapNow(ev.originalEvent && ev.originalEvent.shiftKey);
       const def = cur.approaches.find((q) => q.id === id);
-      if (def && def.shape && def.shape.length) {   // curved road: the end handle moves only the last breakpoint
-        const g0 = geom && geom.arms.find((q) => q.id === id);
-        const nxt = E.moveShapePoint(cur, id, def.shape.length - 1, [x, y], { free: isFree, stopDist: g0 ? g0.stopDist : 12, followServices });
-        bad = nxt === cur;
-        marker.getElement()?.classList.toggle("ime-bad", bad);
-        if (nxt !== cur) live(nxt);
-        const d2 = scenario().approaches.find((q) => q.id === id);
-        if (d2) marker.setLatLng(ll(o, d2.shape[d2.shape.length - 1]));
-        tip.setContent(`${compassLabel(d2.bearing_deg)} · end ${Math.round(Math.hypot(...d2.shape[d2.shape.length - 1]))} m from centre${isFree ? " · free" : ""}`);
-        return;
-      }
-      let b = bearingOfXY(x, y);
-      if (!isFree) b = snapAngle(b, 5);
-      const arm = buildGeometry(cur).arms.find((a) => a.id === id);
-      let len = clamp(Math.hypot(x, y) - (arm ? arm.stopDist : 12), E.LIMITS.length[0], E.LIMITS.length[1]);
-      len = isFree ? Math.round(len) : Math.round(len / 5) * 5;
-      const next = E.setArmBearing(cur, id, b, len);
-      bad = next === cur && (arm ? Math.abs(arm.bearing - E.normBearing(b)) > 1e-6 : false);
+      if (!def) return;
+      const g0 = geom && geom.arms.find((q) => q.id === id);
+      const next = E.setRoadEnd(cur, id, [x, y], { snap: step, stopDist: g0 ? g0.stopDist : undefined, followServices });
+      const curved = E.isCurved(def);
+      const wanted = curved ? null : snapAngle(bearingOfXY(x - (def.attach_offset_m ? def.attach_offset_m[0] : 0), y - (def.attach_offset_m ? def.attach_offset_m[1] : 0)), step);
+      bad = next === cur && (curved ? true : Math.abs(angleDiff(def.bearing_deg, wanted)) > 0.005);
       marker.getElement()?.classList.toggle("ime-bad", bad);
       if (next !== cur) live(next);
+      const d2 = scenario().approaches.find((q) => q.id === id);
+      const snapNote = step ? ` · snap ${step}°` : "";
+      if (d2 && E.isCurved(d2)) {
+        marker.setLatLng(ll(o, d2.shape[d2.shape.length - 1]));
+        tip.setContent(`${compassLabel(d2.bearing_deg)} · end ${Math.round(Math.hypot(...d2.shape[d2.shape.length - 1]))} m from centre${snapNote}${bad ? " · too close to another road" : ""}`);
+        return;
+      }
       const a2 = geom && geom.arms.find((q) => q.id === id);
       if (a2) marker.setLatLng(ll(o, onArm(a2, a2.stopDist + a2.length, 0)));
-      tip.setContent(`${String(Math.round(E.normBearing(b))).padStart(3, "0")}° ${compassLabel(b)} · ${len} m${isFree ? " · free" : ""}${bad ? " · too close to another road" : ""}`);
+      tip.setContent(`${fmtBearing(d2.bearing_deg)}° ${compassLabel(d2.bearing_deg)} · ${d2.length_m.toFixed(1)} m${snapNote}${bad ? " · too close to another road" : ""}`);
     });
     marker.on("dragend", () => {
-      clearTimeout(timer); free = false;
       const g = gesture; gesture = null;
       marker.unbindTooltip();
       marker.getElement()?.classList.remove("ime-free", "ime-bad");
-      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { history.push(g.before); }
+      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { lastMerge = { key: "", t: 0 }; history.push(g.before); }
       handleKey = ""; after();
     });
   }
@@ -584,8 +602,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const o = origin();
     const [x, y] = toXY(o, latlng.lat, latlng.lng);
     const dist = Math.hypot(x, y);
-    let b = bearingOfXY(x, y);
-    if (!free) b = snapAngle(b, 5);
+    const b = snapAngle(bearingOfXY(x, y), snapNow(free));
     return { b, dist, length: dist < 60 ? 120 : clamp(Math.round((dist - 15) / 5) * 5, 40, 400) };
   }
   function onMapClick(ev) {
@@ -614,7 +631,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (!ghost) ghost = L.polyline([], { color: "#2f81f7", weight: 4, dashArray: "8 8", interactive: false, pane: "imvt-sel", renderer: selRenderer });
     ghost.setLatLngs([[o.lat, o.lon], [end.lat, end.lon]]);
     if (!map.hasLayer(ghost)) ghost.addTo(map);
-    ghost.bindTooltip(`${String(Math.round(b)).padStart(3, "0")}° ${compassLabel(b)} · ${length} m`, { permanent: true, className: "ime-tip", direction: "top", sticky: false }).openTooltip(end.lat != null ? [end.lat, end.lon] : undefined);
+    ghost.bindTooltip(`${fmtBearing(b)}° ${compassLabel(b)} · ${length} m`, { permanent: true, className: "ime-tip", direction: "top", sticky: false }).openTooltip(end.lat != null ? [end.lat, end.lon] : undefined);
   }
   map.on("click", onMapClick);
   map.on("mousemove", onMapMove);
@@ -623,9 +640,15 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const toastEl = h("div", { class: "ime-toast", role: "status", hidden: true });
   const hint = h("div", { class: "ime-hint", hidden: true });
   container.append(toastEl, hint);
-  function toast(msg) {
-    toastEl.textContent = msg; toastEl.hidden = false;
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, 3200);
+  L.DomEvent.disableClickPropagation(toastEl);   // a tap on Undo must not reach the map (that would deselect the road)
+  /** A message over the map. opts: { kind: "info", undo: fn } - an info toast with an Undo button stays 7 s. */
+  function toast(msg, opts = {}) {
+    toastEl.replaceChildren(h("span", { text: msg }));
+    toastEl.classList.toggle("ime-toast-info", opts.kind === "info" || !!opts.undo);
+    toastEl.classList.toggle("ime-toast-act", !!opts.undo);
+    if (opts.undo) toastEl.append(h("button", { type: "button", class: "ime-toast-undo", text: "Undo", onclick: () => { toastEl.hidden = true; opts.undo(); } }));
+    toastEl.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, opts.undo ? 7000 : 3200);
   }
 
   /* ---------- toolbar ---------- */
@@ -652,9 +675,33 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       btns[k] = b; return b;
     });
     controlPop.append(...controlItems);
+    controlPop.append(buildSnapSection(), buildFitAll());
     if (opts.controlExtra) controlPop.append(opts.controlExtra);   // host content in the Control popover (signal offset, green wave)
     return [h("span", { class: "ime-pop-wrap" }, controlBtn, controlPop)];
   };
+  /** "Snap angles" Off / 1° / 5° (Off by default; Shift toggles it while dragging). */
+  const snapBtns = [];
+  function buildSnapSection() {
+    const row = h("div", { class: "ime-segs ime-snap", role: "radiogroup", "aria-label": "Snap angles" },
+      [[0, "Off"], [1, "1°"], [5, "5°"]].map(([v, t]) => {
+        const b = h("button", { type: "button", class: "ime-seg ime-snap-btn", role: "radio", "data-snap": String(v), title: v ? `Snap bearings to ${v}° steps while dragging` : "Free dragging: bearings change smoothly", text: t,
+          onclick: () => setSnap(v) });
+        snapBtns.push(b); return b;
+      }));
+    const wrap = h("div", { class: "ime-pop-section", "data-section": "snap" },
+      h("div", { class: "ime-pop-title", text: "SNAP ANGLES" }), row,
+      h("div", { class: "ime-pop-note", text: "Hold Shift while dragging to turn snapping on or off for that drag." }));
+    updateSnapButtons();
+    return wrap;
+  }
+  function updateSnapButtons() { for (const b of snapBtns) { const on = Number(b.dataset.snap) === snapMode; b.setAttribute("aria-checked", String(on)); b.setAttribute("aria-pressed", String(on)); } }
+  function setSnap(v) { snapMode = [0, 1, 5].includes(Number(v)) ? Number(v) : 0; updateSnapButtons(); }
+  let fitAllBtn = null;
+  function buildFitAll() {
+    fitAllBtn = h("button", { type: "button", class: "ime-pop-item ime-fit-all", id: "ime-fit-all", title: "Align every road with the real street map (OpenStreetMap)", onclick: () => { toggleControl(false); fitAll(); } },
+      icon(["M4 18c5-1 5-12 10-12", "M14 6h6", "M17 3l3 3-3 3"], 18), h("span", { text: "Fit all roads to map" }));
+    return fitAllBtn;
+  }
   function toggleControl(force) {
     const open = force == null ? controlPop.hidden : force;
     controlPop.hidden = !open; controlBtn.setAttribute("aria-expanded", String(open));
@@ -740,9 +787,14 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       onchange: () => commit(E.setMedian(scenario(), selected, Number(ui.medianInput.value))) });
     ui.medianCustom = h("div", { class: "ime-custom" }, ui.medianInput, h("span", { text: "m wide (0 = painted line)" }));
     medianRow.append(ui.medianCustom);
-    ui.freeLeft = h("input", { type: "checkbox", role: "switch", "aria-label": "Free left turn (slip lane)", onchange: () => commit(E.setFreeLeft(scenario(), selected, ui.freeLeft.checked)) });
-    ui.length = h("input", { type: "number", min: 40, max: 400, step: 10, class: "ime-num", "aria-label": "Road length in metres",
-      onchange: () => commit(E.setLength(scenario(), selected, Number(ui.length.value))) });
+    ui.freeLeft = h("input", { type: "checkbox", role: "switch", "data-field": "free_left", "aria-label": "Free left (turn without waiting for the signal)", onchange: () => commit(E.setFreeLeft(scenario(), selected, ui.freeLeft.checked)) });
+    ui.kerbLeft = h("input", { type: "checkbox", role: "switch", "data-field": "kerb_lane_left_only", "aria-label": "Kerbside lane: left turns only", onchange: () => { if (!commit(E.setKerbLeftOnly(scenario(), selected, ui.kerbLeft.checked), "The kerbside lane needs at least 2 entry lanes.")) syncCard(); } });
+    ui.length = h("input", { type: "number", min: 40, max: 400, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
+      onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); } });
+    ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
+      onchange: () => setBearingTo(ui.bearing.value) });
+    ui.speed = h("input", { type: "number", min: 10, max: 120, step: 5, class: "ime-num ime-speed", "data-field": "speed_kmh", "aria-label": "Speed limit in km/h",
+      onchange: () => { const v = Number(ui.speed.value); if (ui.speed.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setSpeed(scenario(), selected, v)); syncCard(); } });
     ui.note = h("div", { class: "ime-note", hidden: true });
     ui.flyRow = seg("grade", "Through lanes", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]],
       (v) => commit(E.setGradeSep(scenario(), selected, v), "Only a road that traffic enters from can go over or under the junction."));
@@ -764,12 +816,30 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     cardEl.replaceChildren(
       h("div", { class: "ime-card-head" }, ui.chip, ui.name, h("button", { type: "button", class: "ime-x", "aria-label": "Close road card", onclick: () => select(null) }, icon(ICONS.close, 18))),
       ui.sub,
+      ui.bearingRow = h("div", { class: "ime-row ime-bearing-row" }, h("span", { class: "ime-lbl", text: "Bearing" }),
+        h("div", { class: "ime-fstepper" },
+          ui.bearingMinus = h("button", { type: "button", class: "ime-step ime-bearing-minus", "aria-label": "Turn anticlockwise 0.5° (Shift-click 0.1°)", title: "Turn anticlockwise 0.5° (Shift-click: 0.1°)", onclick: (e) => nudgeBearingBy(-(e.shiftKey ? 0.1 : 0.5)) }, "◀"),
+          ui.bearing, h("span", { class: "ime-unit", text: "°" }),
+          ui.bearingPlus = h("button", { type: "button", class: "ime-step ime-bearing-plus", "aria-label": "Turn clockwise 0.5° (Shift-click 0.1°)", title: "Turn clockwise 0.5° (Shift-click: 0.1°)", onclick: (e) => nudgeBearingBy(e.shiftKey ? 0.1 : 0.5) }, "▶"))),
+      ui.lenRow = h("div", { class: "ime-row ime-length-row" }, h("span", { class: "ime-lbl", text: "Length" }),
+        h("div", { class: "ime-fstepper" },
+          h("button", { type: "button", class: "ime-step", "aria-label": "Shorter", title: "10 m shorter", onclick: () => { commit(E.setLengthExact(scenario(), selected, arm().length_m - 10)); } }, icon(["M6 12h12"], 18)),
+          ui.length, h("span", { class: "ime-unit", text: "m" }),
+          h("button", { type: "button", class: "ime-step", "aria-label": "Longer", title: "10 m longer", onclick: () => { commit(E.setLengthExact(scenario(), selected, arm().length_m + 10)); } }, icon(ICONS.add, 18)))),
+      h("div", { class: "ime-row ime-speed-row" }, h("span", { class: "ime-lbl", text: "Speed limit" }),
+        h("div", { class: "ime-fstepper" },
+          h("button", { type: "button", class: "ime-step ime-speed-minus", "aria-label": "Speed limit: lower", onclick: () => stepSpeed(-1) }, icon(["M6 12h12"], 18)),
+          ui.speed, h("span", { class: "ime-unit", text: "km/h" }),
+          h("button", { type: "button", class: "ime-step ime-speed-plus", "aria-label": "Speed limit: higher", onclick: () => stepSpeed(1) }, icon(ICONS.add, 18)))),
       h("div", { class: "ime-pair" },
         stepper("in", "Lanes in", () => lanes("entry", -1), () => lanes("entry", 1)),
         stepper("out", "Lanes out", () => lanes("exit", -1), () => lanes("exit", 1))),
       medianRow,
       seg("way", "Traffic", [["both", "Two-way"], ["entry", "Entry only"], ["exit", "Exit only"]], (v) => commit(E.setOneWay(scenario(), selected, v), "Another road must still allow entry.")),
-      h("label", { class: "ime-row ime-switch" }, h("span", { class: "ime-lbl", text: "Free left (slip lane)" }), ui.freeLeft),
+      h("label", { class: "ime-row ime-switch ime-free-left-row", title: "The left turn may go without waiting for the signal, giving way to conflicting traffic, through the normal junction corner (no slip road)" },
+        h("span", { class: "ime-lbl", text: "Free left (turn without waiting for the signal)" }), ui.freeLeft),
+      ui.kerbRow = h("label", { class: "ime-row ime-switch ime-kerb-row", title: "The kerbside entry lane carries only left turns; through and right traffic use the other lanes" },
+        h("span", { class: "ime-lbl", text: "Kerbside lane: left turns only" }), ui.kerbLeft),
       ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
@@ -777,12 +847,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         ui.straighten = h("button", { type: "button", class: "ime-straighten", onclick: () => {
           const g = geom && geom.arms.find((q) => q.id === selected);
           commit(E.straighten(scenario(), selected, { stopDist: g ? g.stopDist : 12, followServices }));
-        } }, icon(["M4 12h16"], 18), h("span", { text: "Straighten road" }))),
-      ui.lenRow = h("div", { class: "ime-row" }, h("span", { class: "ime-lbl", text: "Length (m)" }),
-        h("div", { class: "ime-stepper" },
-          h("button", { type: "button", class: "ime-step", "aria-label": "Shorter", onclick: () => commit(E.setLength(scenario(), selected, arm().length_m - 10)) }, icon(["M6 12h12"], 18)),
-          ui.length,
-          h("button", { type: "button", class: "ime-step", "aria-label": "Longer", onclick: () => commit(E.setLength(scenario(), selected, arm().length_m + 10)) }, icon(ICONS.add, 18)))),
+        } }, icon(["M4 12h16"], 18), h("span", { text: "Straighten road" })),
+        ui.fit = h("button", { type: "button", class: "ime-straighten ime-fit", "data-action": "fit-road", title: "Snap this road onto the real street from the map (OpenStreetMap): sets its bearing, shape and length",
+          onclick: () => fitSelected() }, icon(["M4 18c5-1 5-12 10-12", "M14 6h6", "M17 3l3 3-3 3"], 18), h("span", { text: "Fit to map road" }))),
       ui.note,
       ui.confirm,
       h("button", { type: "button", class: "ime-delete", onclick: requestDelete }, icon(ICONS.trash, 18), h("span", { text: "Delete road" })));
@@ -790,6 +857,72 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     layoutCard();
     syncCard();
   }
+  /** Typed bearing (0.01 deg resolution). */
+  function setBearingTo(raw) {
+    const a = arm(); if (!a) return;
+    const v = Number(raw);
+    if (raw === "" || !Number.isFinite(v)) return syncCard();
+    const next = E.setBearing(scenario(), selected, v);
+    if (next === scenario() && Math.abs(angleDiff(a.bearing_deg, E.normBearingFine(v))) > 0.005) toast(`Too close to another road (keep at least ${E.MIN_ARM_GAP_DEG}° apart).`);
+    commit(next);
+    syncCard();
+  }
+  /** Turn the selected road about the junction (0.5 deg, Shift 0.1 deg). Repeated nudges are one undo step. */
+  function nudgeBearingBy(delta, id = selected) {
+    if (!id) return false;
+    const next = E.nudgeBearing(scenario(), id, delta);
+    const ok = commitMerge(next, `rot:${id}`, `Too close to another road (keep at least ${E.MIN_ARM_GAP_DEG}° apart).`);
+    if (ok) { bpKey = ""; handleKey = ""; render(); }
+    return ok;
+  }
+  function stepSpeed(dir) {
+    const a = arm(); if (!a) return;
+    const v = a.speed_kmh ?? E.DEFAULT_SPEED_KMH;
+    commit(E.setSpeed(scenario(), selected, dir > 0 ? Math.floor(v / 5) * 5 + 5 : Math.ceil(v / 5) * 5 - 5));
+  }
+
+  /* ---------- Fit to map road ---------- */
+  const nearbyCache = new Map();
+  /** GeoJSON of the drivable ways around the junction (cached per position for the session). */
+  function loadNearby() {
+    const s = scenario();
+    if (!s || s.lat == null || s.lon == null) return Promise.resolve(null);
+    const key = `${(+s.lat).toFixed(5)},${(+s.lon).toFixed(5)}`;
+    if (!nearbyCache.has(key)) {
+      const fetcher = opts.fetchNearbyRoads || ((lat, lon, r) => fetch(`/api/nearby_roads?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=${r}`).then((res) => { if (!res.ok) throw new Error(`map data ${res.status}`); return res.json(); }));
+      const pr = Promise.resolve().then(() => fetcher(s.lat, s.lon, 250));
+      nearbyCache.set(key, pr);
+      pr.catch(() => nearbyCache.delete(key));
+    }
+    return nearbyCache.get(key);
+  }
+  function setFitBusy(on) {
+    fitBusy = on;
+    if (ui.fit) { ui.fit.disabled = on; const t = ui.fit.querySelector("span"); if (t) t.textContent = on ? "Fitting…" : "Fit to map road"; }
+    if (fitAllBtn) fitAllBtn.disabled = on;
+  }
+  async function runFit(ids, all) {
+    if (fitBusy) return null;
+    const s0 = scenario();
+    if (!s0 || s0.lat == null || s0.lon == null) { toast("This junction has no map position to fit to."); return null; }
+    setFitBusy(true);
+    let gj;
+    try { gj = await loadNearby(); }
+    catch { setFitBusy(false); toast("Map data is unavailable right now. Try again in a moment."); return null; }
+    setFitBusy(false);
+    const cur = scenario();
+    const res = fitRoadsToMap(cur, gj, { ids, followServices });
+    if (res.changed) {
+      const fitted = res.scenario;
+      commit(fitted);
+      bpKey = ""; handleKey = ""; render();
+      toast(fitMessage(res.results, { all }), { kind: "info", undo: () => { if (scenario() === fitted) undo(); else toast("The map has changed since; use Undo in the toolbar."); } });
+    } else toast(fitMessage(res.results, { all }));
+    return res;
+  }
+  function fitSelected() { return selected ? runFit([selected], false) : Promise.resolve(null); }
+  function fitAll() { const s = scenario(); return s ? runFit(s.approaches.filter((a) => a.role !== "service").map((a) => a.id), true) : Promise.resolve(null); }
+
   /** Delete the selected road; a main road with service roads asks first whether they go too. */
   function requestDelete() {
     if (!selected) return;
@@ -815,8 +948,11 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (document.activeElement !== ui.name) ui.name.value = a.name || "";
     const way = E.getOneWay(a);
     const curved = !!(a.shape && a.shape.length);
-    ui.sub.textContent = `Bearing ${Math.round(a.bearing_deg)}° ${compassLabel(a.bearing_deg)} · ${a.length_m} m long · ` + (curved ? `${a.shape.length} bend point${a.shape.length === 1 ? "" : "s"} · drag the blue handle to move the end` : "drag the blue handle to turn or resize");
+    ui.sub.textContent = `${compassLabel(a.bearing_deg)} · ` + (curved ? `${a.length_m} m long · ${a.shape.length} bend point${a.shape.length === 1 ? "" : "s"} · drag the blue handle to move the end` : "drag the blue handle to turn or resize; arrow keys turn it 0.5°");
     ui.straighten.hidden = !curved; ui.lenRow.hidden = curved;
+    if (document.activeElement !== ui.bearing) ui.bearing.value = fmtBearing(a.bearing_deg);
+    if (document.activeElement !== ui.speed) ui.speed.value = String(Math.round(a.speed_kmh ?? E.DEFAULT_SPEED_KMH));
+    ui.fit.disabled = fitBusy;
     const nIn = entryN(a);
     ui.inVal.textContent = String(nIn); ui.outVal.textContent = String(a.exit_lanes);
     ui.inMinus.disabled = nIn <= 0 || (nIn === 1 && a.exit_lanes === 0);
@@ -835,7 +971,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (document.activeElement !== ui.medianInput) ui.medianInput.value = String(m);
     for (const b of ui.way) b.setAttribute("aria-pressed", String(b.dataset.val === way));
     ui.freeLeft.checked = !!a.free_left; ui.freeLeft.disabled = nIn === 0 || scenario().control.type === "roundabout";
-    if (document.activeElement !== ui.length) ui.length.value = String(a.length_m);
+    ui.kerbRow.hidden = nIn < 2; ui.kerbLeft.checked = !!a.kerb_lane_left_only;
+    if (document.activeElement !== ui.length) ui.length.value = String(+(+a.length_m).toFixed(2));
     const vols = scenario().movements.filter((mv) => mv.from_approach === a.id);
     const est = vols.length && vols.every((mv) => mv.volume_source === "estimated");
     ui.note.hidden = !est; ui.note.textContent = est ? "Volumes on this road are estimates (450 veh/h per lane). Enter counts in the table for real numbers." : "";
@@ -886,25 +1023,35 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
   document.addEventListener("keydown", onKey);
 
-  /** Arrow keys move the active joining point or breakpoint by 1 m (Shift = 5 m). Returns true when something was handled. */
+  /**
+   * Arrow keys. Road end or breakpoint selected (the default for a selected road): Left/Right turn the road about the junction by 0.5 deg (Shift 0.1 deg);
+   * Alt+arrows move the handle by 1 m (Shift 0.2 m). A joining point (orange dot) selected: arrows move it 1 m (Shift 5 m).
+   * Runs of key presses are one undo step. Returns true when something was handled.
+   */
   function nudge(e) {
-    const step = e.shiftKey ? 5 : 1;
-    const dx = e.key === "ArrowRight" ? step : e.key === "ArrowLeft" ? -step : 0, dy = e.key === "ArrowUp" ? step : e.key === "ArrowDown" ? -step : 0;
-    if (!dx && !dy) return false;
     const cur = scenario();
+    if (tool === "rotate" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return rotateJunction((e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 0.1 : 0.5));
     let h0 = activeHandle && cur.approaches.some((a) => a.id === activeHandle.id) ? activeHandle : null;
-    if (!h0 && selected && (tool === "move" || tool === "select")) h0 = { kind: "join", id: selected };
+    if (!h0 && selected && tool === "select") h0 = { kind: "end", id: selected };
+    if (!h0 && selected && tool === "move") h0 = { kind: "join", id: selected };
     if (!h0) return false;
     const def = cur.approaches.find((a) => a.id === h0.id);
-    if (h0.kind === "bp") {
-      const pt = def.shape && def.shape[h0.idx];
-      if (!pt) return false;
-      const g0 = geom && geom.arms.find((q) => q.id === h0.id);
-      commit(E.moveShapePoint(cur, h0.id, h0.idx, [pt[0] + dx, pt[1] + dy], { free: true, stopDist: g0 ? g0.stopDist : 12, followServices }));
-    } else {
-      const o = def.attach_offset_m || [0, 0];
-      commit(E.setAttachOffset(cur, h0.id, [o[0] + dx, o[1] + dy]));
-    }
+    const g0 = geom && geom.arms.find((q) => q.id === h0.id);
+    const stopDist = g0 ? g0.stopDist : undefined;
+    const dirX = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0, dirY = e.key === "ArrowUp" ? 1 : e.key === "ArrowDown" ? -1 : 0;
+    if (!dirX && !dirY) return false;
+    if (h0.kind === "join") {
+      const step = e.shiftKey ? 5 : 1, o = def.attach_offset_m || [0, 0];
+      commitMerge(E.setAttachOffset(cur, h0.id, [o[0] + dirX * step, o[1] + dirY * step]), `join:${h0.id}`);
+    } else if (e.altKey) {
+      const step = e.shiftKey ? 0.2 : 1;
+      const rejected = `Cannot move the end there (keep roads at least ${E.MIN_ARM_GAP_DEG}° apart).`;
+      commitMerge(E.moveRoadPoint(cur, h0.id, h0.kind === "bp" ? h0.idx : null, dirX * step, dirY * step, { snap: 0, stopDist, followServices }), `pt:${h0.id}:${h0.kind}:${h0.idx ?? ""}`, rejected);
+    } else if (dirX) {
+      selected = selected || h0.id;
+      nudgeBearingBy(dirX * (e.shiftKey ? 0.1 : 0.5), h0.id);
+      return true;
+    } else return false;
     bpKey = ""; handleKey = ""; render();
     return true;
   }
@@ -929,10 +1076,15 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     resetHistory() { history.clear(); updateToolbar(); },
     setVisible(v) { visible = !!v; toolbarEl.style.display = v ? "" : "none"; if (!v) { hideCard(); if (tool === "build") setTool("select"); if (build) build.clearSelection(); } render(); if (v && selected) buildCard(); updateHint(); },
     toolbarEl, cardEl, setExtraActive,
+    /** Snap angles: 0 (Off, default), 1 or 5 degrees. */
+    setSnap, getSnap: () => snapMode,
+    /** Fit the selected road / every road to the map (async; resolves { scenario, results, changed } or null). */
+    fitSelected, fitAll,
     get build() { return build; },
     destroy() {
       if (build) build.destroy();
       document.removeEventListener("keydown", onKey);
+      map.off("zoom zoomend", updateHandleScale); container.style.removeProperty("--ime-k");
       map.off("click", onMapClick); map.off("mousemove", onMapMove); map.off("move zoom resize", placeMenu); menuEl.remove();
       for (const g of [gRoads, gSel, gHit, gHandles]) map.removeLayer(g);
       if (ghost) map.removeLayer(ghost);

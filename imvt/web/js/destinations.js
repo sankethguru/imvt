@@ -72,9 +72,46 @@ function serviceFor(arms, origin, main) {
   return services[0].arm;
 }
 
+/** True if any road has a `parallel_group` (explicit grouping); false for legacy files (the automatic 12-degree rule). */
+export const hasExplicitGroups = (scenario) => (scenario.approaches || []).some((a) => !!a.parallel_group);
+
+/**
+ * Groups the automatic rule would form (mirrors geometry.py `legacy_groups`): roads within PARALLEL_SPLIT_DEG of each other
+ * (chained) and service roads with their main road. Returns `{ roadId: "P1" | "P2" | ... }` for roads that share a group with
+ * another road, numbered in road order.
+ */
+export function legacyGroups(scenario) {
+  const arms = scenario.approaches || [];
+  const parent = arms.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const index = new Map(arms.map((a, i) => [a.id, i]));
+  arms.forEach((a, i) => {
+    for (let j = i + 1; j < arms.length; j++) if (angDiff(a.bearing_deg, arms[j].bearing_deg) <= PARALLEL_SPLIT_DEG) parent[find(j)] = find(i);
+    if (a.role === "service" && index.has(a.service_of)) parent[find(i)] = find(index.get(a.service_of));
+  });
+  const members = new Map();
+  arms.forEach((_, i) => { const r = find(i); if (!members.has(r)) members.set(r, []); members.get(r).push(i); });
+  const out = {};
+  let n = 0;
+  arms.forEach((_, i) => {
+    const grp = members.get(find(i));
+    if (grp.length > 1 && grp[0] === i) { n++; for (const k of grp) out[arms[k].id] = `P${n}`; }
+  });
+  return out;
+}
+
+/** Assign `legacyGroups` to a scenario that has no group yet (mutates and returns it; a no-op if any road is grouped). */
+export function assignLegacyGroups(scenario) {
+  if (hasExplicitGroups(scenario)) return scenario;
+  const g = legacyGroups(scenario);
+  for (const a of scenario.approaches || []) if (g[a.id]) a.parallel_group = g[a.id];
+  return scenario;
+}
+
 /**
  * Every destination road of a movement with its share, largest first: `[{ to, share }]` (shares sum to 1; empty if none).
- * Candidates are the roads within PARALLEL_SPLIT_DEG of the best-matching road (and MAX_TARGET_GAP_DEG of the target) that have
+ * With explicit grouping (any road has `parallel_group`): the best-matching road plus every other road of its group that has exit
+ * lanes, at any angle. Otherwise (legacy) candidates are the roads within PARALLEL_SPLIT_DEG of the best-matching road (and MAX_TARGET_GAP_DEG of the target) that have
  * exit lanes, excluding the origin: split carriageways and parallel roads. A flyover road's through movement only considers main
  * roads; a flyover main road with service roads is replaced by the one service road `destination` picks.
  * Shares come from `movement.split` when set (restricted to the candidates, unknown or zero entries ignored, normalised), otherwise
@@ -87,17 +124,31 @@ export function destinations(scenario, fromId, turn) {
   if (turn === "u_turn") return origin.exit_lanes > 0 ? [{ to: fromId, share: 1 }] : [];
   const primary = destination(scenario, fromId, turn);
   if (primary == null) return [];
-  const target = mod(origin.bearing_deg + TURN_OFFSET[turn], 360);
   const over = turn === "through" && isOver(origin);
-  const cands = [];
-  arms.forEach((arm, idx) => {
-    if (arm.id === fromId || arm.exit_lanes === 0) return;
-    if (over && !isMain(arm)) return;
-    cands.push({ gap: angDiff(arm.bearing_deg, target), idx, arm });
-  });
-  let best = cands[0];
-  for (const c of cands) if (q3(c.gap, 1e9) < q3(best.gap, 1e9) || (q3(c.gap, 1e9) === q3(best.gap, 1e9) && c.idx < best.idx)) best = c;
-  let list = cands.filter((c) => c.gap <= MAX_TARGET_GAP_DEG && angDiff(c.arm.bearing_deg, best.arm.bearing_deg) <= PARALLEL_SPLIT_DEG).map((c) => c.arm);
+  let list;
+  if (hasExplicitGroups(scenario)) {
+    // explicit grouping: the best-matching road plus every other road of its parallel_group, at any angle
+    const first = arms.find((a) => a.id === primary);
+    list = [first];
+    if (first.parallel_group) {
+      for (const a of arms) {
+        if (a.id === fromId || a.id === primary || a.parallel_group !== first.parallel_group || a.exit_lanes === 0) continue;
+        if (over && !isMain(a)) continue;
+        list.push(a);
+      }
+    }
+  } else {
+    const target = mod(origin.bearing_deg + TURN_OFFSET[turn], 360);
+    const cands = [];
+    arms.forEach((arm, idx) => {
+      if (arm.id === fromId || arm.exit_lanes === 0) return;
+      if (over && !isMain(arm)) return;
+      cands.push({ gap: angDiff(arm.bearing_deg, target), idx, arm });
+    });
+    let best = cands[0];
+    for (const c of cands) if (q3(c.gap, 1e9) < q3(best.gap, 1e9) || (q3(c.gap, 1e9) === q3(best.gap, 1e9) && c.idx < best.idx)) best = c;
+    list = cands.filter((c) => c.gap <= MAX_TARGET_GAP_DEG && angDiff(c.arm.bearing_deg, best.arm.bearing_deg) <= PARALLEL_SPLIT_DEG).map((c) => c.arm);
+  }
   if (!over) {
     for (const main of list.filter((a) => isMain(a) && isOver(a))) {
       let svc = serviceFor(arms, origin, main);

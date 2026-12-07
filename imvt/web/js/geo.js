@@ -46,8 +46,26 @@ export function destinationPoint(origin, bearingDeg, dist) {
   return toLatLon(origin, Math.sin(b) * dist, Math.cos(b) * dist);
 }
 
-/** Snap an angle (deg) to the nearest multiple of `step`, result in [0,360). */
+/** Snap an angle (deg) to the nearest multiple of `step`, result in [0,360). A step of 0 (or null) means "no snapping": the angle is only normalised. */
 export function snapAngle(deg, step = 5) {
+  if (step === 0 || step === null || !(step > 0)) return deg >= 0 && deg < 360 ? deg : ((deg % 360) + 360) % 360;
   const s = Math.round(deg / step) * step;
   return ((s % 360) + 360) % 360;
+}
+
+/** The snap step in effect: `mode` is the chosen step (0 = Off, 1 or 5 degrees); holding Shift toggles it (Off -> 5 degrees, a step -> Off). */
+export function effectiveSnap(mode, shift = false) {
+  const m = mode > 0 ? mode : 0;
+  return shift ? (m > 0 ? 0 : 5) : m;
+}
+
+/** Signed smallest difference b - a in degrees, in (-180, 180]. */
+export function angleDiff(a, b) {
+  const d = ((((b - a) % 360) + 540) % 360) - 180;
+  return d === -180 ? 180 : d;
+}
+
+/** Display text for a bearing: up to 2 decimals, no trailing zeros ("47.3", "47.35", "90"). */
+export function fmtBearing(deg) {
+  return String(+(+deg).toFixed(2));
 }

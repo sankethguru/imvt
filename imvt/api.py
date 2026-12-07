@@ -66,6 +66,7 @@ JUNCTION_OPTIONS_LIMIT = osm.JUNCTION_OPTIONS_LIMIT
 MAX_APPROACHES = 12
 MAX_MOVEMENTS = 48
 MAX_OBJECTS = 40
+MAX_MOVEMENT_VPH = 30000.0  # per movement: a 6-lane motorway carries about 12,000 veh/h per direction
 ENGINE_NAMES = Literal["analytic", "sumo"]
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -137,6 +138,9 @@ class GreenWaveResponse(BaseModel):
     distances_m: dict[str, float]
     travel_s: dict[str, float]
     warnings: list[str] = Field(default_factory=list)
+    suggested_speed_kmh: float | None = Field(
+        default=None, description="slowest speed limit on the route's links (the speed to suggest for the wave)"
+    )
 
 
 class NearbyPoint(BaseModel):
@@ -253,6 +257,15 @@ def _check_size(scenario: Scenario, label: str) -> None:
             status_code=422,
             detail=f"{label}: at most {MAX_OBJECTS} built objects allowed, got {len(scenario.objects)}",
         )
+    for m in scenario.movements:
+        if m.volume_vph > MAX_MOVEMENT_VPH:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{label}: movement {m.from_approach}:{m.turn} has {m.volume_vph:.0f} veh/h; "
+                    f"at most {MAX_MOVEMENT_VPH:.0f} veh/h per movement is allowed"
+                ),
+            )
 
 
 def _check_network(network: Network, label: str = "network") -> None:
@@ -261,6 +274,12 @@ def _check_network(network: Network, label: str = "network") -> None:
         raise HTTPException(status_code=422, detail=f"{label}: at most 4 junctions allowed")
     for j in network.junctions:
         _check_size(j.scenario, f"{label} junction {j.id}")
+    for key, vph in network.inflows.items():
+        if vph > MAX_MOVEMENT_VPH:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{label}: inflow {key} has {vph:.0f} veh/h; at most {MAX_MOVEMENT_VPH:.0f} veh/h is allowed",
+            )
 
 
 def create_app() -> FastAPI:
@@ -462,6 +481,7 @@ def create_app() -> FastAPI:
                 distances_m=plan.distances_m,
                 travel_s=plan.travel_s,
                 warnings=plan.warnings,
+                suggested_speed_kmh=plan.suggested_speed_kmh,
             )
 
         return _run(go)

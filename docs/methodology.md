@@ -115,10 +115,26 @@ capacity `1200 exp(-1.1e-3 v_c) x lanes`; same unsignalized delay and LOS. This 
 model, not a standard method, and a warning is always emitted. Real uncontrolled Indian junctions
 are governed by negotiation and priority-by-size behaviour that this cannot capture.
 
+## Speed limits
+- `Approach.speed_kmh` (default 40) is the road's free speed. A speed breaker's delay is `L/v_breaker - L/v_road + 2 s`
+  (L = 20 m). Network link travel time is length / the slower of its two arms' limits, and the green-wave plan suggests
+  the lowest limit on its route. OSM import reads `maxspeed` (km/h, or mph x 1.609344), defaulting by class
+  (motorway 100, trunk 80, primary 60, secondary 50, others 40).
+
 ## Free left and grade separation
-- `free_left` on an approach: its left movement uses a slip lane of 1200 PCU/h capacity with the
-  unsignalized delay formula, and does not load the signal or roundabout (nor take lane share).
-  Pedestrian conflicts and merge with the exit stream are ignored.
+- `free_left` on an approach (v0.9, no slip road): the left turn may go without waiting for the signal, giving
+  way, through the normal junction corner. It is an unsignalised merge into the exit road and does not load the
+  signal (nor take lane share).
+  - Capacity per kerb lane `c = 1800 exp(-v_conf / 1800)` PCU/h, where `v_conf` is the cycle-averaged PCU/h of the
+    other approaches' movements entering the same exit road (through from the cross road plus right turns from the
+    opposite road), averaged over parallel destinations by their shares.
+  - If the kerb lane is shared with through traffic the capacity is multiplied by `1 - p_block`, with
+    `p_block` = (non-left share of the kerb lane's flow) x (red ratio of the through movement). The kerb lane's flow is
+    the left flow plus an even `1/lanes` share of the approach's other flow; red ratio = `1 - g/C`. With a roundabout or
+    uncontrolled junction there is no red, so no blocking.
+  - `kerb_lane_left_only` removes the blocking, and the other movements share `lanes - 1` lanes. Without `free_left`
+    it is a dedicated signalised left lane (lane share 1). It needs at least 2 entry lanes, otherwise it is ignored.
+  - Delay uses the unsignalized formula with that capacity. Pedestrian conflicts are ignored.
 - `grade_separated` movement: 2 lanes x 1800 PCU/h, fixed 5 s delay, and it does not load the
   at-grade junction. Ramp geometry, merging and downstream bottlenecks are ignored.
 

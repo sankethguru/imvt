@@ -238,13 +238,15 @@ test("insertShapePoint: materialises the straight end, keeps order, immutable", 
   assert.equal(arm(u, "N").length_m, Math.round(60 + Math.hypot(20, 40) + Math.hypot(20, 32) - 12));
 });
 
-test("moveShapePoint: first point syncs bearing (snapped to 5 deg), last point moves only the end, shift = free", () => {
+test("moveShapePoint: first point syncs bearing (free by default, snap on request), last point moves only the end", () => {
   let t = E.insertShapePoint(blank(), "N", 0, [0, 60]);
-  const m = E.moveShapePoint(t, "N", 0, [10.2, 59], {});
+  const m = E.moveShapePoint(t, "N", 0, [10.2, 59], { snap: 5 });
   assert.equal(arm(m, "N").bearing_deg, 10);
   assert.ok(Math.abs(Math.hypot(...arm(m, "N").shape[0]) - Math.hypot(10.2, 59)) < 0.2);
-  const f = E.moveShapePoint(t, "N", 0, [10.2, 59], { free: true });
-  assert.ok(Math.abs(arm(f, "N").bearing_deg - 9.8) < 0.1);
+  const f = E.moveShapePoint(t, "N", 0, [10.2, 59]);
+  assert.ok(Math.abs(arm(f, "N").bearing_deg - 9.8) < 0.011, "free: the bearing follows the point to 0.01 deg");
+  assert.deepEqual(arm(f, "N").shape[0], [10.2, 59]);
+  assert.equal(arm(E.moveShapePoint(t, "N", 0, [10.2, 59], { free: false }), "N").bearing_deg, 10, "legacy free:false = 5 deg");
   const e = E.moveShapePoint(t, "N", 1, [40, 120]);
   assert.deepEqual(arm(e, "N").shape[0], [0, 60]);
   assert.deepEqual(arm(e, "N").shape[1], [40, 120]);
@@ -356,4 +358,145 @@ test("objects: clearObjects", () => {
   s = E.addObject(s, O.newObject(s, O.itemByKey("speed_breaker"), { road: "E", s_m: 30 }));
   assert.equal(E.getObjects(E.clearObjects(s, "N")).length, 1);
   assert.equal(E.getObjects(E.clearObjects(s)).length, 0);
+});
+
+/* ------------------------------------------------------------------ v0.9: precise editing */
+const lenOf = (sc, id) => arm(sc, id).length_m;
+
+test("setBearing: exact typed bearings to 0.01 deg, rejects crowding, keeps length", () => {
+  const s = blank();
+  const t = E.setBearing(s, "N", 12.34);
+  assert.equal(arm(t, "N").bearing_deg, 12.34);
+  assert.equal(lenOf(t, "N"), 120);
+  assert.equal(arm(E.setBearing(s, "N", 359.999), "N").bearing_deg, 0);
+  assert.equal(arm(E.setBearing(s, "N", -0.3), "N").bearing_deg, 359.7);
+  assert.equal(E.setBearing(s, "N", 80), s, "within 15 deg of E");
+  assert.equal(E.setBearing(s, "N", 0), s, "no change");
+  assert.equal(E.setBearing(s, "N", NaN), s);
+  assert.equal(JSON.stringify(s), JSON.stringify(blank()), "input never mutated");
+});
+
+test("nudgeBearing: 0.5 and 0.1 steps are exact (no float drift) and reversible", () => {
+  let s = E.setBearing(blank(), "N", 47.3);
+  let t = s;
+  for (let i = 0; i < 10; i++) t = E.nudgeBearing(t, "N", 0.1);
+  assert.equal(arm(t, "N").bearing_deg, 48.3);
+  for (let i = 0; i < 10; i++) t = E.nudgeBearing(t, "N", -0.1);
+  assert.equal(arm(t, "N").bearing_deg, 47.3);
+  assert.equal(arm(E.nudgeBearing(s, "N", 0.5), "N").bearing_deg, 47.8);
+  assert.equal(arm(E.nudgeBearing(blank(), "N", -0.5), "N").bearing_deg, 359.5, "wraps through north");
+  const b0 = blank();
+  assert.equal(E.nudgeBearing(b0, "N", 0), b0);
+  // a curved road turns about its joining point and keeps its first segment aligned with bearing_deg
+  let c = E.insertShapePoint(E.insertShapePoint(blank(), "N", 0, [0, 60]), "N", 1, [30, 100]);
+  c = E.nudgeBearing(c, "N", 0.5);
+  const p = arm(c, "N").shape[0];
+  assert.ok(Math.abs((Math.atan2(p[0], p[1]) * 180) / Math.PI - 0.5) < 0.05);
+  assert.equal(arm(c, "N").bearing_deg, 0.5);
+});
+
+test("setRoadEnd: any pointer position gives a continuous bearing (0.3 deg steps) and the end lands exactly on the point", () => {
+  const s = blank();
+  const seen = [];
+  let t = s;
+  const R = 150;
+  for (let k = 0; k < 8; k++) {
+    const b = (5 + k * 0.3) * Math.PI / 180;
+    const pt = [Math.sin(b) * R, Math.cos(b) * R];
+    t = E.setRoadEnd(t, "N", pt);
+    seen.push(arm(t, "N").bearing_deg);
+    const g = buildGeometry(t).arms.find((a) => a.id === "N");
+    const end = E.exactEnd(arm(t, "N"), g.stopDist);
+    assert.ok(Math.hypot(end[0] - pt[0], end[1] - pt[1]) < 0.02, `end within 2 cm of the pointer (${Math.hypot(end[0] - pt[0], end[1] - pt[1])})`);
+  }
+  assert.deepEqual(seen, [5, 5.3, 5.6, 5.9, 6.2, 6.5, 6.8, 7.1]);
+  assert.ok(Math.abs(arm(t, "N").length_m - (R - buildGeometry(t).arms.find((a) => a.id === "N").stopDist)) < 0.02);
+});
+
+test("setRoadEnd: snap modes (Off / 1 / 5 degrees), sub-metre moves, clamps and rejection", () => {
+  const s = blank();
+  const pt = [Math.sin(23.4 * Math.PI / 180) * 100, Math.cos(23.4 * Math.PI / 180) * 100];
+  assert.equal(arm(E.setRoadEnd(s, "N", pt), "N").bearing_deg, 23.4);
+  assert.equal(arm(E.setRoadEnd(s, "N", pt, { snap: 1 }), "N").bearing_deg, 23);
+  assert.equal(arm(E.setRoadEnd(s, "N", pt, { snap: 5 }), "N").bearing_deg, 25);
+  assert.equal(arm(E.setRoadEnd(s, "N", pt, { snap: 0 }), "N").bearing_deg, 23.4);
+  assert.equal(E.setRoadEnd(s, "N", [95, 5]), s, "near E: too close to another road");
+  const far = E.setRoadEnd(s, "N", [0, 900]);
+  assert.equal(lenOf(far, "N"), 400, "clamped to the maximum length");
+  const near = E.setRoadEnd(s, "N", [0, 20]);
+  assert.equal(lenOf(near, "N"), 40);
+  // a 0.5 m move of the end gives a different length
+  const g = buildGeometry(s).arms.find((a) => a.id === "N");
+  const a1 = E.setRoadEnd(s, "N", [0, g.stopDist + 130]);
+  const a2 = E.setRoadEnd(a1, "N", [0, g.stopDist + 130.5]);
+  assert.ok(Math.abs(lenOf(a2, "N") - lenOf(a1, "N") - 0.5) < 0.011);
+});
+
+test("moveRoadPoint: Alt+arrow steps of 1 m and 0.2 m move the end exactly", () => {
+  const s = blank();
+  const g = buildGeometry(s).arms.find((a) => a.id === "N");
+  const t = E.moveRoadPoint(s, "N", null, 0, 1);
+  assert.ok(Math.abs(lenOf(t, "N") - (lenOf(s, "N") + 1)) < 0.011);
+  const u = E.moveRoadPoint(s, "N", null, 1, 0);
+  assert.ok(Math.abs(arm(u, "N").bearing_deg - (Math.atan2(1, g.stopDist + 120) * 180) / Math.PI) < 0.011);
+  const v = E.moveRoadPoint(s, "N", null, 0.2, 0);
+  assert.ok(arm(v, "N").bearing_deg > 0 && arm(v, "N").bearing_deg < arm(u, "N").bearing_deg);
+  // a curved road moves its end breakpoint by the exact step
+  const c = E.insertShapePoint(E.insertShapePoint(s, "N", 0, [0, 60]), "N", 1, [30, 100]);
+  const m = E.moveRoadPoint(c, "N", null, 1, -0.2);
+  assert.deepEqual(arm(m, "N").shape[2], [1, 131.8]);
+  const bp = E.moveRoadPoint(c, "N", 0, 0, 0.2);
+  assert.deepEqual(arm(bp, "N").shape[0], [0, 60.2]);
+});
+
+test("setLengthExact / setSpeed / setKerbLeftOnly", () => {
+  const s = blank();
+  assert.equal(lenOf(E.setLengthExact(s, "N", 133.37), "N"), 133.37);
+  assert.equal(lenOf(E.setLengthExact(s, "N", 5), "N"), 40);
+  assert.equal(E.setLengthExact(s, "N", 120), s);
+  const c = E.insertShapePoint(s, "N", 0, [0, 60]);
+  assert.equal(E.setLengthExact(c, "N", 200), c, "a curved road's length follows its bend points");
+  assert.equal(arm(E.setSpeed(s, "N", 62.4), "N").speed_kmh, 62);
+  assert.equal(arm(E.setSpeed(s, "N", 500), "N").speed_kmh, 120);
+  assert.equal(arm(E.setSpeed(s, "N", 1), "N").speed_kmh, 10);
+  assert.equal(E.setSpeed(s, "N", 40), s, "default 40 km/h when unset");
+  const k = E.setKerbLeftOnly(s, "N", true);
+  assert.equal(arm(k, "N").kerb_lane_left_only, true);
+  assert.equal(E.setKerbLeftOnly(k, "N", true), k);
+  const one = E.setLanes(s, "N", "entry", 1);
+  assert.equal(E.setKerbLeftOnly(one, "N", true), one, "needs at least 2 entry lanes");
+  assert.equal(arm(E.setLanes(k, "N", "entry", 1), "N").kerb_lane_left_only, false, "dropping to one lane clears it");
+  assert.equal(arm(E.addArm(s, 45), "NE").speed_kmh, 40);
+  assert.equal(E.validateModel(k).length, 0);
+});
+
+test("rotateAll keeps fine bearings; a 0.3 degree junction rotation is representable", () => {
+  const t = E.rotateAll(blank(), 0.3);
+  assert.equal(arm(t, "N").bearing_deg, 0.3);
+  assert.equal(arm(t, "E").bearing_deg, 90.3);
+});
+
+test("rotateAll: exact 0.5 / 0.1 steps accumulate without drift and reverse", () => {
+  let t = blank();
+  for (let i = 0; i < 10; i++) t = E.rotateAll(t, 0.1);
+  assert.ok(Math.abs(arm(t, "E").bearing_deg - 91) < 0.002);
+  for (let i = 0; i < 10; i++) t = E.rotateAll(t, -0.1);
+  assert.ok(Math.abs(arm(t, "E").bearing_deg - 90) < 0.002);
+  assert.ok(Math.abs(arm(E.rotateAll(blank(), -0.5), "N").bearing_deg - 359.5) < 1e-6);
+});
+
+test("grouped parallel roads, and roads joining apart, may be aligned within a few degrees", async () => {
+  const E = await import("../imvt/web/js/scenario-edit.js");
+  const base = {
+    approaches: [
+      { id: "N", bearing_deg: 0, attach_offset_m: [0, 0], parallel_group: "P1" },
+      { id: "N2", bearing_deg: 30, attach_offset_m: [0, 0], parallel_group: "P1" },
+      { id: "E", bearing_deg: 90, attach_offset_m: [0, 0] },
+      { id: "E2", bearing_deg: 120, attach_offset_m: [0, -12] },
+    ],
+  };
+  assert.equal(E.bearingFree(base, 3, "N2"), true, "same parallel group may sit 3 degrees apart");
+  assert.equal(E.bearingFree(base, 93, "E2"), true, "joining points 12 m apart may sit 3 degrees apart");
+  const ungrouped = { approaches: base.approaches.map((a) => ({ ...a, parallel_group: null })) };
+  assert.equal(E.bearingFree(ungrouped, 3, "N2"), false, "same joining point and no group: still refused");
 });

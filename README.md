@@ -21,6 +21,14 @@ It is built for Indian mixed traffic and left-hand driving.
   (PCU and vehicle boxes, volume ribbons, V/C and LOS, SVG and PNG export), and a live in-browser
   simulation of Indian mixed traffic, with baseline and proposed running side by side on one clock.
 
+## What's new in v0.9
+
+- **Precise alignment**: free dragging, an exact bearing field with 0.1° nudges, and **Fit to map road**.
+- **Parallel with…**: you choose parallel roads; traffic splits no longer jump around while you align.
+- **Speed limits** per road and **highway volumes** up to 15,000 veh/h with a vehicles-on-screen counter.
+- **Free left** without a slip road, plus **Kerbside lane: left turns only**.
+- **Start fresh** with an option to save first.
+
 ## What's new in v0.8
 
 - **Junction networks**: up to 4 junctions (a 2×2 grid) joined by link roads, built by hand or imported from OpenStreetMap.

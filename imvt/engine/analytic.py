@@ -42,8 +42,11 @@ MIN_GREEN_S = 7.0
 GS_CAPACITY_PER_LANE = 1800.0
 GS_LANES = 2
 GS_DELAY_S = 5.0
-# Free-left slip lane capacity PCU/h (judgement, yield-controlled merge; IRC:SP:41 slip lane guidance).
-FREE_LEFT_CAPACITY = 1200.0
+# Free left (v0.9, no slip road): a yield-controlled merge into the exit road through the normal junction corner.
+# Capacity per kerb lane c = MERGE_BASE exp(-v_conf / MERGE_V_SCALE), PCU/h (HCM-style gap acceptance, judgement-fitted:
+# 1800 PCU/h with no conflicting flow, 66 % of that at 730 PCU/h).
+MERGE_BASE_PCU = 1800.0
+MERGE_V_SCALE = 1800.0
 # HCM 6 (2016) ch.22 roundabout entry capacity, PCU/h: c = A exp(-B v_c).
 RB_ONE_LANE = (1380.0, 1.02e-3)
 RB_TWO_LANE = ((1420.0, 0.85e-3), (1350.0, 0.92e-3))
@@ -70,7 +73,8 @@ CLOSURE_NEAR_M = 60.0  # a closure overlapping the 60 m before the stop line rem
 CLOSURE_LANE_CAP = 1900.0  # PCU/h per open lane through an upstream bottleneck
 BREAKER_LENGTH_M = 20.0
 BREAKER_PENALTY_S = 2.0  # deceleration + acceleration
-FREE_SPEED_MS = 50.0 / 3.6  # free-flow speed (matches the SUMO arm speed 13.9 m/s)
+FREE_SPEED_KMH = 50.0  # free-flow speed used when no road speed is given (the pre-v0.9 SUMO arm speed 13.9 m/s)
+FREE_SPEED_MS = FREE_SPEED_KMH / 3.6
 # --- coordination (v0.8) ---
 # HCM 2000 Exhibit 16-11 platoon ratio Rp and Exhibit 16-12 progression adjustment fPA (arrival types 3 and 4).
 ARRIVAL_TYPES = {3: (1.0, 1.0), 4: (1.333, 1.15)}  # arrival type -> (Rp, fPA)
@@ -175,15 +179,32 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
     return movs, warnings
 
 
+def kerb_left_only(a: Approach) -> bool:
+    """The kerbside entry lane is reserved for left turns (needs at least two entry lanes, else it is ignored)."""
+    return a.kerb_lane_left_only and a.lanes >= 2
+
+
 def _share_lanes(movs: list[_Mov]) -> None:
-    """Lane sharing among the at-grade movements of each approach (uses ``mv.approach.lanes``)."""
+    """Lane sharing among the at-grade movements of each approach (uses ``mv.approach.lanes``).
+
+    With ``kerb_lane_left_only`` the kerbside lane is the left turn's own lane (lane share 1) and the other
+    movements share the remaining ``lanes - 1`` lanes.
+    """
     groups: dict[str, list[_Mov]] = {}
     for mv in movs:
         if mv.kind == "main":
             groups.setdefault(mv.from_id, []).append(mv)
     for items in groups.values():
-        total = sum(i.v_pcu for i in items)
         lanes = items[0].approach.lanes
+        if kerb_left_only(items[0].approach):
+            for i in items:
+                if i.turn == "left":
+                    i.lane_share = 1.0
+            items = [i for i in items if i.turn != "left"]
+            lanes -= 1
+            if not items:
+                continue
+        total = sum(i.v_pcu for i in items)
         for i in items:
             # zero-volume movements get an equal share purely for informational capacity
             i.lane_share = lanes * (i.v_pcu / total) if total > 0 else lanes / len(items)
@@ -325,12 +346,16 @@ def stopping_per_hour(scenario: Scenario, obj, vol_veh: float) -> float:
     return total
 
 
-def breaker_delay_s(speed_kmh: float) -> float:
-    """Delay of one vehicle over a speed breaker: L/v_breaker - L/v_free plus a 2 s decel/accel penalty."""
+def breaker_delay_s(speed_kmh: float, road_kmh: float = FREE_SPEED_KMH) -> float:
+    """Delay of one vehicle over a speed breaker: L/v_breaker - L/v_road plus a 2 s decel/accel penalty.
+
+    ``road_kmh`` is the road's speed limit (``Approach.speed_kmh``); a breaker no slower than the road costs nothing.
+    """
     v_b = speed_kmh / 3.6
-    if v_b >= FREE_SPEED_MS:
+    v_free = road_kmh / 3.6
+    if v_b >= v_free:
         return 0.0
-    return BREAKER_LENGTH_M / v_b - BREAKER_LENGTH_M / FREE_SPEED_MS + BREAKER_PENALTY_S
+    return BREAKER_LENGTH_M / v_b - BREAKER_LENGTH_M / v_free + BREAKER_PENALTY_S
 
 
 def _share_into(mv: _Mov, road: str) -> float:
@@ -460,14 +485,120 @@ def _apply_objects(scenario: Scenario, movs: list[_Mov], warnings: list[str]) ->
     for o in objs:
         if o.type != "speed_breaker":
             continue
-        d = breaker_delay_s(o.speed_kmh)
+        road_kmh = appr[o.road].speed_kmh
+        d = breaker_delay_s(o.speed_kmh, road_kmh)
         for m in movs:
             if o.side == "entry":
                 w = 1.0 if m.from_id == o.road else 0.0
             else:
                 w = _share_into(m, o.road)
             m.extra_delay += d * w
-        notes.append(f"Speed breaker on {o.road} ({o.speed_kmh:.0f} km/h) adds about {d:.1f} s of delay per vehicle")
+        notes.append(
+            f"Speed breaker on {o.road} ({o.speed_kmh:.0f} km/h on a {road_kmh:.0f} km/h road) "
+            f"adds about {d:.1f} s of delay per vehicle"
+        )
+    return notes
+
+
+# --------------------------------------------------------------------------
+# free left (v0.9): an unsignalised merge through the normal corner
+# --------------------------------------------------------------------------
+def merge_capacity(v_conf_pcu: float) -> float:
+    """Merge capacity of one kerb lane into an exit road: c = 1800 exp(-v_conf / 1800), PCU/h."""
+    return MERGE_BASE_PCU * math.exp(-max(0.0, v_conf_pcu) / MERGE_V_SCALE)
+
+
+def _conflict_flow(mv: _Mov, movs: list[_Mov], to_id: str) -> float:
+    """PCU/h of the other approaches' movements entering exit road ``to_id`` (through from the cross road on the
+    far side plus right turns from the opposite road, and anything else that lands there), cycle-averaged."""
+    return sum(
+        o.v_pcu * _share_into(o, to_id) for o in movs if o.from_id != mv.from_id and o.kind != "gs"
+    )
+
+
+def _kerb_block_probability(mv: _Mov, movs: list[_Mov]) -> tuple[float, float, float]:
+    """(p_block, non-left share of the kerb lane's flow, red ratio of the through movement).
+
+    The kerb lane carries the free left flow plus its even share (1 / lanes) of the other movements' flow;
+    a stopped through vehicle in it blocks the left turn for the red part of the cycle.
+    """
+    a = mv.approach
+    others = [o for o in movs if o.from_id == mv.from_id and o.kind == "main"]
+    v_n = sum(o.v_pcu for o in others)
+    if kerb_left_only(a) or not others or v_n <= 0 or a.lanes <= 0:
+        return 0.0, 0.0, 0.0
+    kerb_other = v_n / a.lanes
+    share = kerb_other / (mv.v_pcu + kerb_other)
+    thr = next((o for o in others if o.turn == "through"), None)
+    if thr is not None:
+        red = float(thr.extra.get("red", 0.0))
+    else:
+        red = sum(o.v_pcu * float(o.extra.get("red", 0.0)) for o in others) / v_n
+    red = min(1.0, max(0.0, red))
+    return share * red, share, red
+
+
+def _eval_free_left(mv: _Mov, movs: list[_Mov], t_h: float) -> None:
+    """Capacity, v/c and delay of a free left turn (``kind == "free"``): merge capacity x (1 - p_block).
+
+    c = sum over destinations (share x 1800 exp(-v_conf / 1800)) x (1 - p_block), one kerb lane. p_block =
+    (non-left share of the kerb lane's flow) x (red ratio of the through movement); zero when
+    ``kerb_lane_left_only`` or when the control has no red (roundabout, uncontrolled).
+    """
+    v_conf = 0.0
+    c_merge = 0.0
+    for to_id, sh in mv.dests:
+        v = _conflict_flow(mv, movs, to_id)
+        v_conf += sh * v
+        c_merge += sh * merge_capacity(v)
+    p_block, share, red = _kerb_block_probability(mv, movs)
+    mv.c = c_merge * (1.0 - p_block) * mv.cap_scale * mv.f_obj if mv.approach.lanes > 0 else 0.0
+    mv.lane_share = 1.0
+    mv.extra.update(v_conf=v_conf, c_merge=c_merge, p_block=p_block, kerb_share=share, red=red)
+    if mv.v_veh <= 0:
+        mv.x, mv.delay = 0.0, 0.0
+    elif mv.c <= 1e-9:
+        mv.x, mv.delay = math.inf, DELAY_CAP_S
+    else:
+        mv.x = mv.v_pcu / mv.c
+        mv.delay = _unsig_delay(mv.x, mv.c, t_h)
+
+
+def _free_left_notes(scenario: Scenario, movs: list[_Mov]) -> list[str]:
+    """Plain-language notes for free left turns and left-only kerb lanes (read from ``_eval_free_left``'s figures)."""
+    notes: list[str] = []
+    for a in scenario.approaches:
+        if a.kerb_lane_left_only and a.lanes < 2:
+            notes.append(f"Kerbside lane on {a.id} is marked left only but the road has {a.lanes} entry lane: ignored")
+    free_roads = set()
+    for mv in movs:
+        if mv.kind != "free":
+            continue
+        free_roads.add(mv.from_id)
+        if mv.v_veh <= 0:
+            continue
+        a = mv.approach
+        dest = " / ".join(d for d, _ in mv.dests)
+        notes.append(
+            f"Free left on {a.id} gives way to {mv.extra['v_conf']:.0f} PCU/h entering {dest}: merge capacity "
+            f"{mv.extra['c_merge']:.0f} PCU/h per kerb lane"
+        )
+        if kerb_left_only(a):
+            notes.append(
+                f"Free left on {a.id} has its own kerbside lane (left turns only), so through traffic cannot block it"
+            )
+        elif mv.extra["p_block"] >= 0.005:
+            notes.append(
+                f"Free left on {a.id} is blocked by through traffic in the kerbside lane about "
+                f"{round(mv.extra['p_block'] * 100)}% of the time"
+            )
+    for a in scenario.approaches:
+        if kerb_left_only(a) and a.id not in free_roads:
+            n = a.lanes - 1
+            notes.append(
+                f"Kerbside lane on {a.id} is reserved for left turns (signalised): other movements share the "
+                f"remaining {n} entry lane{'s' if n != 1 else ''}"
+            )
     return notes
 
 
@@ -512,7 +643,7 @@ def evaluate(
     table = LOS_SIGNAL if ctl.type == "signal" else LOS_UNSIG
     timing: SignalTiming | None = None
 
-    # ---- grade separated and free-left (independent of control) ----
+    # ---- grade separated (independent of control) ----
     for mv in movs:
         if mv.kind == "gs":
             mv.c = GS_CAPACITY_PER_LANE * GS_LANES * mv.cap_scale
@@ -520,12 +651,6 @@ def evaluate(
             mv.delay = GS_DELAY_S if mv.v_veh > 0 else 0.0
             mv.lane_share = 1.0
             mv.los = _los(mv.delay, mv.x, LOS_SIGNAL)
-        elif mv.kind == "free":
-            mv.c = FREE_LEFT_CAPACITY * mv.cap_scale
-            mv.x = mv.v_pcu / mv.c
-            mv.delay = _unsig_delay(mv.x, mv.c, t_h) if mv.v_veh > 0 else 0.0
-            mv.lane_share = 1.0
-            mv.los = _los(mv.delay, mv.x, LOS_UNSIG)
 
     main = [m for m in movs if m.kind == "main"]
 
@@ -544,6 +669,7 @@ def evaluate(
             if not idx and mv.v_veh > 0:
                 raise ValueError(f"movement {mv.from_id}:{mv.turn} not served by any phase")
             g = sum(eff[i] for i in idx)
+            mv.extra["red"] = 1.0 - g / cycle if cycle > 0 else 1.0
             if cycle <= 0:
                 mv.c = 0.0
             else:
@@ -599,6 +725,13 @@ def evaluate(
             cap = UNC_BASE * math.exp(-UNC_B * v_c) * mv.approach.lanes * mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=mv.approach.lanes, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
+
+    # ---- free left: unsignalised merge, after the signal timing is known ----
+    for mv in movs:
+        if mv.kind == "free":
+            _eval_free_left(mv, movs, t_h)
+            mv.los = _los(mv.delay, mv.x, LOS_UNSIG)
+    notes += _free_left_notes(scenario, movs)
 
     # ---- finalize per-movement ----
     results: list[MovementResult] = []

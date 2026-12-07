@@ -219,3 +219,25 @@ export function joinMovementResults(base, prop) {
     return { key, from_approach, turn, base: v.base, prop: v.prop };
   });
 }
+
+/**
+ * What "Start fresh" will throw away, in one line: "Option A and B · 4 junctions · 4 link roads · 7 objects · image overlay".
+ * `networks` = { baseline, proposed } (either may be null); `overlay` = whether a My image overlay is on the map.
+ * Returns "" when there is nothing to lose.
+ */
+export function freshSummary(networks, { compare = false, overlay = false } = {}) {
+  const designs = [networks && networks.baseline, compare ? networks && networks.proposed : null].filter(Boolean);
+  if (!designs.length && !overlay) return "";
+  const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+  const most = (f) => Math.max(0, ...designs.map(f));
+  const junctions = most((n) => (n.junctions || []).length);
+  const links = most((n) => (n.links || []).length);
+  const objects = most((n) => (n.junctions || []).reduce((a, j) => a + (((j.scenario || {}).objects || []).length), 0));
+  const parts = [];
+  if (designs.length) parts.push(designs.length > 1 ? "Option A and B" : "Your design");
+  if (junctions) parts.push(plural(junctions, "junction"));
+  if (links) parts.push(plural(links, "link road"));
+  if (objects) parts.push(plural(objects, "object"));
+  if (overlay) parts.push("image overlay");
+  return parts.join(" \u00b7 ");
+}

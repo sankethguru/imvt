@@ -31,7 +31,7 @@
     <div class="menu-host">
       <button type="button" id="new-btn" class="hbtn" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>New</span><span aria-hidden="true">&#9662;</span></button>
       <div id="new-menu" class="menu" role="menu" aria-label="New" hidden>
-        <div class="menu-lead">Start over (current designs are exported first)</div>
+        <div class="menu-lead">Start over (you can save your work first)</div>
         <button type="button" role="menuitem" id="new-pick">Pick a spot on the map</button>
         <button type="button" role="menuitem" id="new-paste">Paste a link or coordinates</button>
         <button type="button" role="menuitem" id="blank3-btn">Blank 3-arm junction</button>
@@ -40,6 +40,7 @@
       </div>
       <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
     </div>
+    <button type="button" id="fresh-btn" class="hbtn fresh-btn" title="Clear everything and start from an empty map"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 2.3l4.5 4.5-6.4 6.4H3.6L2.2 11.8a1.2 1.2 0 010-1.7zM5.5 6l4.5 4.5M7.3 13.2h6.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Start fresh</span></button>
     <div class="header-actions">
       <div id="engine-wrap" class="engine-wrap">
         <label for="engine" class="inline-label">Engine</label>
@@ -54,6 +55,7 @@
           <div id="engine-slot"></div>
           <button type="button" role="menuitem" id="whatsnew-menu-btn" class="wn-menu-item" aria-haspopup="dialog" hidden></button>
           <button type="button" role="menuitem" id="export-btn">Export JSON</button>
+          <button type="button" role="menuitem" id="fresh-menu-btn" class="fresh-menu-item">Start fresh&hellip;</button>
           <button type="button" role="menuitem" id="reset-btn" class="danger">Clear saved data</button>
         </div>
       </div>
@@ -96,7 +98,7 @@
             <div class="map-wrap">
               <div id="map" class="map" role="application" aria-label="Map of the junction. Vehicles animate on the road drawing."></div>
               <div id="toasts" class="toasts" aria-live="polite"></div>
-              <div class="empty-hint" id="empty-hint">Paste a map link or coordinates and press <b>Go</b>, or use <b>New</b> to start from a blank junction.</div>
+              <div class="empty-hint" id="empty-hint"><strong>Paste a map link or pick a spot to start</strong><span>Paste a link or coordinates above and press <b>Go</b>, click the map where the junction is, or use <b>New</b> for a blank junction.</span><button type="button" id="empty-pick" class="primary">Pick a spot on the map</button></div>
               <div class="simbar" id="simbar" role="group" aria-label="Simulation controls">
                 <button type="button" id="play-btn" class="play" aria-label="Pause simulation" title="Play / pause (space)"></button>
                 <div class="seg" role="group" aria-label="Simulation speed">
@@ -197,6 +199,20 @@
       <div class="dlg-actions">
         <button type="submit" value="cancel" id="confirm-cancel">Cancel</button>
         <button type="submit" value="ok" id="confirm-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="fresh-dlg" class="dlg fresh-dlg" aria-labelledby="fresh-title">
+    <form method="dialog">
+      <h2 id="fresh-title">Start fresh?</h2>
+      <p id="fresh-lead">This clears everything and shows an empty map. What will be lost:</p>
+      <p id="fresh-summary" class="fresh-summary"></p>
+      <p class="hint">It also removes the copy saved in this browser, the results and the undo history. Save first to keep your work as a JSON file.</p>
+      <div class="dlg-actions">
+        <button type="submit" value="cancel" id="fresh-cancel">Cancel</button>
+        <button type="submit" value="nosave" id="fresh-nosave" class="danger">Start fresh without saving</button>
+        <button type="submit" value="save" id="fresh-save" class="primary">Save and start fresh</button>
       </div>
     </form>
   </dialog>

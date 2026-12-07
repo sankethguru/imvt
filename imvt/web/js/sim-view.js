@@ -28,7 +28,7 @@
  */
 import { createSim, VEHICLE_TYPES, laneMarkingAlpha } from "./sim.js";
 import * as DR from "./draw-roads.js";
-import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot } from "./draw-roads.js";
+import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot, vehicleLod } from "./draw-roads.js";
 
 const DT = 0.1;
 
@@ -38,7 +38,7 @@ const CSS = `
 .simv.simv-light{--bg:#f4f6fa;--panel:#ffffff;--ink:#1c2430;--mut:#667085;--line:#d5dbe4;--acc:#2563eb;--stage:#e9edf3}
 .simv-stage{background:var(--stage);position:relative;line-height:0}
 .simv canvas.simv-main{width:100%;display:block}
-.simv-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:8px 10px 4px;background:var(--panel)}
+.simv-metrics{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;padding:8px 10px 4px;background:var(--panel)}
 .simv-tile{border:1px solid var(--line);border-radius:7px;padding:4px 8px;background:var(--bg);min-width:0}
 .simv-tile .k{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--acc);font-weight:700}
 .simv-tile .v{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -124,6 +124,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
       <div class="simv-tile"><div class="k">Throughput</div><div class="v" data-m="tp">0<small>veh/min</small></div></div>
       <div class="simv-tile"><div class="k">Queue</div><div class="v" data-m="q">0<small>veh</small></div></div>
       <div class="simv-tile"><div class="k">Avg delay</div><div class="v" data-m="d">0<small>s</small></div></div>
+      <div class="simv-tile"><div class="k">Vehicles</div><div class="v" data-m="veh">0<small>on screen \u00b7 0 waiting to enter</small></div></div>
       <div class="simv-tile"><div class="k">Last 60 s</div><canvas data-m="spark" width="120" height="44"></canvas></div>
     </div>
     ${showControls ? `<div class="simv-controls">
@@ -154,6 +155,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
   let layer = null, deckLayer = null; // static background caches
   let sim = null;
   let lastFrameDraw = 0;
+  const state = { frameMs: 0, lod: false };   // level of detail: plain rectangles when frames are slow or there are > 800 vehicles
 
   const colours = () => roadPalette(isDark() ? "dark" : "light");
 
@@ -188,8 +190,11 @@ export function createSimView(container, scenario, geometry, opts = {}) {
   }
 
 
+  let hudSt = null, hudAt = -1;
   function drawHud(c, cl) {
-    const st = sim.stats();
+    const lv = sim.live();
+    if (!hudSt || sim.time - hudAt > 0.5 || sim.time < hudAt) { hudSt = sim.stats(); hudAt = sim.time; }
+    const st = { ...hudSt, time: sim.time, perApproach: lv.perApproach };
     c.save();
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.font = "600 12px system-ui,Segoe UI,sans-serif"; c.textBaseline = "middle";
@@ -241,10 +246,14 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignalsShared(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (heat) drawHeatShared(ctx, sim.vehicles, tf);
-    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry });
+    const lod = state.lod || vehicleLod(sim.vehicles.length);
+    const tv0 = performance.now();
+    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry, lod });
     if (deckLayer === null) deckLayer = buildDeckLayer() || false;
     if (deckLayer) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(deckLayer, 0, 0); }
-    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry });
+    drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry, lod });
+    state.frameMs = state.frameMs * 0.8 + (performance.now() - tv0) * 0.2;
+    if (state.frameMs > 20) state.lod = true; else if (state.frameMs < 12 && sim.vehicles.length <= 800) state.lod = false;
     drawHud(ctx, cl);
     const now = performance.now();
     if (force === true || !clock.playing || now - lastFrameDraw > 100) { lastFrameDraw = now; updateMetrics(); }
@@ -255,6 +264,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     q('[data-m="tp"]').innerHTML = `${Math.round(st.throughput_vpm)}<small>veh/min</small>`;
     q('[data-m="q"]').innerHTML = `${st.queue}<small>queued${st.jammed ? ` · ${st.jammed} jammed` : ""}</small>`;
     q('[data-m="d"]').innerHTML = `${st.avg_delay_s.toFixed(0)}<small>s</small>`;
+    q('[data-m="veh"]').innerHTML = `${st.onScreen}<small>on screen \u00b7 ${st.waiting} waiting to enter</small>`;
     const sc = spark.getContext("2d");
     const w = spark.width, h = spark.height;
     sc.clearRect(0, 0, w, h);

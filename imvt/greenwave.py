@@ -166,6 +166,7 @@ class GreenWavePlan:
     distances_m: dict[str, float]
     travel_s: dict[str, float]
     warnings: list[str] = field(default_factory=list)
+    suggested_speed_kmh: float | None = None  # slowest speed limit along the route's links (``Approach.speed_kmh``)
 
     def as_dict(self) -> dict:
         return {
@@ -178,6 +179,7 @@ class GreenWavePlan:
             "distances_m": self.distances_m,
             "travel_s": self.travel_s,
             "warnings": self.warnings,
+            "suggested_speed_kmh": self.suggested_speed_kmh,
         }
 
 
@@ -227,6 +229,18 @@ def wrap_pos(x: float, cycle: float) -> float:
     return x % cycle
 
 
+def suggested_speed_kmh(network: Network, route: list[str] | None = None) -> float | None:
+    """The speed to suggest for a green wave: the lowest speed limit on the links joining consecutive route
+    junctions. None when the route has no links."""
+    ids = list(route if route is not None else network.green_wave.route)
+    speeds = []
+    for ja, jb in zip(ids, ids[1:], strict=False):
+        found = net.link_between(network, ja, jb)
+        if found is not None:
+            speeds.append(net.link_speed_kmh(network, found[0]))
+    return min(speeds) if speeds else None
+
+
 def green_wave_plan(network: Network) -> GreenWavePlan:
     """Offsets, common cycle and scaled greens for the network's green-wave route (ignores ``enabled``).
 
@@ -252,6 +266,12 @@ def green_wave_plan(network: Network) -> GreenWavePlan:
             if arm is None and (direction == "forward" or gw.direction == "both"):
                 warnings.append(f"{rj.id}: no straight-through road along the route ({direction}); phase start ignored")
             bucket.append(_phase_of(rj.scenario, arm, greens[rj.id])[0])
+    suggested = suggested_speed_kmh(network)
+    if suggested is not None and gw.speed_kmh > suggested + 5:
+        warnings.append(
+            f"Green wave speed {gw.speed_kmh:.0f} km/h is above the {suggested:.0f} km/h limit on the route; "
+            f"{suggested:.0f} km/h is suggested"
+        )
     dist = [rj.dist_m for rj in info]
     total = dist[-1]
     fwd_target = [d / v for d in dist]
@@ -271,6 +291,7 @@ def green_wave_plan(network: Network) -> GreenWavePlan:
         distances_m={rj.id: rj.dist_m for rj in info},
         travel_s={rj.id: t for rj, t in zip(info, fwd_target, strict=True)},
         warnings=warnings,
+        suggested_speed_kmh=suggested,
     )
 
 

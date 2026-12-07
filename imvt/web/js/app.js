@@ -9,9 +9,10 @@ import {
   cloneScenario, compassLabel, buildMovementTable, upsertMovement, pruneAndFixPhases,
   unservedMovements, validateScenario, mixStatus, normalizeMix,
   losClass, formatDelta, losDelta, parseLatLon, normalizeImport,
-  joinMovementResults, moveKey, findMovement,
+  joinMovementResults, moveKey, findMovement, freshSummary,
 } from "./logic.js";
 import { renderJunction } from "./junction-view.js";
+import * as PG from "./parallel-groups.js";
 import { splitGroupsFor, splitSummary, setSplit as setMovementSplit, rebalance, pruneSplits } from "./split.js";
 import { createSimCore, createSimLayer } from "./sim-layer.js";
 import { initWhatsNew } from "./whatsnew.js";
@@ -21,6 +22,8 @@ import { createNetworkTools } from "./network-tools.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
 
 const STORE_KEY = "imvt.state.v1";
+const FRESH_KEY = "imvt.fresh.v1"; // set by Start fresh: a reload stays empty instead of loading the demo junction
+const NEUTRAL_VIEW = { centre: [20.5, 78.9], zoom: 5 };
 const DEFAULT_CENTRE = [12.9716, 77.5946];
 const DESIGN_LABEL = { baseline: "Option A", proposed: "Option B" };
 const DESIGN_COLOUR = { baseline: "#4c8dff", proposed: "#f5a623" };
@@ -130,6 +133,8 @@ function confirmDialog({ title, text, ok = "OK" }) {
 /* ---------- persistence ---------- */
 function save() {
   try {
+    if (!state.networks.baseline) { localStorage.removeItem(STORE_KEY); return; }   // nothing to keep: no autosave of an empty state
+    localStorage.removeItem(FRESH_KEY);
     localStorage.setItem(STORE_KEY, JSON.stringify({
       version: 2, networks: state.networks, activeJ: state.activeJ, active: state.active, pin: state.pin, engine: state.engine,
       split: state.split, compare: state.compare, speed: state.speed, opacity: state.opacity,
@@ -199,7 +204,7 @@ function syncCore(key) {
  * `traffic: true` = the Traffic panel already updated the entry volumes / turn percentages and the derived volumes.
  */
 function commit(key, sc, { table = false, rerender = false, traffic = false } = {}) {
-  if (sc) pruneSplits(sc);   // a split may not name a road that was deleted
+  if (sc) { pruneSplits(sc); PG.ensureExplicit(sc); }   // a split may not name a road that was deleted; grouping stays explicit
   state.scenarios[key] = sc;
   const net = state.networks[key];
   if (net && !traffic) reconcileTraffic(net);
@@ -1073,32 +1078,72 @@ function setSplitFor(key, from, turn, shares) {
   splitBusy = true;
   try { commit(key, sc, { rerender: true }); } finally { splitBusy = false; }
 }
+/** Movements whose traffic is shared among the roads of group `gid` (deduplicated), for the sliders. */
+function groupSplits(sc, gid) {
+  const seen = new Set(), out = [];
+  for (const m of PG.membersOf(sc, gid)) {
+    for (const g of splitGroupsFor(sc, m.id)) {
+      const k = `${g.from}|${g.turn}`;
+      if (!seen.has(k)) { seen.add(k); out.push(g); }
+    }
+  }
+  return out;
+}
+function setParallelFor(key, roadId, otherId, on) {
+  const sc = cloneScenario(state.scenarios[key]);
+  PG.setParallel(sc, roadId, otherId, on);
+  commit(key, sc, { rerender: true });
+}
+/** The road dock's "Parallel with..." list and, while the road belongs to a shared group, its Traffic split sliders. */
 function renderSplitPanel() {
   if (splitBusy) return;
-  let box = $("road-split");
+  let box = $("road-parallel");
   if (!box) {
-    box = h("section", { id: "road-split", className: "road-split", "aria-label": "Traffic split", hidden: true });
+    box = h("section", { id: "road-parallel", className: "road-parallel", "aria-label": "Parallel roads and traffic split", hidden: true },
+      h("section", { id: "parallel-with", className: "parallel-with", "aria-label": "Parallel with" }),
+      h("section", { id: "road-split", className: "road-split", "aria-label": "Traffic split", hidden: true }));
     $("road-dock").append(box);
   }
+  const withBox = $("parallel-with"), splitBox = $("road-split");
   const key = splitSel ? designFor(splitSel.pane) : null;
   const sc = key ? state.scenarios[key] : null;
-  const groups = sc && (sc.approaches || []).some((a) => a.id === splitSel.id) ? splitGroupsFor(sc, splitSel.id) : [];
-  if (!groups.length) { box.hidden = true; box.replaceChildren(); return; }
+  const road = sc ? (sc.approaches || []).find((a) => a.id === splitSel.id) : null;
+  if (!road) { box.hidden = true; withBox.replaceChildren(); splitBox.replaceChildren(); return; }
+  const gid = road.parallel_group || null;
+  const shared = !!gid && PG.isShared(sc, gid);
+  const near = PG.nearbyRoads(sc, road.id);
+  if (!near.length && !shared) { box.hidden = true; withBox.replaceChildren(); splitBox.replaceChildren(); return; }
   box.hidden = false;
-  const rows = groups.map((g) => {
+  // Parallel with...
+  const rows = near.map((r) => {
+    const cb = h("input", { type: "checkbox", "data-road": r.id, "aria-label": `Parallel with ${roadLabel(sc, r.id)}` });
+    cb.checked = r.checked;
+    cb.addEventListener("change", () => setParallelFor(key, road.id, r.id, cb.checked));
+    return h("label", { className: "pw-row" }, cb, h("span", { className: "pw-name", text: roadLabel(sc, r.id) }),
+      h("span", { className: "pw-deg", text: `${r.deg.toFixed(r.deg < 10 ? 1 : 0)}\u00b0 apart` }),
+      r.suggested ? h("span", { className: "pw-chip", text: "Suggested", title: "Within 12\u00b0 and not grouped yet" }) : null);
+  });
+  withBox.replaceChildren(h("h3", { text: "Parallel with\u2026" }),
+    h("p", { className: "hint", text: near.length ? "Tick the roads that run side by side with this one (split carriageways, service roads). Turning traffic is shared among them. Rotating a road never changes this." : "No road runs in a similar direction." }),
+    ...rows);
+  // Traffic split: always visible while the road is in a group of two or more
+  if (!shared) { splitBox.hidden = true; splitBox.replaceChildren(); return; }
+  splitBox.hidden = false;
+  const groups = groupSplits(sc, gid);
+  const rowsSplit = groups.map((g) => {
     const label = `${TURN_LABELS[g.turn]} turns from ${g.from}`;
     const shares = new Map(g.dests.map((d) => [d.to, d.share]));
     const text = h("span", { className: "split-text" });
     const sliders = new Map();
     const refresh = () => {
-      text.textContent = g.cands.map((id) => `${id} ${Math.round((shares.get(id) || 0) * 100)}%`).join(" · ");
+      text.textContent = g.cands.map((id) => `${id} ${Math.round((shares.get(id) || 0) * 100)}%`).join(" \u00b7 ");
       for (const [id, r] of sliders) r.value = Math.round((shares.get(id) || 0) * 100);
     };
     const auto = h("button", { type: "button", className: "split-auto", text: "Auto", title: "Share by exit lanes", disabled: g.auto });
     auto.addEventListener("click", () => { setSplitFor(key, g.from, g.turn, null); renderSplitPanel(); });
     const ctl = h("div", { className: "split-sliders" });
     for (const id of g.cands) {
-      const r = h("input", { type: "range", min: 0, max: 100, step: 1, "aria-label": `${label} to ${roadLabel(sc, id)}, percent` });
+      const r = h("input", { type: "range", min: 0, max: 100, step: 1, "data-to": id, "aria-label": `${label} to ${roadLabel(sc, id)}, percent` });
       sliders.set(id, r);
       r.addEventListener("input", () => {
         const cur = g.cands.map((to) => ({ to, share: shares.get(to) || 0 }));
@@ -1111,9 +1156,11 @@ function renderSplitPanel() {
       ctl.append(h("label", { className: "split-row" }, h("span", { className: "split-road", text: roadLabel(sc, id) }), r));
     }
     refresh();
-    return h("div", { className: "split-group" }, h("div", { className: "split-head" }, h("strong", { text: label }), auto), text, ctl);
+    return h("div", { className: "split-group", "data-from": g.from, "data-turn": g.turn }, h("div", { className: "split-head" }, h("strong", { text: label }), auto), text, ctl);
   });
-  box.replaceChildren(h("h3", { text: "Traffic split" }), h("p", { className: "hint", text: "These roads run side by side, so each turn can use any of them. Drag to choose the shares; Auto shares by exit lanes." }), ...rows);
+  splitBox.replaceChildren(h("h3", { text: "Traffic split" }),
+    h("p", { className: "hint", text: groups.length ? "Each turn can use any road of the group. Drag to choose the shares; Auto shares by exit lanes." : "No turning traffic reaches these roads yet. When it does, drag here to choose the shares." }),
+    ...rowsSplit);
 }
 
 function onMapEdit(key, sc) {
@@ -1262,7 +1309,10 @@ function buildStrip(pane) {
     h("span", { className: "m-v" }, h("b", { "data-v": k, text: "0" }), h("small", { "data-u": k, text: unit })));
   const spark = h("canvas", { className: "m-spark", width: "240", height: "56", "aria-label": "Queue over the last 60 seconds", role: "img" });
   el.replaceChildren(
-    h("div", { className: "m-name" }, h("span", { className: "dot " + (pane === "baseline" ? "a" : "b") }), h("span", { "data-v": "name", text: pane === "baseline" ? "Current design" : DESIGN_LABEL[pane] })),
+    h("div", { className: "m-name" }, h("span", { className: "dot " + (pane === "baseline" ? "a" : "b") }),
+      h("div", { className: "m-name-text" },
+        h("span", { "data-v": "name", text: pane === "baseline" ? "Current design" : DESIGN_LABEL[pane] }),
+        h("span", { className: "m-vehicles", "data-v": "vehicles", "aria-live": "off", text: "" }))),
     tile("tp", "Throughput", "veh/min"), tile("q", "Queue", "vehicles"), tile("d", "Avg delay", "s"),
     h("div", { className: "m-tile spark" }, h("span", { className: "m-k", text: "Queue, last 60 s" }), spark));
   ws.strips[pane] = { el, spark };
@@ -1274,6 +1324,10 @@ function paintStrip(pane, key, st) {
   const set = (k, v) => { const n = s.el.querySelector(`[data-v="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
   set("name", state.compare ? DESIGN_LABEL[key] + (isNetKey(key) ? " \u00b7 network" : "") : isNetKey(key) ? "Whole network" : "Current design");
   s.el.querySelector(".m-name .dot").className = "dot " + (key === "baseline" || !state.compare ? "a" : "b");
+  if (Number.isFinite(st.onScreen)) {
+    const fmt = (n) => Math.round(n).toLocaleString("en-IN");
+    set("vehicles", `${fmt(st.onScreen)} on screen` + (st.waiting > 0 ? ` · ${fmt(st.waiting)} waiting to enter` : ""));
+  }
   set("tp", String(Math.round(st.throughput_vpm)));
   set("q", String(st.queue));
   set("d", String(Math.round(st.avg_delay_s)));
@@ -1395,6 +1449,7 @@ function disableCompare() {
 function installScenario(sc, opts = {}) { return installNetwork(NE.scenarioToNetwork(sc), { ...opts, scenario: sc }); }
 /** Replace the whole work with a network (a found junction, a template, an import): one design, junction J1 active. */
 function installNetwork(net, { note = "", nearby = false } = {}) {
+  PG.migrateNetwork(net);   // a found junction or template that has no explicit groups gets them once (a no-op otherwise)
   for (const j of net.junctions) {
     j.scenario.movements = j.scenario.movements || [];
     if (j.scenario.lat == null || j.scenario.lon == null) {
@@ -1438,14 +1493,73 @@ async function guarded(label, fn) {
   return true;
 }
 
-/** Export the current work, confirm with the user first, then run `fn`. No prompt when there is nothing to lose. */
-async function startOver(fn, { title = "Start something new?", text = "Your current work is downloaded as an export file first, then replaced.", ok = "Export and continue" } = {}) {
+/** What Start fresh and the New menu's start-over flows would throw away, as one line (see logic.js freshSummary). */
+function lossSummary() {
+  return freshSummary(state.networks, { compare: state.compare, overlay: !!(ws.overlay.baseline || ws.overlay.proposed || ws.overlayFile) });
+}
+/** The Start fresh dialog. Resolves "save" (download the export first), "nosave", or null (cancelled). Save is the default button. */
+function freshDialog({ title = "Start fresh?", lead = "This clears everything and shows an empty map. What will be lost:", save = "Save and start fresh", nosave = "Start fresh without saving" } = {}) {
+  const dlg = $("fresh-dlg");
+  const sum = lossSummary();
+  if (!dlg || !dlg.showModal) return Promise.resolve(window.confirm(`${title}\n${sum}`) ? "save" : null);
+  $("fresh-title").textContent = title;
+  $("fresh-lead").textContent = lead;
+  $("fresh-summary").textContent = sum || "Nothing yet.";
+  $("fresh-save").textContent = save;
+  $("fresh-nosave").textContent = nosave;
+  $("fresh-save").disabled = !state.networks.baseline;
+  dlg.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(["save", "nosave"].includes(dlg.returnValue) ? dlg.returnValue : null), { once: true });
+    dlg.showModal();
+    ($("fresh-save").disabled ? $("fresh-nosave") : $("fresh-save")).focus();
+  });
+}
+
+/** Ask whether to save the current work, then run `fn`. No prompt when there is nothing to lose. Save is the default choice. */
+async function startOver(fn, { title = "Start something new?", lead = "Your current work will be replaced. What will be lost:", ok = "Save and continue", skip = "Continue without saving" } = {}) {
   if (state.scenarios.baseline) {
-    if (!(await confirmDialog({ title, text, ok }))) return false;
-    onExport({ quiet: true });
+    const choice = await freshDialog({ title, lead, save: ok, nosave: skip });
+    if (!choice) return false;
+    if (choice === "save") onExport({ quiet: true });
   }
   await fn();
   return true;
+}
+
+/** Wipe everything: designs, junctions, links, objects, image overlays, the autosave, banners, results and the undo history. */
+function clearEverything({ fresh = false } = {}) {
+  stopPick(); closeMenus();
+  try {
+    localStorage.removeItem(STORE_KEY);
+    if (fresh) localStorage.setItem(FRESH_KEY, "1");
+  } catch { /* ignore */ }
+  for (const p of ["baseline", "proposed"]) { const o = ws.overlay[p]; if (o && o.remove) { try { o.remove(); } catch { /* ignore */ } } ws.overlay[p] = null; }
+  ws.overlayFile = null;
+  destroyCores();
+  for (const p of ["baseline", "proposed"]) { if (ws.editors[p] && ws.editors[p].destroy) { try { ws.editors[p].destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
+  if (ws.pinMarker && ws.maps.baseline) { ws.maps.baseline.removeLayer(ws.pinMarker); ws.pinMarker = null; }
+  state.networks = { baseline: null, proposed: null }; state.activeJ = "J1";
+  if (ws.tools) ws.tools.setNetwork(null, null);
+  state.compare = false; state.split = false; state.pin = null;
+  state.comparison = null; state.active = "baseline"; state.compared = null; state.stale = false;
+  splitSel = null;
+  $("numbers").classList.remove("is-stale");
+  $("toasts").replaceChildren();
+  $("candidates").hidden = true; $("headline").hidden = true; showNearbyBar(null);
+  applyMode();
+  renderAll(); refreshNetworkChrome(); renderSplitPanel();
+  $("pin-info").textContent = "No junction yet.";
+  for (const m of Object.values(ws.maps)) if (m) { m.invalidateSize({ animate: false }); if (fresh) m.setView(NEUTRAL_VIEW.centre, NEUTRAL_VIEW.zoom, { animate: false }); }
+}
+/** The Start fresh button: ask, optionally download the export, then clear. */
+async function onStartFresh() {
+  stopPick();
+  const choice = await freshDialog();
+  if (!choice) return;
+  if (choice === "save") onExport({ quiet: true });
+  clearEverything({ fresh: true });
+  toast(choice === "save" ? "Saved imvt-scenarios.json and started fresh." : "Started fresh.", { kind: "ok", key: "status" });
 }
 
 /* ---------- Go / pick / find ---------- */
@@ -1484,7 +1598,7 @@ function stopPick() {
 async function runPick(lat, lon) {
   lat = Number(lat.toFixed(6)); lon = Number(lon.toFixed(6));
   await startOver(async () => { setPin(lat, lon, false); await findAt(lat, lon); },
-    { title: "Find a junction here?", text: "Your current work is downloaded as an export file first, then replaced by the junction found at this spot.", ok: "Export and find" });
+    { title: "Find a junction here?", lead: "The junction found at this spot replaces your current work. What will be lost:", ok: "Save and find", skip: "Find without saving" });
 }
 
 let finding = false;
@@ -2189,7 +2303,7 @@ async function onImportFile(ev) {
     save(); renderAll(); mountPane("baseline"); mountPane("proposed"); refreshEditors(); refreshNetworkChrome(); fitMaps(); uiTick(true);
     const n = obj.baseline.junctions.length;
     toast(filled ? "Imported (empty volumes were filled with estimates)." : n > 1 ? `Imported a network of ${n} junctions.` : "Imported.", { kind: "ok", key: "status" });
-  }, { title: "Replace your current work?", text: "Your current work is downloaded as an export file first, then replaced by the imported file.", ok: "Export and import" });
+  }, { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" });
 }
 
 
@@ -2266,6 +2380,9 @@ function wire() {
   $("import-btn").addEventListener("click", () => $("import-file").click());
   $("import-file").addEventListener("change", onImportFile);
   $("export-btn").addEventListener("click", () => onExport());
+  $("fresh-btn").addEventListener("click", onStartFresh);
+  $("fresh-menu-btn").addEventListener("click", onStartFresh);
+  $("empty-pick").addEventListener("click", () => { stopPick(); startPick(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.pick) stopPick(); });
 
   // the docked road panel slides in and out: re-measure the maps (and redraw the sim layers) once their size settles
@@ -2296,17 +2413,7 @@ function wire() {
   });
   $("reset-btn").addEventListener("click", async () => {
     if (!(await confirmDialog({ title: "Clear saved data?", text: "This removes your saved designs from this browser. Export first if you want to keep them.", ok: "Clear" }))) return;
-    try { localStorage.removeItem(STORE_KEY); } catch { /* ignore */ }
-    destroyCores();
-    for (const p of ["baseline", "proposed"]) { if (ws.editors[p] && ws.editors[p].destroy) { try { ws.editors[p].destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
-    state.networks = { baseline: null, proposed: null }; state.activeJ = "J1";
-    if (ws.tools) ws.tools.setNetwork(null, null);
-    state.compare = false; state.split = false; state.pin = null;
-    state.comparison = null; state.active = "baseline"; state.compared = null;
-    $("candidates").hidden = true; $("headline").hidden = true; showNearbyBar(null);
-    applyMode();
-    renderAll(); refreshNetworkChrome();
-    $("pin-info").textContent = "No junction yet.";
+    clearEverything();
     toast("Saved data cleared.", { kind: "ok", key: "status" });
   });
   $("engine").addEventListener("change", (e) => { state.engine = e.target.value; state.comparison = null; renderResults(); save(); });
@@ -2341,6 +2448,8 @@ function wire() {
     mq.addEventListener("change", move);
   }
 }
+
+const freshFlag = () => { try { return localStorage.getItem(FRESH_KEY) === "1"; } catch { return false; } };
 
 async function init() {
   const hadSaved = load();
@@ -2381,6 +2490,10 @@ async function init() {
     refreshNetworkChrome();
     fitMaps();
     uiTick(true);
+  } else if (freshFlag()) {
+    // the user chose Start fresh: stay empty (the empty-map prompt shows) until they pick a spot or paste a link
+    renderAll();
+    for (const m of Object.values(ws.maps)) if (m) m.setView(NEUTRAL_VIEW.centre, NEUTRAL_VIEW.zoom, { animate: false });
   } else {
     renderAll();
     await onBlank(4, { demo: true });

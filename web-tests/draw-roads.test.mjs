@@ -109,14 +109,15 @@ test("medians: an arm with median_m draws an island polygon and no painted doubl
   assert.equal(yellow(b) - yellow(a), 1, "that arm lost its painted centre line");
 });
 
-test("roundabout, slip lane and flyover are drawn", () => {
+test("roundabout, free-left marking and flyover are drawn", () => {
   const rb = fakeCtx(); drawRoads(rb.ctx, buildGeometry(junction({ type: "roundabout" })), tfFor(), { mode: "dark" });
   assert.ok(rb.count("arc") >= 4, "ring + island arcs");
   const fl = junction({ freeLeft: true });
   const gFl = buildGeometry(fl);
   const slip = fakeCtx(); drawRoads(slip.ctx, gFl, tfFor(), { mode: "dark" });
   const base = fakeCtx(); drawRoads(base.ctx, buildGeometry(junction()), tfFor(), { mode: "dark" });
-  assert.ok(slip.count("fill") > base.count("fill"), "slip lane island + give-way teeth add fills");
+  assert.ok(slip.count("fill") > base.count("fill") && slip.count("fillText") > base.count("fillText"), "the free-left arrow and its FREE word are painted (no slip road, no island)");
+  assert.equal(slip.count("fillText") - base.count("fillText"), 1);
   const gDeck = buildGeometry(junction({ flyover: true }));
   assert.equal(hasDecks(gDeck), true); assert.equal(hasDecks(buildGeometry(junction())), false);
   const dk = fakeCtx();

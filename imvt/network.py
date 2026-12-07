@@ -69,6 +69,18 @@ def link_length_m(network: Network, link: Link) -> float:
     return arm_length_m(arm_a) + arm_length_m(arm_b)
 
 
+def link_speed_kmh(network: Network, link: Link) -> float:
+    """Speed limit along a link: the slower of the two arms that meet at its midpoint (``Approach.speed_kmh``)."""
+    arm_a = next(a for a in _scenario(network, link.a.junction).approaches if a.id == link.a.arm)
+    arm_b = next(a for a in _scenario(network, link.b.junction).approaches if a.id == link.b.arm)
+    return min(arm_a.speed_kmh, arm_b.speed_kmh)
+
+
+def link_travel_s(network: Network, link: Link) -> float:
+    """Free-flow travel time along a link at its speed limit, seconds (length / speed)."""
+    return link_length_m(network, link) / (link_speed_kmh(network, link) / 3.6)
+
+
 def link_between(network: Network, ja: str, jb: str) -> tuple[Link, str, str] | None:
     """The first link joining junctions ``ja`` and ``jb``, as ``(link, arm at ja, arm at jb)``."""
     for link in network.links:
