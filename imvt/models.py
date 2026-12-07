@@ -58,7 +58,22 @@ class Approach(BaseModel):
     lanes: int = Field(default=2, ge=0, le=8, description="Inbound (entry) lanes; 0 if exit-only")
     exit_lanes: int = Field(default=2, ge=0, le=8)
     lane_width_m: float = Field(default=3.5, ge=2.5, le=5.0)
-    free_left: bool = Field(default=False, description="Left turn bypasses the signal via a slip lane")
+    free_left: bool = Field(
+        default=False,
+        description="Left turn may go without waiting for the signal (gives way); uses the normal junction corner",
+    )
+    kerb_lane_left_only: bool = Field(
+        default=False, description="Kerbside entry lane is reserved for left turns (keeps a free left clear)"
+    )
+    speed_kmh: float = Field(default=40, ge=10, le=120, description="Speed limit on this road")
+    parallel_group: str | None = Field(
+        default=None,
+        max_length=16,
+        description=(
+            "Roads sharing a group are parallel destinations (split carriageways, service roads, parallel roads): "
+            "turning traffic is shared among them. Chosen by the user; never changed by angle."
+        ),
+    )
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
     length_m: float = Field(default=120, ge=40, le=400, description="Drawn/simulated arm length")
