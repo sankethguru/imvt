@@ -61,7 +61,7 @@ def open_app(browser, base_url, **ctx):
     pg.on("pageerror", lambda e: pg.errors.append(str(e)))
     pg.route("**/tile.openstreetmap.org/**", lambda r: r.abort())
     pg.route("**/*arcgisonline*/**", lambda r: r.abort())
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     pg.wait_for_selector("#map .imvt-sim-canvas", state="attached", timeout=15000)

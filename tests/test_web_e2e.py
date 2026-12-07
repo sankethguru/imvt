@@ -135,7 +135,7 @@ def page(browser, base_url):
     pg.errors = []
     pg.on("pageerror", lambda e: pg.errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -478,7 +478,7 @@ def test_results_tabs_render(page):
 
 
 def test_find_junction_offers_candidates(page):
-    tpl = page.request.get(page.url + "api/template?arms=3").json()
+    tpl = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     tpl["junction_name"] = "Nearest junction"
     tpl["lat"], tpl["lon"] = 12.9341, 77.6101
     cands = [
@@ -508,7 +508,7 @@ def test_find_junction_offers_candidates(page):
 
 
 def test_find_junction_without_candidates_endpoint(page):
-    tpl = page.request.get(page.url + "api/template?arms=4").json()
+    tpl = page.request.get(page.url.split("?")[0] + "api/template?arms=4").json()
     page.route("**/api/junction?*", lambda r: r.fulfill(json=tpl))
     page.route("**/api/junctions?*", lambda r: r.fulfill(status=404, json={"detail": "nope"}))
     page.fill("#locate-input", "12.93, 77.61")
@@ -557,7 +557,7 @@ def test_mobile_layout(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -587,7 +587,7 @@ def test_mobile_results_tabs(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -605,7 +605,7 @@ def test_mobile_results_tabs(browser, base_url):
 
 def test_real_template_endpoint_estimated_volumes_animate(page):
     new_blank(page, 3)
-    server = page.request.get(page.url + "api/template?arms=3").json()
+    server = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     got = page.evaluate("window.__imvt.state.scenarios.baseline.movements")
     assert [m["volume_vph"] for m in got] == [m["volume_vph"] for m in server["movements"]]  # nothing filled in client-side
     assert all(m["volume_source"] == "estimated" and m["volume_vph"] > 0 for m in got)
@@ -663,7 +663,7 @@ def test_mobile_road_sheet_and_fab(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -749,7 +749,7 @@ def test_new_menu_blank_replaces_and_fits(page):
 
 
 def test_pick_on_map_runs_find_at_click(page):
-    tpl = page.request.get(page.url + "api/template?arms=3").json()
+    tpl = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     seen = []
 
     def junction(route):
@@ -774,7 +774,7 @@ def test_pick_on_map_runs_find_at_click(page):
 
 
 def test_go_parses_coordinates_and_loads(page):
-    tpl = page.request.get(page.url + "api/template?arms=3").json()
+    tpl = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     seen = []
 
     def junction(route):
@@ -808,7 +808,7 @@ def test_toast_map_server_unavailable(page):
 
 
 def test_toast_no_junction_with_fallback(page):
-    fallback = page.request.get(page.url + "api/template?arms=3").json()
+    fallback = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     page.route("**/api/junction?*", lambda r: r.fulfill(status=404, json={"detail": "No clear junction here.", "code": "no_junction", "fallback": fallback}))
     page.route("**/api/junctions?*", lambda r: r.fulfill(status=404, json={"detail": "none"}))
     page.fill("#locate-input", "12.93, 77.61")
@@ -858,7 +858,7 @@ def test_v05_screenshots(browser, base_url):
         errors = []
         pg.on("pageerror", lambda e, errs=errors: errs.append(str(e)))
         block_tiles(pg)
-        pg.goto(base_url + "/")
+        pg.goto(base_url + "/?nodemo=1")
         pg.evaluate("localStorage.clear()")
         pg.reload()
         wait_sim(pg)
@@ -924,7 +924,7 @@ def test_whatsnew_toast_once_for_a_new_version(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear(); localStorage.setItem('imvt.whatsnew.seen', '0.0.1')")
     pg.reload()
     pg.wait_for_selector("#whatsnew-chip.has-new")
@@ -951,7 +951,7 @@ def test_whatsnew_on_phone_via_more_menu(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -1208,7 +1208,7 @@ def test_network_import_nearby_with_osm_fixture(page, monkeypatch):
 
 def test_network_nearby_mocked_response(page):
     """A response in the API's shape (junctions[0] = the loaded one, links by index) is merged without the real endpoint."""
-    tpl = page.request.get(page.url + "api/template?arms=4").json()
+    tpl = page.request.get(page.url.split("?")[0] + "api/template?arms=4").json()
     s = page.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario")
     east = {**tpl, "lat": s["lat"], "lon": s["lon"] + 260 / (111320 * 0.9747)}
     resp = {"junctions": [s, east], "links": [{"a": {"index": 0, "arm": "E"}, "b": {"index": 1, "arm": "W"}, "length_m": 260}]}
@@ -1253,7 +1253,7 @@ def test_network_mobile(browser, base_url):
     pg.errors = []
     pg.on("pageerror", lambda e: pg.errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -1273,7 +1273,7 @@ def test_network_mobile(browser, base_url):
 
 def legacy_parallel_file(pg, tmp_path, name="legacy.json", s2_bearing=188.0, grouped=False):
     """An old-style export (no parallel_group anywhere): the 4-arm template plus an exit-only road S2 beside S."""
-    sc = pg.request.get(pg.url.split("#")[0] + "api/template?arms=4").json()
+    sc = pg.request.get(pg.url.split("#")[0].split("?")[0] + "api/template?arms=4").json()
     s2 = dict(next(a for a in sc["approaches"] if a["id"] == "S"))
     s2.update({"id": "S2", "name": "Service lane", "bearing_deg": s2_bearing, "lanes": 0, "exit_lanes": 2, "exit_only": True})
     sc["approaches"].append(s2)
@@ -1366,7 +1366,7 @@ def test_start_fresh_in_the_phone_menu(browser, base_url):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -1409,7 +1409,7 @@ def test_legacy_import_migrates_once_and_never_again(page, tmp_path):
 
 def test_legacy_single_scenario_without_groups_gets_explicit_mode(page, tmp_path):
     """A plain old junction has nothing parallel: it is still switched to explicit grouping, so rotating never regroups."""
-    sc = page.request.get(page.url + "api/template?arms=3").json()
+    sc = page.request.get(page.url.split("?")[0] + "api/template?arms=3").json()
     for a in sc["approaches"]:
         a["parallel_group"] = None
     path = tmp_path / "plain.json"
@@ -1482,7 +1482,7 @@ def test_mobile_split_in_the_bottom_sheet(browser, base_url, tmp_path):
     errors = []
     pg.on("pageerror", lambda e: errors.append(str(e)))
     block_tiles(pg)
-    pg.goto(base_url + "/")
+    pg.goto(base_url + "/?nodemo=1")
     pg.evaluate("localStorage.clear()")
     pg.reload()
     wait_sim(pg)
@@ -1568,3 +1568,146 @@ def test_legacy_twelve_degree_rule_on_import(page, tmp_path, offset, grouped):
     select_road(page, "S2")
     assert page.locator("#road-split").is_visible() is grouped
     assert page.errors == []
+
+
+# ---------------------------------------------------------------- v0.9.1: bundled demo network on first visit
+
+
+def demo_page(browser, base_url, viewport=None):
+    """A page that opens the app the way a first-time visitor does: no ?nodemo=1, empty storage (a fresh context)."""
+    pg = browser.new_page(viewport=viewport or {"width": 1280, "height": 900})
+    pg.errors = []
+    pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+    block_tiles(pg)
+    pg.goto(base_url + "/")
+    pg.wait_for_function("window.__imvt && window.__imvt.state.networks.baseline && window.__imvt.ws.cores.baseline", timeout=15000)
+    return pg
+
+
+def net_shape(pg):
+    return pg.evaluate("(() => { const n = window.__imvt.state.networks.baseline; return [n.junctions.length, n.links.length]; })()")
+
+
+def test_first_visit_loads_demo_network_and_plays(browser, base_url):
+    pg = demo_page(browser, base_url)
+    try:
+        assert net_shape(pg) == [4, 3]
+        assert pg.evaluate("window.__imvt.ws.cores.baseline.kind") == "net"
+        pg.wait_for_function("window.__imvt.ws.cores.baseline.playing === true", timeout=5000)
+        assert pg.get_attribute("#play-btn", "aria-label") == "Pause simulation"
+        t0 = pg.evaluate("window.__imvt.ws.cores.baseline.stats().simTime")
+        pg.wait_for_timeout(1500)
+        assert pg.evaluate("window.__imvt.ws.cores.baseline.stats().simTime") > t0  # the clock advances by itself
+        assert canvas_changes(pg, "#map .imvt-sim-canvas")  # vehicles move
+        assert pg.evaluate("window.__imvt.ws.cores.baseline.stats().inNetwork") > 0
+        assert "Demo network" in toast_text(pg)
+        # the map is fitted to all four junctions
+        inside = pg.evaluate(
+            "(() => { const I = window.__imvt, b = I.ws.maps.baseline.getBounds();"
+            " return I.state.networks.baseline.junctions.every((j) => b.contains([j.scenario.lat, j.scenario.lon])); })()"
+        )
+        assert inside
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_load_demo_data_button_restores_the_demo(browser, base_url):
+    pg = demo_page(browser, base_url)
+    try:
+        pg.wait_for_function("window.__imvt.ws.cores.baseline.playing === true", timeout=5000)
+        new_blank(pg, 3)  # edit: replace the demo with one blank 3-arm junction
+        assert net_shape(pg) == [1, 0]
+        pg.click("#demo-btn")
+        pg.wait_for_selector("#fresh-dlg[open]")
+        assert pg.inner_text("#fresh-title") == "Load demo data?"
+        pg.click("#fresh-nosave")
+        pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 4", timeout=8000)
+        assert net_shape(pg) == [4, 3]
+        pg.wait_for_function("window.__imvt.ws.cores.baseline.playing === true", timeout=5000)
+        assert "Demo network" in toast_text(pg)
+        # cancelling the dialog keeps the current work
+        new_blank(pg, 3)
+        pg.click("#demo-btn")
+        pg.wait_for_selector("#fresh-dlg[open]")
+        pg.keyboard.press("Escape")
+        pg.wait_for_selector("#fresh-dlg[open]", state="detached")
+        assert net_shape(pg) == [1, 0]
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_saved_work_is_not_replaced_by_the_demo(browser, base_url):
+    pg = demo_page(browser, base_url)
+    try:
+        new_blank(pg, 3)
+        pg.wait_for_function("localStorage.getItem('imvt.state.v1') !== null || Object.keys(localStorage).length > 0")
+        pg.reload()
+        wait_sim(pg)
+        assert net_shape(pg) == [1, 0] and n_arms(pg) == 3
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_start_fresh_flag_still_means_an_empty_map(browser, base_url):
+    pg = demo_page(browser, base_url)
+    try:
+        pg.click("#fresh-btn")
+        pg.wait_for_selector("#fresh-dlg[open]")
+        pg.click("#fresh-nosave")
+        pg.wait_for_function("window.__imvt.ws.cores.baseline === null")
+        pg.reload()
+        pg.wait_for_function("window.__imvt !== undefined")
+        pg.wait_for_selector("#empty-hint:not([hidden])")
+        assert pg.evaluate("window.__imvt.state.networks.baseline") is None
+        assert pg.evaluate("window.__imvt.ws.cores.baseline") is None
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_demo_fetch_failure_falls_back_to_the_blank_junction(browser, base_url):
+    pg = browser.new_page(viewport={"width": 1280, "height": 900})
+    pg.errors = []
+    pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+    block_tiles(pg)
+    pg.route("**/static/demo/demo-network.json", lambda r: r.fulfill(status=404, body="nope"))
+    try:
+        pg.goto(base_url + "/")
+        wait_sim(pg)
+        assert n_arms(pg) == 4 and net_shape(pg) == [1, 0]
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_footer_credit_and_github_link(browser, base_url):
+    pg = demo_page(browser, base_url)
+    try:
+        foot = pg.inner_text(".app-footer")
+        assert "Built by Sanketh & Claude" in foot and "OpenStreetMap" in foot
+        link = pg.locator('.app-footer a[href="https://github.com/sankethguru/imvt"]')
+        assert link.inner_text() == "GitHub"
+        assert link.get_attribute("target") == "_blank" and "noopener" in link.get_attribute("rel")
+        assert pg.evaluate("document.querySelector('.app-footer').getBoundingClientRect().height") < 60  # one tidy line on desktop
+        assert pg.errors == []
+    finally:
+        pg.close()
+
+
+def test_mobile_demo_in_more_menu_and_footer_wraps(browser, base_url):
+    pg = demo_page(browser, base_url, viewport={"width": 390, "height": 844})
+    try:
+        assert not pg.locator("#demo-btn").is_visible()
+        pg.click("#more-btn")
+        assert pg.locator("#demo-menu-btn").is_visible()
+        pg.click("#demo-menu-btn")
+        pg.wait_for_selector("#fresh-dlg[open]")
+        assert pg.inner_text("#fresh-title") == "Load demo data?"
+        pg.keyboard.press("Escape")
+        assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert pg.errors == []
+    finally:
+        pg.close()

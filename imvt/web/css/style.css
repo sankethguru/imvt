@@ -440,7 +440,11 @@ details.is-stale > summary .ttl::after { content: " \00b7  out of date"; color: 
 .imvt-sim-canvas { z-index: 420; }
 details.how { margin-top: 12px; }
 .pin-info { margin: 10px 2px 0; font-size: .82rem; }
-.app-footer { padding-top: .2rem; }
+.app-footer { padding-top: .2rem; align-items: baseline; }
+.app-footer .foot-meta { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+.app-footer .foot-meta a { color: inherit; text-decoration: underline; }
+.app-footer .foot-meta a:hover { color: var(--text); }
+@media (max-width: 700px) { .app-footer { flex-direction: column; gap: .35rem; } }
 
 /* ---- confirm dialog ---- */
 .dlg { border: 0; border-radius: 14px; padding: 20px 22px; width: min(420px, calc(100vw - 32px)); background: var(--panel); color: var(--text); box-shadow: 0 20px 60px rgba(10, 30, 40, .4); }
@@ -452,7 +456,7 @@ details.how { margin-top: 12px; }
 
 /* Start fresh: a top-bar button on wide screens, an item in the More menu on phones */
 .fresh-menu-item { display: none; }
-.fresh-btn svg { flex: none; }
+.fresh-btn svg, .demo-btn svg { flex: none; }
 .fresh-summary { font-weight: 600; color: var(--text); }
 .fresh-dlg { width: min(520px, calc(100vw - 32px)); }
 .fresh-dlg .dlg-actions { flex-wrap: wrap; }
@@ -478,7 +482,7 @@ details.how { margin-top: 12px; }
   .searchbar .go { padding: 0 16px; }
   .app-header > .menu-host { grid-area: new; }
   .header-actions { grid-area: more; margin: 0; }
-  .fresh-btn { display: none; }
+  .fresh-btn, .demo-btn { display: none; }
   .fresh-menu-item { display: block; }
   .header-actions > .engine-wrap { display: none; }
   .hbtn { height: 36px; border-radius: 9px; font-size: 13px; padding: 0 12px; }

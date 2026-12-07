@@ -2274,7 +2274,16 @@ async function onImportFile(ev) {
     toast(`Import failed: ${e.message}`, { kind: "error", key: "status" });
     return;
   }
-  await startOver(() => {
+  await installNetworks(obj, { dialog: { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" } });
+}
+
+/**
+ * Install a normalised { baseline, proposed } pair as the current work (shared by file import and the demo network).
+ * `confirm`: ask first (startOver: offers to save current work); false when there is nothing to lose (first load).
+ * `toastText`: replaces the default success toast. `play`: start the simulation afterwards.
+ */
+async function installNetworks(obj, { confirm = true, dialog = {}, toastText = null, play = false } = {}) {
+  const run = () => {
     state.networks = { baseline: obj.baseline, proposed: obj.proposed };
     state.comparison = null; state.stale = false; state.compared = null;
     state.compare = !!obj.proposed; state.split = false;  // both designs in the file: open in compare mode
@@ -2301,9 +2310,47 @@ async function onImportFile(ev) {
     if (ws.cores.proposed) ws.cores.proposed.flush();
     applyMode();
     save(); renderAll(); mountPane("baseline"); mountPane("proposed"); refreshEditors(); refreshNetworkChrome(); fitMaps(); uiTick(true);
+    if (play) startPlaying();
     const n = obj.baseline.junctions.length;
-    toast(filled ? "Imported (empty volumes were filled with estimates)." : n > 1 ? `Imported a network of ${n} junctions.` : "Imported.", { kind: "ok", key: "status" });
-  }, { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" });
+    toast(toastText || (filled ? "Imported (empty volumes were filled with estimates)." : n > 1 ? `Imported a network of ${n} junctions.` : "Imported."), { kind: "ok", key: "status" });
+  };
+  if (!confirm) { run(); return true; }
+  return startOver(run, dialog);
+}
+
+/** Start the simulation if it is paused (a fresh core already plays itself, but a kept core may be paused). Honours reduced motion. */
+function startPlaying() {
+  const reduced = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const c = anyCore();
+  if (c && !c.playing && !reduced) c.play();
+  syncBar();
+}
+
+/* ---------- bundled demo network ---------- */
+const DEMO_URL = "/static/demo/demo-network.json";
+const DEMO_TOAST = "Demo network \u2014 press Load demo data to reset it, or Start fresh to build your own.";
+/** Fetch the bundled demo and run it through the normal import normaliser. Throws if unavailable. */
+async function fetchDemo() {
+  const r = await fetch(DEMO_URL, { cache: "no-cache" });
+  if (!r.ok) throw new Error(`demo network HTTP ${r.status}`);
+  return NE.normalizeNetworkImport(await r.json());
+}
+/** First visit (no saved work, no Start fresh flag): install the demo and play it; fall back to the blank demo junction. */
+async function loadDemoFirstVisit() {
+  let obj;
+  try { obj = await fetchDemo(); } catch { obj = null; }
+  if (!obj) { await onBlank(4, { demo: true }); return; }
+  await installNetworks(obj, { confirm: false, play: true, toastText: DEMO_TOAST });
+}
+// TEMP demo button — remove when the app matures
+async function onLoadDemo() {
+  stopPick(); closeMenus();
+  let obj;
+  try { obj = await fetchDemo(); } catch (e) { toast(`Could not load the demo network: ${e.message}`, { kind: "error", key: "status" }); return; }
+  await installNetworks(obj, {
+    play: true, toastText: DEMO_TOAST,
+    dialog: { title: "Load demo data?", lead: "The demo network replaces your current work. What will be lost:", ok: "Save and load demo", skip: "Load demo without saving" },
+  });
 }
 
 
@@ -2382,6 +2429,9 @@ function wire() {
   $("export-btn").addEventListener("click", () => onExport());
   $("fresh-btn").addEventListener("click", onStartFresh);
   $("fresh-menu-btn").addEventListener("click", onStartFresh);
+  // TEMP demo button — remove when the app matures
+  $("demo-btn").addEventListener("click", onLoadDemo);
+  $("demo-menu-btn").addEventListener("click", onLoadDemo);
   $("empty-pick").addEventListener("click", () => { stopPick(); startPick(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.pick) stopPick(); });
 
@@ -2496,7 +2546,9 @@ async function init() {
     for (const m of Object.values(ws.maps)) if (m) m.setView(NEUTRAL_VIEW.centre, NEUTRAL_VIEW.zoom, { animate: false });
   } else {
     renderAll();
-    await onBlank(4, { demo: true });
+    // ?nodemo=1 keeps the old start (one blank 4-arm junction); the e2e tests use it
+    if (new URLSearchParams(location.search).has("nodemo")) await onBlank(4, { demo: true });
+    else await loadDemoFirstVisit();
   }
   window.__imvt = { state, ws, toast, NE, setActiveJunction, doConnect, addJunctionAt, importNearby }; // handy for debugging and the e2e tests
 }

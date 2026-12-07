@@ -11,3 +11,5 @@ install.sh
 *.md
 !README.md
 !imvt/web/CHANGELOG.md
+# The bundled demo network (imvt/web/demo/demo-network.json) is not matched by any pattern above, so it is deployed.
+!imvt/web/demo/demo-network.json

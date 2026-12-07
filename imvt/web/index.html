@@ -41,6 +41,8 @@
       <input type="file" id="import-file" accept="application/json,.json" hidden aria-label="Import scenario JSON file">
     </div>
     <button type="button" id="fresh-btn" class="hbtn fresh-btn" title="Clear everything and start from an empty map"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 2.3l4.5 4.5-6.4 6.4H3.6L2.2 11.8a1.2 1.2 0 010-1.7zM5.5 6l4.5 4.5M7.3 13.2h6.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Start fresh</span></button>
+    <!-- TEMP demo button — remove when the app matures -->
+    <button type="button" id="demo-btn" class="hbtn demo-btn" title="Replace the map with the bundled demo network"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.8v10.4L13 8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><span>Load demo data</span></button>
     <div class="header-actions">
       <div id="engine-wrap" class="engine-wrap">
         <label for="engine" class="inline-label">Engine</label>
@@ -56,6 +58,8 @@
           <button type="button" role="menuitem" id="whatsnew-menu-btn" class="wn-menu-item" aria-haspopup="dialog" hidden></button>
           <button type="button" role="menuitem" id="export-btn">Export JSON</button>
           <button type="button" role="menuitem" id="fresh-menu-btn" class="fresh-menu-item">Start fresh&hellip;</button>
+          <!-- TEMP demo button — remove when the app matures -->
+          <button type="button" role="menuitem" id="demo-menu-btn" class="fresh-menu-item">Load demo data&hellip;</button>
           <button type="button" role="menuitem" id="reset-btn" class="danger">Clear saved data</button>
         </div>
       </div>
@@ -245,8 +249,8 @@
   </dialog>
 
   <footer class="app-footer">
-    <span>Map data &copy; OpenStreetMap contributors. Planning-level estimates only.</span>
-    <span id="version"></span>
+    <span class="foot-note">Map data &copy; OpenStreetMap contributors. Planning-level estimates only.</span>
+    <span class="foot-meta"><span>Built by Sanketh &amp; Claude</span><a href="https://github.com/sankethguru/imvt" target="_blank" rel="noopener">GitHub</a><span id="version"></span></span>
   </footer>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>

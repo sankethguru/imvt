@@ -7,6 +7,14 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-07
+
+### Added
+- **Demo network on first visit**: a four-junction network loads by itself the first time you open IMVT and starts
+  playing. Saved work still wins, and Start fresh still gives an empty map.
+- **Load demo data** button in the top bar (in the More menu on phones). It asks whether to save your current work first.
+- Footer credit ("Built by Sanketh & Claude") and a link to the project on GitHub.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

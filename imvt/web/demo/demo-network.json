@@ -1,0 +1,1087 @@
+{
+  "version": 2,
+  "baseline": {
+    "name": "Baseline",
+    "junctions": [
+      {
+        "id": "J1",
+        "scenario": {
+          "name": "Baseline",
+          "junction_name": "Demo junction 1",
+          "lat": 12.9753418,
+          "lon": 77.6144069,
+          "approaches": [
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 197.5,
+              "lanes": 2,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": true,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 102,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [],
+              "parallel_group": "P1"
+            },
+            {
+              "id": "W",
+              "name": "",
+              "bearing_deg": 288.89,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "exit_only": false,
+              "median_m": 3,
+              "length_m": 400,
+              "attach_offset_m": [
+                -1.34,
+                -4.12
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 17.63,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 41.15,
+              "shape": [],
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none"
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "S",
+              "turn": "left",
+              "volume_vph": 202.5,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "counted",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "through",
+              "volume_vph": 202.5,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "counted",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "right",
+              "volume_vph": 0,
+              "allowed": false,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "left",
+              "volume_vph": 1000,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "counted",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "through",
+              "volume_vph": 0,
+              "allowed": false,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "right",
+              "volume_vph": 1000,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "counted",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated"
+            },
+            {
+              "from_approach": "N",
+              "turn": "right",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated"
+            }
+          ],
+          "control": {
+            "type": "signal",
+            "phases": [
+              {
+                "name": "S approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "S",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "S",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "W",
+                    "turn": "left"
+                  }
+                ]
+              },
+              {
+                "name": "W approach",
+                "green_s": 65,
+                "movements": [
+                  {
+                    "from_approach": "W",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "W",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "N approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "N",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "right"
+                  }
+                ]
+              }
+            ],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": true,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.3261,
+            "car": 0.3261,
+            "auto": 0.1087,
+            "bus": 0.0435,
+            "truck": 0.0326,
+            "bicycle": 0.0326,
+            "taxi": 0.1304
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1.0,
+            "bus": 2.2,
+            "truck": 2.2,
+            "bicycle": 0.4
+          },
+          "analysis_period_h": 0.25,
+          "lane_discipline": 0.5
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J2",
+        "scenario": {
+          "name": "Baseline",
+          "junction_name": "Demo junction 2",
+          "lat": 12.976387,
+          "lon": 77.61471,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 17.31,
+              "lanes": 2,
+              "exit_lanes": 2,
+              "lane_width_m": 3.5,
+              "free_left": true,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 400,
+              "attach_offset_m": [
+                -2.38,
+                -6.98
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  59.6,
+                  191.9
+                ],
+                [
+                  76.2,
+                  240.5
+                ],
+                [
+                  90.29,
+                  286.69
+                ]
+              ],
+              "parallel_group": "P1"
+            },
+            {
+              "id": "E",
+              "name": "",
+              "bearing_deg": 108.96,
+              "lanes": 2,
+              "exit_lanes": 2,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 400,
+              "attach_offset_m": [
+                -1.88,
+                -4.57
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 196.73,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 49.9,
+              "shape": [],
+              "attach_offset_m": [
+                2.67,
+                -0.51
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none"
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "left",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "right",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "left",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "right",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "through",
+              "volume_vph": 901.9,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated"
+            },
+            {
+              "from_approach": "S",
+              "turn": "right",
+              "volume_vph": 300.6,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated"
+            }
+          ],
+          "control": {
+            "type": "signal",
+            "phases": [
+              {
+                "name": "N approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "N",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "E approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "E",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "E",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "E",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "S approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "S",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "S",
+                    "turn": "right"
+                  }
+                ]
+              }
+            ],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": true,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.55,
+            "car": 0.21,
+            "taxi": 0.04,
+            "auto": 0.1,
+            "bus": 0.04,
+            "truck": 0.03,
+            "bicycle": 0.03
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 2.2,
+            "bicycle": 0.4
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0.5
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J3",
+        "scenario": {
+          "name": "Baseline",
+          "junction_name": "Demo junction 3",
+          "lat": 12.973739,
+          "lon": 77.613895,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 17.2,
+              "lanes": 3,
+              "exit_lanes": 2,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": "P1",
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 50,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "E",
+              "name": "",
+              "bearing_deg": 103.28,
+              "lanes": 2,
+              "exit_lanes": 4,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 400,
+              "attach_offset_m": [
+                0.32,
+                -3.21
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "W",
+              "name": "",
+              "bearing_deg": 283.7,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 297,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "left",
+              "volume_vph": 770,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "right",
+              "volume_vph": 770,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "through",
+              "volume_vph": 675,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "right",
+              "volume_vph": 225,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "left",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "signal",
+            "phases": [
+              {
+                "name": "N approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "N",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "E approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "E",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "E",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "W approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "W",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "W",
+                    "turn": "through"
+                  }
+                ]
+              }
+            ],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.55,
+            "car": 0.21,
+            "taxi": 0.04,
+            "auto": 0.1,
+            "bus": 0.04,
+            "truck": 0.03,
+            "bicycle": 0.03
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 2.2,
+            "bicycle": 0.4
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0.5
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J4",
+        "scenario": {
+          "name": "Baseline",
+          "junction_name": "Demo junction 4",
+          "lat": 12.975121,
+          "lon": 77.607991,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 19.8,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": "P1",
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 214.34,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "E",
+              "name": "",
+              "bearing_deg": 103.33,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 336.98,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 197.09,
+              "lanes": 0,
+              "exit_lanes": 2,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": null,
+              "exit_only": true,
+              "median_m": 0,
+              "length_m": 347.49,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            },
+            {
+              "id": "W",
+              "name": "",
+              "bearing_deg": 284.22,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 40,
+              "parallel_group": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 400,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": []
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "left",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "right",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "left",
+              "volume_vph": 289,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "through",
+              "volume_vph": 867,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "right",
+              "volume_vph": 289,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "left",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "through",
+              "volume_vph": 540,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "right",
+              "volume_vph": 180,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "signal",
+            "phases": [
+              {
+                "name": "N approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "N",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "N",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "E approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "E",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "E",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "E",
+                    "turn": "right"
+                  }
+                ]
+              },
+              {
+                "name": "W approach",
+                "green_s": 30,
+                "movements": [
+                  {
+                    "from_approach": "W",
+                    "turn": "left"
+                  },
+                  {
+                    "from_approach": "W",
+                    "turn": "through"
+                  },
+                  {
+                    "from_approach": "W",
+                    "turn": "right"
+                  }
+                ]
+              }
+            ],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.55,
+            "car": 0.21,
+            "taxi": 0.04,
+            "auto": 0.1,
+            "bus": 0.04,
+            "truck": 0.03,
+            "bicycle": 0.03
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 2.2,
+            "bicycle": 0.4
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0.5
+        },
+        "offset_s": 0
+      }
+    ],
+    "links": [
+      {
+        "id": "L1",
+        "a": {
+          "junction": "J1",
+          "arm": "N"
+        },
+        "b": {
+          "junction": "J2",
+          "arm": "S"
+        }
+      },
+      {
+        "id": "L2",
+        "a": {
+          "junction": "J3",
+          "arm": "N"
+        },
+        "b": {
+          "junction": "J1",
+          "arm": "S"
+        }
+      },
+      {
+        "id": "L3",
+        "a": {
+          "junction": "J3",
+          "arm": "W"
+        },
+        "b": {
+          "junction": "J4",
+          "arm": "E"
+        }
+      }
+    ],
+    "inflows": {
+      "J1:W": 2000,
+      "J2:N": 900,
+      "J2:E": 900,
+      "J3:E": 900,
+      "J4:N": 900,
+      "J4:W": 900
+    },
+    "turns": {
+      "J1:S": {
+        "left": 50,
+        "through": 50,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J1:W": {
+        "left": 50,
+        "through": 0,
+        "right": 50,
+        "u_turn": 0
+      },
+      "J2:N": {
+        "left": 20,
+        "through": 60,
+        "right": 20,
+        "u_turn": 0
+      },
+      "J2:E": {
+        "left": 20,
+        "through": 60,
+        "right": 20,
+        "u_turn": 0
+      },
+      "J1:N": {
+        "left": 0,
+        "through": 75,
+        "right": 25,
+        "u_turn": 0
+      },
+      "J2:S": {
+        "left": 0,
+        "through": 75,
+        "right": 25,
+        "u_turn": 0
+      },
+      "J3:N": {
+        "left": 50,
+        "through": 0,
+        "right": 50,
+        "u_turn": 0
+      },
+      "J3:E": {
+        "left": 0,
+        "through": 75,
+        "right": 25,
+        "u_turn": 0
+      },
+      "J3:W": {
+        "left": 25,
+        "through": 75,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J4:N": {
+        "left": 20,
+        "through": 60,
+        "right": 20,
+        "u_turn": 0
+      },
+      "J4:E": {
+        "left": 20,
+        "through": 60,
+        "right": 20,
+        "u_turn": 0
+      },
+      "J4:W": {
+        "left": 20,
+        "through": 60,
+        "right": 20,
+        "u_turn": 0
+      }
+    },
+    "green_wave": {
+      "enabled": false,
+      "route": [],
+      "speed_kmh": 30,
+      "direction": "both"
+    }
+  },
+  "proposed": null
+}
