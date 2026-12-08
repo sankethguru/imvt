@@ -51,6 +51,28 @@ DEFAULT_VEHICLE_MIX: dict[str, float] = {
 }
 
 
+class BusLane(BaseModel):
+    """A bus-only kerbside entry lane on one road (v0.10). Buses only; signals are the same for everyone."""
+
+    start_m: float | None = Field(
+        default=None, ge=0, le=400,
+        description="Distance from the junction where the bus lane begins (upstream end). None = the whole road.",
+    )
+    end_m: float = Field(
+        default=30, ge=0, le=200,
+        description="Setback: the bus lane stops this far before the junction so left-turners can move across",
+    )
+    compliance: float = Field(
+        default=0.7, ge=0, le=1, description="Share of non-bus vehicles that keep out of the bus lane (0..1)"
+    )
+
+    @model_validator(mode="after")
+    def _check_stretch(self) -> BusLane:
+        if self.start_m is not None and self.start_m < self.end_m + 10:
+            raise ValueError("bus lane must be at least 10 m long (start_m >= end_m + 10)")
+        return self
+
+
 class Approach(BaseModel):
     id: str = Field(min_length=1, max_length=16, description="Short unique id, e.g. 'N', 'SE', 'E2'")
     name: str = ""
@@ -73,6 +95,9 @@ class Approach(BaseModel):
             "Roads sharing a group are parallel destinations (split carriageways, service roads, parallel roads): "
             "turning traffic is shared among them. Chosen by the user; never changed by angle."
         ),
+    )
+    bus_lane: BusLane | None = Field(
+        default=None, description="Bus-only kerbside entry lane (v0.10); needs at least 2 entry lanes"
     )
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
@@ -97,6 +122,12 @@ class Approach(BaseModel):
         if self.grade_sep == "none" and self.flyover:
             self.grade_sep = "flyover"
         self.flyover = self.grade_sep != "none"
+        return self
+
+    @model_validator(mode="after")
+    def _check_bus_lane(self) -> Approach:
+        if self.bus_lane is not None and self.lanes < 2:
+            raise ValueError(f"road {self.id}: a bus lane needs at least 2 entry lanes (one stays for other traffic)")
         return self
     shape: list[tuple[float, float]] = Field(
         default_factory=list,
@@ -305,6 +336,8 @@ class Results(BaseModel):
     signal_timing: SignalTiming | None = None
     warnings: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list, description="Plain-language effects of built objects")
+    bus_delay_s: float | None = Field(default=None, description="Average delay per bus (v0.10); None = no buses")
+    other_delay_s: float | None = Field(default=None, description="Average delay per non-bus vehicle (v0.10)")
 
 
 class Comparison(BaseModel):
@@ -441,6 +474,8 @@ class NetworkResults(BaseModel):
     offsets_s: dict[str, float] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    bus_delay_s: float | None = None
+    other_delay_s: float | None = None
 
 
 class NetworkComparison(BaseModel):

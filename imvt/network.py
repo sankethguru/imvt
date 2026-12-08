@@ -425,6 +425,15 @@ def _assemble(
     vols = {jid: sum(m.volume_vph for m in r.movements) for jid, r in results.items()}
     total_v = sum(vols.values())
     avg = sum(vols[j] * r.avg_delay_s for j, r in results.items()) / total_v if total_v > 0 else 0.0
+    bus_w = {j.id: vols[j.id] * analytic.bus_mix(j.scenario)[0] for j in network.junctions if j.id in vols}
+    bus_tot = sum(w for jid, w in bus_w.items() if results[jid].bus_delay_s is not None)
+    bus_avg = other_avg = None
+    if bus_tot > 0:
+        bus_avg = sum(w * (results[j].bus_delay_s or 0.0) for j, w in bus_w.items()) / bus_tot
+        oth_w = {j: vols[j] - w for j, w in bus_w.items()}
+        oth_tot = sum(w for j, w in oth_w.items() if results[j].other_delay_s is not None)
+        if oth_tot > 0:
+            other_avg = sum(w * (results[j].other_delay_s or 0.0) for j, w in oth_w.items()) / oth_tot
     any_signal = any(j.scenario.control.type == "signal" for j in network.junctions)
     table = analytic.LOS_SIGNAL if any_signal else analytic.LOS_UNSIG
     worst = max((r.worst_v_c for r in results.values()), default=0.0)
@@ -441,6 +450,8 @@ def _assemble(
         offsets_s={j.id: j.offset_s for j in network.junctions},
         warnings=warnings,
         notes=notes,
+        bus_delay_s=analytic._finite(bus_avg, analytic.DELAY_CAP_S) if bus_avg is not None else None,
+        other_delay_s=analytic._finite(other_avg, analytic.DELAY_CAP_S) if other_avg is not None else None,
     )
 
 

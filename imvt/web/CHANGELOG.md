@@ -7,6 +7,26 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-08
+
+### Added
+- **Signal plan editor**: a **Map | Signal plan** switch in the junction bar. A grid shows every road's left, straight
+  and right turns against the phases; click a cell to make it green or red. Amber and all-red run automatically between
+  phases. Each road's signal head shows arrow lamps for the selected phase, and you can click a lamp too. Add, copy,
+  move or delete phases, set green times, start from a preset (one road at a time, opposite roads together, leading
+  right turn), and see the whole cycle as a bar. The animation, the numbers and SUMO all run the same plan.
+- **Conflict warnings** in the signal plan: turns whose paths cross, or that feed the same exit road, while both are
+  green are outlined in orange and explained. The plan still runs; the numbers list the same warnings.
+- **Bus lanes**: a kerbside, buses-only lane on any road with two or more entry lanes, painted red with BUS ONLY
+  markings. Run it along the whole road or part of it (drag the handles or type the distances); it stops before the
+  junction so left-turning traffic can move across. An **Obeyed by other traffic** slider sets how many other vehicles
+  keep out. Works in the animation, the numbers and SUMO. Signals stay the same for everyone.
+- **Bus vs other-traffic delay**: when a road has a bus lane, the metric strip and the numbers show average delay for
+  buses and for other traffic separately.
+
+### Changed
+- The phase checkboxes in the advanced table editor are replaced by a summary and an **Edit in Signal plan** button.
+
 ## [0.9.1] - 2026-12-07
 
 ### Added

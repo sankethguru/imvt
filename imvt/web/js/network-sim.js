@@ -163,10 +163,12 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
     /** Network totals; per-link figures need a scan of the vehicles, so call it at UI rate, not per step. */
     stats() {
       const per = {}, junctions = {};
+      let busN = 0, busSum = 0, othN = 0, othSum = 0;
       let waiting = 0, spawned = 0, injected = 0, transferred = 0, inNet = 0, queue = 0, jammed = 0, dropped = 0, exited = 0;
       for (const [id, j] of J) {
         const st = j.sim.stats();
         junctions[id] = st;
+        busN += st.busCount; busSum += st.busDelaySum; othN += st.otherCount; othSum += st.otherDelaySum;
         waiting += st.waiting; spawned += st.spawned; injected += st.injected; transferred += st.transferred; inNet += st.inNetwork; queue += st.queue; jammed += st.jammed; dropped += st.dropped; exited += st.exited;
         for (const a in st.perApproach) per[armKey(id, a)] = st.perApproach[a];
       }
@@ -214,6 +216,7 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
       return {
         time, spawned, exited, injected, transferred, dropped, inNetwork: inNet, onScreen: inNet, waiting, queue, jammed,
         avg_delay_s: netExit.n ? netExit.delaySum / netExit.n : 0,
+        bus_delay_s: busN ? busSum / busN : null, other_delay_s: busN && othN ? othSum / othN : null, busCount: busN,
         throughput_vpm: span > 0 ? ((last6 + binCount) * 60) / span : 0, throughput_vph: (netExit.times.length * 3600) / win,
         perApproach: per, junctions, links, spillback: spill, history: hist.map((h) => ({ ...h })),
       };

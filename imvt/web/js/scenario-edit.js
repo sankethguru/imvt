@@ -126,6 +126,88 @@ function finish(s) {
   syncMovements(s);
   ensureServed(s);
   pruneObjects(s);
+  sanitizeBusLanes(s);
+  return s;
+}
+
+/* ---------- bus lane (v0.10): a buses-only kerbside entry lane on part or all of a road ---------- */
+export const BUS_LANE = { defaultStart: 290, defaultEnd: 30, defaultCompliance: 0.7, minLength: 10, maxStart: 400, maxEnd: 200 };
+
+/** Why a road cannot have a bus lane (plain words), or null when it can. */
+export function busLaneBlock(scenario, arm) {
+  if (!arm) return "No road selected";
+  if (arm.exit_only || !(arm.lanes > 0)) return "Needs an entry lane: this road is exit only";
+  if (arm.lanes < 2) return "Needs at least 2 entry lanes (one stays open for other traffic)";
+  if (arm.kerb_lane_left_only) return "The kerbside lane is reserved for left turns";
+  if (scenario && scenario.control && scenario.control.type !== "signal") return "Bus lanes are modelled at signalised junctions";
+  return null;
+}
+
+/** A valid bus lane for road `a`: end 0-200 m, start null (whole road) or from end + 10 m up to the road length (max 400), compliance 0-1. */
+export function normBusLane(bl, a, prefer = "end") {
+  const len = Math.max(LIMITS.length[0], Number(a.length_m) || DEFAULT_ARM.length_m);
+  const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : d);
+  const startMax = Math.min(BUS_LANE.maxStart, len);
+  let end = clamp(Math.round(num(bl.end_m, BUS_LANE.defaultEnd)), 0, Math.min(BUS_LANE.maxEnd, startMax - BUS_LANE.minLength));
+  let start = bl.start_m == null ? null : clamp(Math.round(num(bl.start_m, BUS_LANE.defaultStart)), 0, startMax);
+  if (start != null && start < end + BUS_LANE.minLength) {
+    if (prefer === "start") end = Math.max(0, start - BUS_LANE.minLength); else start = end + BUS_LANE.minLength;
+  }
+  return { start_m: start, end_m: end, compliance: clamp(Math.round(num(bl.compliance, BUS_LANE.defaultCompliance) * 100) / 100, 0, 1) };
+}
+
+/** Drop bus lanes a road can no longer have (fewer than 2 entry lanes, exit only, left-only kerb lane) and keep the rest inside the road. Mutates `s`. */
+function sanitizeBusLanes(s) {
+  for (const a of s.approaches) {
+    if (!a.bus_lane) continue;
+    if (a.exit_only || !(a.lanes >= 2) || a.kerb_lane_left_only) { a.bus_lane = null; continue; }
+    a.bus_lane = normBusLane(a.bus_lane, a);
+  }
+}
+
+/** Switch the bus lane of road `id` on (whole road, 30 m setback, 70 % obeyed) or off. Returns the same scenario when the road cannot have one. */
+export function setBusLane(scenario, id, on) {
+  const arm = armOf(scenario, id);
+  if (!arm) return scenario;
+  if (!on) {
+    if (!arm.bus_lane) return scenario;
+    const s = cloneScenario(scenario);
+    armOf(s, id).bus_lane = null;
+    return s;
+  }
+  if (arm.bus_lane || busLaneBlock(scenario, arm)) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).bus_lane = normBusLane({ start_m: null, end_m: BUS_LANE.defaultEnd, compliance: BUS_LANE.defaultCompliance }, armOf(s, id));
+  return s;
+}
+
+/** Change where the bus lane runs. patch: { whole: true } (start_m = null) | { part: true } (default start) | { start_m, end_m, keep } (metres from the stop line; `keep` = the end that stays put when they meet). */
+export function setBusLaneSpan(scenario, id, patch) {
+  const arm = armOf(scenario, id);
+  if (!arm || !arm.bus_lane) return scenario;
+  const cur = arm.bus_lane;
+  const next = { ...cur };
+  let prefer = "end";
+  if (patch.whole) next.start_m = null;
+  if (patch.part && next.start_m == null) next.start_m = Math.min(BUS_LANE.defaultStart, arm.length_m);
+  if (patch.start_m !== undefined) { next.start_m = patch.start_m; prefer = "start"; }
+  if (patch.end_m !== undefined) next.end_m = patch.end_m;
+  if (patch.keep === "start" || patch.keep === "end") prefer = patch.keep;   // which end stays put when the two come within 10 m (map handles)
+  const bl = normBusLane(next, arm, prefer);
+  if (bl.start_m === cur.start_m && bl.end_m === cur.end_m) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).bus_lane = { ...bl, compliance: cur.compliance };
+  return s;
+}
+
+/** Share of other vehicles that keep out of the bus lane (0-1). */
+export function setBusCompliance(scenario, id, share) {
+  const arm = armOf(scenario, id);
+  if (!arm || !arm.bus_lane || !Number.isFinite(Number(share))) return scenario;
+  const v = clamp(Math.round(Number(share) * 100) / 100, 0, 1);
+  if (v === arm.bus_lane.compliance) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).bus_lane.compliance = v;
   return s;
 }
 
@@ -294,7 +376,7 @@ export function setSpeed(scenario, id, kmh) {
 export function setKerbLeftOnly(scenario, id, on) {
   const arm = armOf(scenario, id);
   if (!arm || !!arm.kerb_lane_left_only === !!on) return scenario;
-  if (on && (arm.exit_only || arm.lanes < 2)) return scenario;
+  if (on && (arm.exit_only || arm.lanes < 2 || arm.bus_lane)) return scenario;   // (the kerbside lane cannot be both left-only and a bus lane)
   const s = cloneScenario(scenario);
   armOf(s, id).kerb_lane_left_only = !!on;
   return finish(s);

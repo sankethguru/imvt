@@ -34,6 +34,12 @@
 //      median_barrier  right turns and U-turns from that road, and right turns into it, are not simulated (sim.banned).
 //      speed_breaker   speed cap over +/-10 m (baked into each movement's speed profile with anticipatory braking).
 //    sim.objectStats() reports seen / flagged / stopped counts per stop and class (used by the tests).
+//  * v0.10: bus lane (Approach.bus_lane, signal control only) = the kerbside entry lane (lane 0) between `end_m` and `start_m` metres before the
+//    stop line (start_m null = the whole road). Buses (through and left) queue in it; every other vehicle decides at spawn (hash of the arrival, so seeds
+//    stay reproducible) whether it obeys (probability = compliance): an obeying vehicle stays out of lane 0 until the last `end_m` (the setback, where
+//    everyone may use it to turn left; in lane mode a compliant left-turner moves across there when there is a gap, else it turns from the next lane);
+//    a disobeying one may use lane 0 anywhere. Obeying vehicles skip the road's kerbside bus stops, so a stop in the stretch only holds up buses.
+//    Chaos mode: lane 0 is a forbidden band for obeying vehicles in the stretch. Buses obey signals like everyone. sim.stats() adds bus_delay_s / other_delay_s.
 //  * Networks (v0.8, network-sim.js drives these hooks; a lone junction never uses them):
 //      signalOffset   the signal cycle position is (t - offset) mod cycle.
 //      inbound        { armId: { left, through, right, u_turn } }: arms that are link roads. They do not spawn; their vehicles arrive by
@@ -256,7 +262,15 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const dwellOf = (o, type) => { const x = o.dwell_s && o.dwell_s[type]; return Number.isFinite(x) ? x : (DEF_DWELL[type] ?? 15); };
   const hasStops = stopObjs.length > 0;
   const hasClosures0 = OBJS.some((o) => o.type === "barricade" && sideOf(o) === "entry" && (o.lanes || []).length);
-  const hasClosures = hasClosures0, needLC = hasClosures0 || hasStops;
+  /* bus lanes (v0.10): arm id -> { far, near, comply, band } (metres before the stop line; band = carriageway coordinates of lane 0) */
+  const busByArm = new Map();
+  for (const arm of geometry.arms) {   // geom.js sets arm.busLane only for a valid bus lane on a signalised road (not with a left-only kerbside lane)
+    const bl = arm.busLane, ai = armInfo.get(arm.id);
+    if (!bl || !ai || arm.nEntry < 2) continue;
+    busByArm.set(arm.id, { far: bl.start == null ? 1e9 : bl.start, near: bl.end, comply: bl.compliance, band: [ai.cl[0] - arm.entry[0].width / 2, ai.cl[0] + arm.entry[0].width / 2] });
+  }
+  const hasBus = busByArm.size > 0;
+  const hasClosures = hasClosures0, needLC = hasClosures0 || hasStops || hasBus;
   const busOverride = new Map(); // road -> buses per hour (entry-side stop with an explicit buses_per_hour)
   for (const o of stopObjs) if (sideOf(o) === "entry" && o.buses_per_hour != null && !busOverride.has(o.road)) busOverride.set(o.road, Math.max(0, o.buses_per_hour));
   const barricadeBand = (arm, ai, o) => { // carriageway coordinates [lo, hi] of the closed lanes (union)
@@ -355,6 +369,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (!m.lanes.length) m.lanes.push({ lane: 0, c: 0, key: `${m.from}|0`, off: 0, exitOff: 0, exitKey: `${m.to}|0`, width: 3.5 });
     // built objects on this movement's path
     m.stopObjs = []; m.closures = []; m.spawnLanes = m.lanes;
+    m.bus = hasBus && !m.gradeSep && m.turn !== "u_turn" ? busByArm.get(m.from) || null : null;
     if (OBJS.length && !m.gradeSep) {
       OBJS.forEach((o, oi) => {
         const entry = sideOf(o) === "entry";
@@ -550,6 +565,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   let dwellCount = 0;           // vehicles dwelling at a stop right now
   const appr = {};
   for (const a of geometry.arms) appr[a.id] = { exits: [], delaySum: 0, count: 0, queue: 0 };
+  const byClass = { busSum: 0, busN: 0, othSum: 0, othN: 0 };   // delay of buses vs everyone else (v0.10)
+  const noteClass = (v, dl) => { if (v.type === "bus") { byClass.busSum += dl; byClass.busN++; } else { byClass.othSum += dl; byClass.othN++; } };
   let liveT = -1, liveN = -1;
   const live = { perApproach: {}, queue: 0, onScreen: 0, waiting: 0 };
   for (const a of geometry.arms) live.perApproach[a.id] = { queue: 0 };
@@ -593,6 +610,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       stoppedT: 0, jam: false, acc: 0, tmp: null,
       c: 0, cT: 0, u: 0, lo: 0, hi: 0, idx2: 0, creep: false, nextDec: time + (arr.u3 * 0.5), chaosCap: 1e9, denyT: 0, blockedT: 0, stuckT: 0,
       recs: null, rec: null, bayRec: null, dwell: false, hazard: false, bay: 0, bayed: false, lcOff: 0, lcFrom: null, lcFromLane: -1, nextLc: 0,
+      bl: null, wantKerb: false,
     };
   }
 
@@ -722,8 +740,24 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const T = VEHICLE_TYPES[arr.type];
     // bus stops: which stops will this vehicle use (deterministic per arrival)? Entry-side stops need the kerbside lane.
     let picks = null;
+    // bus lane (fresh arrivals only): buses take lane 0, an obeying vehicle keeps out of it, a disobeying one may use it
+    const bl = !inj && m.bus ? m.bus : null;
+    let obey = false, cands = m.spawnLanes;
+    if (bl) {
+      if (arr.type === "bus") {
+        if (m.turn !== "right") { const k0 = m.laneAt(0); if (k0) cands = [k0]; }
+      } else if (hash2(arr.salt + arr.n * 7919, 91) < bl.comply) {
+        obey = true;
+        const f = m.spawnLanes.filter((li) => li.lane !== 0);
+        const k1 = f.length ? null : m.laneAt(1);
+        cands = f.length ? f : k1 ? [k1] : m.spawnLanes;
+      } else if (m.turn === "through" && !m.spawnLanes.some((li) => li.lane === 0)) {
+        const k0 = m.laneAt(0); if (k0) cands = m.spawnLanes.concat([k0]);
+      }
+    }
     if (m.stopObjs.length) {
       picks = pickStops(m, arr);
+      if (obey && picks) picks = picks.filter((p) => !p.so.entry);   // an obeying vehicle does not use the kerbside stops of a bus-lane road
       if (picks && picks.some((p) => p.so.entry) && !m.lanes.some((l) => l.lane === 0)) picks = picks.filter((p) => !p.so.entry);
     }
     const needKerb = !!picks && picks.some((p) => p.so.entry);
@@ -733,7 +767,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (inj) {
       bestLane = inj.li || nearestLane(m, inj.lane);
       if (bestLane) { roomFor(m, bestLane, T, s0); bestRoom = RoomR; bestLead = RoomL; }
-    } else for (const li of m.spawnLanes) {
+    } else for (const li of cands) {
       if (needKerb && li.lane !== 0) continue;
       roomFor(m, li, T, s0);
       if (RoomR > bestRoom) { bestRoom = RoomR; bestLane = li; bestLead = RoomL; }
@@ -742,6 +776,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const v0 = inj ? inj.v : Math.min(0.85 * arr.svf * desiredMS(arr.type, m.vlim[0]), bestLead ? bestLead.v + Math.max(0, bestRoom - 2) * 0.6 : 99);
     if (inj ? bestRoom < 0.4 : bestRoom < 2.5 + 0.9 * v0 * 0.5 + (bestLead ? 0 : -99)) return null;
     const v = makeVehicle(m, bestLane, arr);
+    if (obey) { v.bl = bl; v.wantKerb = m.turn === "left" && bestLane.lane !== 0; }
     v.s = s0;
     place(v);
     if (!m.gradeSep && !spawnClear(v)) {
@@ -1213,6 +1248,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const w = (cl.bHi - cl.bLo) * a;
       bandLo[nBand] = ai.kerbSide > 0 ? cl.bHi - w : cl.bLo; bandHi[nBand] = ai.kerbSide > 0 ? cl.bHi : cl.bLo + w; nBand++;
     }
+    if (v.bl) { const dd = v.m.stopS - v.s; if (dd > v.bl.near && dd < v.bl.far) { bandLo[nBand] = v.bl.band[0]; bandHi[nBand] = v.bl.band[1]; nBand++; } }   // bus lane: forbidden ground for obeying vehicles
     if (ai.leftOnlyBand && v.m.turn !== "left") { bandLo[nBand] = ai.leftOnlyBand[0]; bandHi[nBand] = ai.leftOnlyBand[1]; nBand++; }   // the kerbside lane is for left turns only
     const vsmall = v.small, rateMove = 1.2;
     let best = -1e9, bestC = cur;
@@ -1463,6 +1499,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
           if (typeof v.li.lane === "number" && k < ai.cl.length && m.laneAt(k) && !m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) target = k;
         }
       }
+      if (target < 0 && v.wantKerb && v.li.lane > 0 && m.stopS - v.s < v.bl.near) target = v.li.lane - 1;   // setback: the left-turner crosses into the bus lane
       if (target < 0) continue;
       v.nextLc = time + 0.4;
       if (laneGapOk(v, target, forced)) changeLane(v, target);
@@ -1533,7 +1570,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (gate) {
           if (gate.accept(v, dl)) { // handed over to the neighbouring junction
             transferred++;
-            a.delaySum += dl; a.count++; a.exits.push(time);
+            a.delaySum += dl; a.count++; a.exits.push(time); noteClass(v, dl);
             binCount++;
             continue;
           }
@@ -1546,7 +1583,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         exited++;
         const tt = time - v.tArr;
         void tt;
-        a.delaySum += dl; a.count++; a.exits.push(time);
+        a.delaySum += dl; a.count++; a.exits.push(time); noteClass(v, dl);
         if (onExit) onExit(v, dl);
         binCount++;
       } else vehicles[w++] = v;
@@ -1676,6 +1713,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       return {
         time, spawned, exited, injected, transferred, held, dropped, inNetwork: vehicles.length, onScreen: vehicles.length, waiting, queue: queueTot, jammed,
         perApproach: per, avg_delay_s: dcnt ? dsum / dcnt : 0, throughput_vpm: vpm,
+        bus_delay_s: byClass.busN ? byClass.busSum / byClass.busN : null, other_delay_s: byClass.busN && byClass.othN ? byClass.othSum / byClass.othN : null, busCount: byClass.busN, busDelaySum: byClass.busSum, otherCount: byClass.othN, otherDelaySum: byClass.othSum,
         history: history.map((h) => ({ ...h })),
       };
     },

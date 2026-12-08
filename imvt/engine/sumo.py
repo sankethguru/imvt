@@ -203,6 +203,7 @@ class _Seg:
     speed: float  # m/s
     k: int = 0  # index from the junction (0 = next to it)
     bay: bool = False  # carries an extra kerbside lane for a bus bay
+    bus: bool = False  # the kerbside lane of this segment is a bus lane (``allow="bus"``)
 
 
 @dataclass
@@ -215,6 +216,7 @@ class _StopObj:
     start: float
     end: float
     parking: bool
+    bus_only: bool = False  # sits in a bus lane: only buses (and vehicles that ignore the bus lane) may stop here
 
 
 @dataclass
@@ -274,6 +276,14 @@ def _layout(scenario: Scenario) -> _Layout:
         else:
             continue
         cuts.setdefault(o.road, set()).update(round(x, 1) for x in pts)
+    bus_span: dict[str, tuple[float, float]] = {}
+    for a in scenario.approaches:
+        if analytic.bus_lane_active(scenario, a):
+            far, near = analytic.bus_stretch(a)
+            if a.bus_lane is not None and a.bus_lane.start_m is None:
+                far = math.inf  # the whole road
+            bus_span[a.id] = (near, far)
+            cuts.setdefault(a.id, set()).update(round(x, 1) for x in (near, far) if MIN_SEG_M <= x < math.inf)
     cut_list: dict[str, list[float]] = {}
     for road, pts in cuts.items():
         limit = _path_len(_arm_path(appr[road])) - MOUTH_M - MIN_SEG_M
@@ -301,6 +311,7 @@ def _layout(scenario: Scenario) -> _Layout:
                 closed: set[int] = set()
                 speed = road_speed_ms(a)
                 bay = False
+                bus = side == "in" and a.id in bus_span and bus_span[a.id][0] - 1e-6 <= mid <= bus_span[a.id][1] + 1e-6
                 for o in scenario.objects:
                     if o.road != a.id or (o.side == "entry") != (side == "in"):
                         continue
@@ -315,7 +326,7 @@ def _layout(scenario: Scenario) -> _Layout:
                     warnings.append(f"barricade on {a.id} closes every lane; one lane is kept open in the simulation")
                 base = "in_" if side == "in" else "out_"
                 edge = f"{base}{a.id}" if k == 0 else f"{base}{a.id}_u{k}"
-                segs.append(_Seg(edge, lo, hi, closed, speed, k, bay))
+                segs.append(_Seg(edge, lo, hi, closed, speed, k, bay, bus and (n - 1) not in closed))
             if side == "in":
                 segs.reverse()  # travel order: far end first, junction last
             chains[(a.id, side)] = segs
@@ -341,7 +352,7 @@ def _layout(scenario: Scenario) -> _Layout:
             start = min(max(o.s_m - seg.lo, 0.5), seg_len - BUS_STOP_LEN_M - 0.5)
             end = start + BUS_STOP_LEN_M
         stops.setdefault((o.road, side), []).append(
-            _StopObj(o, side, o.road, f"bs_{o.id}", f"{seg.edge}_{lane}", start, end, False)
+            _StopObj(o, side, o.road, f"bs_{o.id}", f"{seg.edge}_{lane}", start, end, False, seg.bus and lane == n - 1)
         )
     for (_road, side), items in stops.items():
         # along the direction of travel: entry stops farthest first, exit stops nearest first
@@ -378,6 +389,23 @@ def _layout(scenario: Scenario) -> _Layout:
             notes.append(f"Kerbside lane on {a.id} connects only to the left turn; other movements use the other lanes")
         if a.speed_kmh != 40:
             notes.append(f"Speed limit on {a.id}: {a.speed_kmh:.0f} km/h (the edge speed in the simulation)")
+    for a in scenario.approaches:
+        if a.bus_lane is None:
+            continue
+        if a.id in bus_span:
+            near, far = bus_span[a.id]
+            bl = a.bus_lane
+            where = "the whole road" if far == math.inf else f"{far:.0f} m before the junction"
+            notes.append(
+                f"Bus lane on {a.id}: the kerbside lane is bus-only (SUMO allow=\"bus\") from {where} to {near:.0f} m "
+                f"before the junction; the last {near:.0f} m are open to everyone. "
+                f"{round((1 - bl.compliance) * 100)}% of other vehicles are of a type that is allowed in it "
+                "(they ignore the bus lane); buses stopping in it no longer block the other lanes"
+            )
+        elif a.lanes >= 2 and scenario.control.type != "signal":
+            notes.append(f"Bus lane on {a.id}: bus lanes are modelled at signalised junctions only; ignored here")
+        elif a.lanes >= 2 and a.kerb_lane_left_only:
+            notes.append(f"Bus lane on {a.id} ignored: the kerbside lane is reserved for left turns")
     notes = analytic.ban_notes(scenario) + notes
     return _Layout(cut_list, chains, stops, warnings, notes)
 
@@ -420,10 +448,15 @@ def _plan(scenario: Scenario) -> tuple[list[analytic._Mov], list[_Link], list[st
         through_lanes = [i for i in range(n) if i not in taken] or (
             [i for i in range(n) if not (left_only and i == n - 1)] or list(range(n))
         )
+        bus_lane = analytic.bus_lane_active(scenario, a)
+        if bus_lane and (n - 1) not in through_lanes:
+            through_lanes = [*through_lanes, n - 1]  # buses go straight on from the bus lane
         for m, to_id in [(mv, d) for mv in group for d, _sh in mv.dests]:
             e = appr[to_id].exit_lanes
             if m.turn == "left":
                 lanes = [n - 1]
+                if bus_lane and m.kind != "free":
+                    lanes = [n - 1, n - 2]  # a vehicle that keeps out of the bus lane turns left from the next lane
                 tl = lambda _l, e=e: e - 1  # noqa: E731
             elif m.turn == "right":
                 lanes = [0]
@@ -527,6 +560,8 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                                    width=str(a.lane_width_m), speed=speed, priority="1")
                 for ln in sorted(g.closed):
                     ET.SubElement(el, "lane", index=str(ln), disallow="all")
+                if g.bus:
+                    ET.SubElement(el, "lane", index=str(n - 1), allow="bus")   # the bus lane: kerbside = left-most lane
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
@@ -568,6 +603,11 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
         classes.append("bus")
     for cls in classes:
         ET.SubElement(routes, "vType", id=cls, **VTYPES[cls])
+    bus_c = _bus_compliance(scenario)
+    if bus_c:  # vehicles that ignore a bus lane: the same vehicle with vClass "bus", which the lane allows
+        for cls in classes:
+            if cls != "bus":
+                ET.SubElement(routes, "vType", id=f"{cls}_ig", **{**VTYPES[cls], "vClass": "bus"})
     for idx, m in enumerate(keep):
         if m.v_veh <= 0:
             continue
@@ -583,22 +623,23 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                     rate = _override_rate(bus_override, lay, keep, m, to_id, share, rate)
                 if rate <= 0 or share <= 0:
                     continue
-                for suffix, p, chosen in _stop_variants(route_stops, cls):
-                    r = rate * p
-                    if r <= 1e-9:
-                        continue
-                    fl = ET.SubElement(
-                        routes, "flow", {"from": first, "to": last},
-                        id=f"m{idx}d{k}_{cls}{suffix}", type=cls,
-                        begin="0", end=str(sim_seconds), vehsPerHour=f"{r:.6f}",
-                        departLane="best", departSpeed="max",
-                    )
-                    for so in chosen:
-                        dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
-                        st = {"busStop": so.bus_stop_id, "duration": f"{dur:g}"}
-                        if so.parking:
-                            st["parking"] = "true"
-                        ET.SubElement(fl, "stop", st)
+                for tag, part in _bus_lane_split(cls, m.from_id, bus_c):
+                    for suffix, p, chosen in _stop_variants(route_stops, cls, ignores=tag != ""):
+                        r = rate * part * p
+                        if r <= 1e-9:
+                            continue
+                        fl = ET.SubElement(
+                            routes, "flow", {"from": first, "to": last},
+                            id=f"m{idx}d{k}_{cls}{suffix}{tag}", type=cls + tag,
+                            begin="0", end=str(sim_seconds), vehsPerHour=f"{r:.6f}",
+                            departLane="best", departSpeed="max",
+                        )
+                        for so in chosen:
+                            dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
+                            st = {"busStop": so.bus_stop_id, "duration": f"{dur:g}"}
+                            if so.parking:
+                                st["parking"] = "true"
+                            ET.SubElement(fl, "stop", st)
     _write(routes, rou)
 
     # ---- additional (bus stops) ----
@@ -629,15 +670,38 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     return {"nod": nod, "edg": edg, "con": con, "tll": tll, "rou": rou, "add": add, "net": net, "sumocfg": cfg}
 
 
-def _stop_variants(stops: list[_StopObj], cls: str) -> list[tuple[str, float, list[_StopObj]]]:
+def _bus_compliance(scenario: Scenario) -> dict[str, float]:
+    """Road -> share of non-bus vehicles that keep out of its (active) bus lane."""
+    return {
+        a.id: a.bus_lane.compliance
+        for a in scenario.approaches
+        if a.bus_lane is not None and analytic.bus_lane_active(scenario, a)
+    }
+
+
+def _bus_lane_split(cls: str, road: str, bus_c: dict[str, float]) -> list[tuple[str, float]]:
+    """(vType suffix, share) of a class's flow on ``road``: ``""`` obeys the bus lane, ``"_ig"`` ignores it."""
+    c = bus_c.get(road)
+    if c is None or cls == "bus":
+        return [("", 1.0)]
+    return [(tag, part) for tag, part in (("", c), ("_ig", 1.0 - c)) if part > 1e-9]
+
+
+def _stop_variants(
+    stops: list[_StopObj], cls: str, ignores: bool = False
+) -> list[tuple[str, float, list[_StopObj]]]:
     """(flow-id suffix, probability, stops visited) for every subset of the route's stops that ``cls`` makes.
 
     A vehicle of class ``cls`` stops at each stop independently with probability ``stop_share[cls]``; the
-    non-stopping flow has an empty suffix.
+    non-stopping flow has an empty suffix. A stop inside a bus lane is used by buses and by vehicles that ignore
+    the bus lane (``ignores``) only.
     """
     if not stops:
         return [("", 1.0, [])]
-    probs = [min(1.0, max(0.0, so.obj.stop_share.get(cls, 0.0))) for so in stops]
+    probs = [
+        0.0 if so.bus_only and cls != "bus" and not ignores else min(1.0, max(0.0, so.obj.stop_share.get(cls, 0.0)))
+        for so in stops
+    ]
     out: list[tuple[str, float, list[_StopObj]]] = []
     for mask in range(1 << len(stops)):
         p = 1.0
@@ -787,6 +851,7 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
               "--stop-output", "stopinfo.xml", "--no-step-log", "true", "--no-warnings", "true"]
         _run(sm, SUMO_TIMEOUT_S, d)
         trips = _parse_tripinfo(tripinfo)
+        by_class = _parse_class_delays(tripinfo)
         stopped = _count_stops(d / "stopinfo.xml")
 
     if ctl.type == "roundabout":
@@ -794,7 +859,7 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
     elif ctl.type == "uncontrolled":
         warnings.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
     warnings.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
-    res = _assemble(scenario, keep, trips, sim_seconds, warnings)
+    res = _assemble(scenario, keep, trips, sim_seconds, warnings, by_class)
     res.notes = _sumo_notes(lay, stopped, sim_seconds)
     return res
 
@@ -846,12 +911,31 @@ def _parse_tripinfo(path: Path) -> dict[int, tuple[int, float]]:
     return {k: (int(v[0]), v[1]) for k, v in acc.items()}
 
 
+def _parse_class_delays(path: Path) -> tuple[float, float, float, float]:
+    """(buses, bus delay sum, other vehicles, other delay sum) over the completed trips of a tripinfo file."""
+    bn = bs = on = os_ = 0.0
+    for _ev, el in ET.iterparse(path, events=("end",)):
+        if el.tag != "tripinfo":
+            continue
+        loss = max(0.0, float(el.get("timeLoss", "0")) - float(el.get("stopTime", "0")))
+        delay = loss + max(0.0, float(el.get("departDelay", "0")))
+        if el.get("vType") == "bus":
+            bn += 1
+            bs += delay
+        else:
+            on += 1
+            os_ += delay
+        el.clear()
+    return bn, bs, on, os_
+
+
 def _assemble(
     scenario: Scenario,
     keep: list[analytic._Mov],
     trips: dict[int, tuple[int, float]],
     sim_seconds: int,
     warnings: list[str],
+    by_class: tuple[float, float, float, float] | None = None,
 ) -> Results:
     ctl = scenario.control
     table = analytic.LOS_SIGNAL if ctl.type == "signal" else analytic.LOS_UNSIG
@@ -880,12 +964,12 @@ def _assemble(
         vc = cap(vc, analytic.VC_CAP)
         delay = cap(delay, analytic.DELAY_CAP_S)
         los = "A" if m.v_veh <= 0 else analytic._los(delay, vc if vc > VC_NOISE_TOL else 0.0, table)
-        capacity = m.v_pcu / vc if vc > 1e-9 else 0.0
+        capacity = (m.v_pcu + m.bus_pcu) / vc if vc > 1e-9 else 0.0
         lane_share = max(m.lane_share, 1.0) if m.kind == "main" else 1.0
-        queue = cap(m.v_pcu * delay / 3600.0 * analytic.QUEUE_M_PER_VEH / lane_share, 1e6)
+        queue = cap((m.v_pcu + m.bus_pcu) * delay / 3600.0 * analytic.QUEUE_M_PER_VEH / lane_share, 1e6)
         results.append(MovementResult(
             from_approach=m.from_id, turn=m.turn, to_approach=m.to_id, split=analytic._split_report(m),
-            volume_vph=m.v_veh, volume_pcu=m.v_pcu, capacity_pcu=cap(capacity, 1e9), v_c=vc, delay_s=delay,
+            volume_vph=m.v_veh, volume_pcu=m.v_pcu + m.bus_pcu, capacity_pcu=cap(capacity, 1e9), v_c=vc, delay_s=delay,
             queue_m=queue, los=los,
         ))
         rows.append((m, delay, vc))
@@ -929,11 +1013,17 @@ def _assemble(
     if ctl.type == "signal":
         greens = _greens(scenario)
         timing = SignalTiming(cycle_s=sum(g + ctl.amber_s + ctl.all_red_s for g in greens), greens_s=greens)
+    bus_delay = other_delay = None
+    if by_class and by_class[0] > 0:
+        bus_delay = cap(by_class[1] / by_class[0], analytic.DELAY_CAP_S)
+        if by_class[2] > 0:
+            other_delay = cap(by_class[3] / by_class[2], analytic.DELAY_CAP_S)
     return Results(
         scenario_name=scenario.name, engine="sumo", movements=results, approaches=approaches,
         avg_delay_s=cap(avg, analytic.DELAY_CAP_S), total_delay_veh_h=cap(total_delay, 1e9),
         throughput_vph=cap(thr, 1e9), worst_v_c=cap(worst, analytic.VC_CAP),
         los=analytic._los(avg, 0.0, table), signal_timing=timing, warnings=warnings,
+        bus_delay_s=bus_delay, other_delay_s=other_delay,
     )
 
 
@@ -1240,6 +1330,8 @@ def build_network_files(
                                        width=str(a.lane_width_m), speed=speed, priority="1")
                     for ln in sorted(g.closed):
                         ET.SubElement(el, "lane", index=str(ln), disallow="all")
+                    if g.bus:
+                        ET.SubElement(el, "lane", index=str(n - 1), allow="bus")
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
@@ -1305,6 +1397,11 @@ def build_network_files(
     routes = ET.Element("routes")
     for cls in all_classes:
         ET.SubElement(routes, "vType", id=cls, **VTYPES[cls])
+    net_bus_c = {(jid, road): c for jid, nj in njs.items() for road, c in _bus_compliance(nj.sc).items()}
+    if net_bus_c:
+        for cls in all_classes:
+            if cls != "bus":
+                ET.SubElement(routes, "vType", id=f"{cls}_ig", **{**VTYPES[cls], "vClass": "bus"})
     rng = random.Random(seed)
     flows: list[tuple[float, ET.Element]] = []
     for pi, p in enumerate(paths):
@@ -1322,23 +1419,30 @@ def build_network_files(
                         break
             if rate <= 0:
                 continue
-            for suffix, prob, chosen in _stop_variants(stops, cls):
-                r = rate * prob
-                if r <= 1e-9:
-                    continue
-                # exactly `number` vehicles, evenly spaced from a random start (unbiased rounding): a vehsPerHour
-                # flow would round every small flow up and inflate the demand
-                x = r * sim_seconds / 3600.0
-                number = int(x) + (1 if rng.random() < x - int(x) else 0)
-                if number <= 0:
-                    continue
-                begin = round(rng.uniform(0.0, sim_seconds / number), 1)
-                fl = ET.Element("flow", id=f"p{pi}_{cls}{suffix}", type=cls, route=rid, begin=str(begin),
-                                end=str(sim_seconds), number=str(number), departLane="best", departSpeed="max")
-                for so in chosen:
-                    dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
-                    ET.SubElement(fl, "stop", {"busStop": so.bus_stop_id, "duration": f"{dur:g}"})
-                flows.append((begin, fl))
+            # a vehicle that ignores any bus lane on its path is of the "ignores bus lanes" type for the whole trip
+            path_c = [net_bus_c[(jid, arm)] for jid, arm, _d, _i in p.steps if (jid, arm) in net_bus_c]
+            split = [("", 1.0)] if cls == "bus" or not path_c else [
+                (tag, part) for tag, part in (("", min(path_c)), ("_ig", 1.0 - min(path_c))) if part > 1e-9
+            ]
+            for tag, part in split:
+                for suffix, prob, chosen in _stop_variants(stops, cls, ignores=tag != ""):
+                    r = rate * part * prob
+                    if r <= 1e-9:
+                        continue
+                    # exactly `number` vehicles, evenly spaced from a random start (unbiased rounding): a vehsPerHour
+                    # flow would round every small flow up and inflate the demand
+                    x = r * sim_seconds / 3600.0
+                    number = int(x) + (1 if rng.random() < x - int(x) else 0)
+                    if number <= 0:
+                        continue
+                    begin = round(rng.uniform(0.0, sim_seconds / number), 1)
+                    fl = ET.Element("flow", id=f"p{pi}_{cls}{suffix}{tag}", type=cls + tag, route=rid,
+                                    begin=str(begin), end=str(sim_seconds), number=str(number),
+                                    departLane="best", departSpeed="max")
+                    for so in chosen:
+                        dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
+                        ET.SubElement(fl, "stop", {"busStop": so.bus_stop_id, "duration": f"{dur:g}"})
+                    flows.append((begin, fl))
     for _b, fl in sorted(flows, key=lambda t: t[0]):
         routes.append(fl)
     _write(routes, rou)
@@ -1444,6 +1548,7 @@ class _Event:
     frm: str
     to: str
     delay: float
+    bus: bool = False
 
 
 def _read_events(
@@ -1478,7 +1583,8 @@ def _read_events(
             times = [float(t) for t in (rt.get("exitTimes") or "").split()]
             if len(edges) == len(times):
                 completed += 1
-                vmax = float(VTYPES[el.get("type", "car")]["maxSpeed"]) if el.get("type") in VTYPES else 13.9
+                vtype = (el.get("type") or "car").removesuffix("_ig")
+                vmax = float(VTYPES[vtype]["maxSpeed"]) if vtype in VTYPES else 13.9
                 excess: list[float] = []
                 prev = float(el.get("depart", "0"))
                 for e, t in zip(edges, times, strict=True):
@@ -1488,7 +1594,11 @@ def _read_events(
                 loss, dep_delay = total[vid]
                 tot_ex = sum(excess)
                 delays = [loss * x / tot_ex if tot_ex > 0 else 0.0 for x in excess]
-                events += _vehicle_events(edges, delays, dep_delay, info, plan)
+                evs = _vehicle_events(edges, delays, dep_delay, info, plan)
+                if vtype == "bus":
+                    for ev in evs:
+                        ev.bus = True
+                events += evs
         el.clear()
     return events, completed
 
@@ -1599,7 +1709,12 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
         elif ctl.type == "uncontrolled":
             jw.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
         jw.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
-        res = _assemble(nj.sc, nj.keep, trips.get(jid, {}), sim_seconds, jw)
+        cls = [0.0, 0.0, 0.0, 0.0]
+        for ev in events:
+            if ev.jid == jid:
+                cls[0 if ev.bus else 2] += 1
+                cls[1 if ev.bus else 3] += ev.delay
+        res = _assemble(nj.sc, nj.keep, trips.get(jid, {}), sim_seconds, jw, (cls[0], cls[1], cls[2], cls[3]))
         own = {k[len(jid) + 1:]: v for k, v in stopped.items() if k.startswith(f"{jid}_")}
         res.notes = _sumo_notes(nj.lay, own, sim_seconds)
         results[jid] = res
@@ -1638,6 +1753,10 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
     wsum = sum(r.avg_delay_s * sum(m.volume_vph for m in r.movements) for r in results.values())
     avg = wsum / vol_w if vol_w else 0.0
     table = analytic.LOS_SIGNAL
+    bus_n = sum(1 for ev in events if ev.bus)
+    bus_delay = sum(ev.delay for ev in events if ev.bus) / bus_n if bus_n else None
+    oth = [ev.delay for ev in events if not ev.bus]
+    other_delay = sum(oth) / len(oth) if bus_n and oth else None
     notes = [
         "Delay is measured per junction (approach edges plus the upstream part of its link roads), "
         "averaged by movement volume; throughput is the vehicles that completed their trip, per hour",
@@ -1651,4 +1770,6 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
         los=analytic._los(avg, 0.0, table),
         offsets_s={j.id: j.offset_s for j in network.junctions},
         warnings=warnings, notes=notes,
+        bus_delay_s=analytic._finite(bus_delay, analytic.DELAY_CAP_S) if bus_delay is not None else None,
+        other_delay_s=analytic._finite(other_delay, analytic.DELAY_CAP_S) if other_delay is not None else None,
     )

@@ -177,7 +177,7 @@ def test_demo_junction_animates_without_compare(page, tmp_path):
         assert page.locator(sel).is_hidden(), sel
     assert page.locator("#compare-add-btn").is_visible()
     assert "Junction design" in page.inner_text(".ws-bar")
-    assert page.locator("#metrics-baseline .m-tile").count() == 4
+    assert page.locator("#metrics-baseline .m-tile:not([hidden])").count() == 4
     assert int(page.locator("#metrics-baseline [data-v=q]").inner_text()) >= 0
     # pause / play from the bar
     page.click("#play-btn")

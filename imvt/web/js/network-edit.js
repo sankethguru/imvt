@@ -462,6 +462,9 @@ export function mergeStats(list) {
   out.inNetwork = sum("inNetwork");
   const done = list.reduce((a, s) => a + (s.completed || s.throughput_vpm || 0), 0) || 1;
   out.avg_delay_s = list.reduce((a, s) => a + (s.avg_delay_s || 0) * (s.completed || s.throughput_vpm || 0), 0) / done;
+  const bN = sum("busCount"), oN = sum("otherCount");   // buses vs other traffic (v0.10), weighted by the vehicles counted
+  out.busCount = bN; out.bus_delay_s = bN ? sum("busDelaySum") / bN : null;
+  out.other_delay_s = bN && oN ? sum("otherDelaySum") / oN : null;
   out.simTime = Math.min(...list.map((s) => s.simTime));
   const n = Math.max(...list.map((s) => (s.series || []).length));
   out.series = Array.from({ length: n }, (_, i) => list.reduce((a, s) => a + ((s.series || [])[(s.series || []).length - n + i] || 0), 0));

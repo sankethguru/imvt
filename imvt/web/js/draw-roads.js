@@ -13,7 +13,7 @@
 // Palettes: mode "dark" | "light" (opaque ground, for the stand-alone sim view) and "map" (no ground, dark asphalt that
 // reads over OSM / satellite / user images). Medians come from geometry.arms[].median (polygon) as built by geom.js.
 import { VEHICLE_TYPES } from "./sim.js";
-import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel, pointAt, pathLength } from "./geom.js";
+import { armLine, armPoint, entryOffset, exitOffset, laneSeparators, inTunnel, pointAt, pathLength, pathSlice } from "./geom.js";
 import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { deckSpines } from "./deck.js";
@@ -206,6 +206,7 @@ export function drawMarkings(c, geometry, cl) {
       strokePath(c, armLine(a, s0, far, (k - 0.3) * sg));
     }
     drawChevrons(c, a, cl);
+    if (!rb) drawBusLane(c, a, cl);
     if (!rb) drawLaneMarks(c, a, cl);
     if (rb) {
       const r0 = rb.rOuter + 0.8, r1 = s0 + 9;
@@ -240,6 +241,54 @@ export function drawMarkings(c, geometry, cl) {
       }
     }
   }
+}
+
+/* ------------------------------------ bus lane (v0.10) ------------------------------------ */
+export const BUS_RED = "#B23A33";
+export const BUS_HANDLE_BLUE = "#2f6fed";
+/** Arc-length span (m along the kerbside entry lane's centre-line, which runs from the far end to the stop line) of an arm's bus lane:
+ *  { total, s0, s1, setback } = whole lane length, where the red paint starts (upstream) and ends, and where the open setback begins. Null without a bus lane. */
+export function busLaneSpan(a) {
+  const bl = a && a.busLane, e = a && a.entry && a.entry[0];
+  if (!bl || !e || !e.centre || e.centre.length < 2) return null;
+  const total = pathLength(e.centre);
+  const near = Math.max(0, Math.min(bl.end, total)), far = bl.start == null ? total : Math.max(near, Math.min(bl.start, total));
+  return { total, s0: total - far, s1: total - near, setback: total - near, near, far };
+}
+
+/** The kerbside entry lane between `start` and `end` painted red with repeated "BUS ONLY", a solid white line on its inner edge (dashed through the setback). */
+export function drawBusLane(c, a, cl) {
+  const sp = busLaneSpan(a);
+  if (!sp || sp.s1 - sp.s0 < 1) return;
+  const e = a.entry[0], w = e.width, red = BUS_RED;
+  const pts = pathSlice(e.centre, sp.s0, sp.s1);
+  if (pts.length < 2) return;
+  c.save();
+  c.lineJoin = "round"; c.lineCap = "butt"; c.setLineDash([]);
+  const left = sideOf(pts, w / 2 - 0.1), right = sideOf(pts, -(w / 2 - 0.1));
+  c.globalAlpha = cl.dark ? 0.86 : 0.9;
+  c.fillStyle = red; tracePoly(c, [...left, ...right.reverse()]); c.fill();
+  c.globalAlpha = 1;
+  // inner edge: solid white along the stretch, dashed through the setback (where everyone may cross to turn left)
+  const inner = sideOf(pts, -(w / 2 - 0.05));
+  c.strokeStyle = "#ffffff"; c.lineWidth = 0.22;
+  strokePath(c, inner);
+  const gap = pathSlice(e.centre, sp.s1, sp.total);
+  if (gap.length > 1) { c.setLineDash([0.9, 0.9]); strokePath(c, sideOf(gap, -(w / 2 - 0.05))); c.setLineDash([]); }
+  // repeated "BUS ONLY", reading along the lane
+  const size = Math.min(1.7, w * 0.5), step = 32;
+  const len = sp.s1 - sp.s0;
+  if (len > 8) {
+    const n = Math.max(1, Math.floor((len - 6) / step) + 1);
+    for (let i = 0; i < n; i++) {
+      const t = sp.s1 - 8 - i * step;   // from the setback end upstream
+      if (t < sp.s0 + 4) break;
+      const q = pointAt(e.centre, t);
+      const up = Math.cos(q.angle) < -1e-6;   // keep the words upright on screen (on a west-bound lane they read against the traffic)
+      roadText(c, "BUS ONLY", q.x, q.y, up ? q.angle + Math.PI : q.angle, size, "#ffffff");
+    }
+  }
+  c.restore();
 }
 
 /** Painted left-turn arrow in a lane: stem along the travel direction, bending to the driver's left. (x, y) = the tail, `ang` = travel heading (math radians). */

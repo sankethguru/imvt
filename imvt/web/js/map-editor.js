@@ -1,6 +1,7 @@
 // Interactive road editor on a Leaflet map, plus background layers and the "My image" overlay.
 // Everything goes through setScenario(newScenario) (immutable updates from scenario-edit.js).
-import { buildGeometry, armLine, armPoint, projectOnPolyline, laneSeparators } from "./geom.js";
+import { buildGeometry, armLine, armPoint, projectOnPolyline, laneSeparators, entryOffset } from "./geom.js";
+import { busLaneSpan, BUS_RED } from "./draw-roads.js";
 import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { toLatLon, toXY, bearingOfXY, snapAngle, destinationPoint, effectiveSnap, fmtBearing, angleDiff } from "./geo.js";
@@ -102,6 +103,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const snapNow = (shift) => effectiveSnap(snapMode, !!shift);
   const markers = new Map();
   const joinMarkers = new Map();
+  const busMarkers = new Map();   // "road:start" | "road:end" -> the draggable ends of the selected road's bus lane
   let centreMarker = null, ringMarker = null, ringCircle = null;
   let ghost = null;
   let build = null;            // Build palette (build.js), created below
@@ -210,6 +212,13 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       }
       const dash = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1, opacity: 0.7, dashArray: "6 8" };
       for (const off of [...laneSeparators(a, "entry"), ...laneSeparators(a, "exit")]) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, off).map((p) => ll(o, p)), dash));
+      const sp = busLaneSpan(a);   // bus lane (v0.10): the kerbside entry lane painted red between its ends, solid white inner line
+      if (sp && sp.far - sp.near >= 1) {
+        const o0 = entryOffset(a, 0), hw = a.laneWidth / 2, inner = a.nEntry > 1 ? Math.sign(entryOffset(a, 1) - o0) : -1;
+        const edge1 = sideLine(a, a.stopDist + sp.near, a.stopDist + sp.far, o0 + hw), edge2 = sideLine(a, a.stopDist + sp.near, a.stopDist + sp.far, o0 - hw);
+        gRoads.addLayer(L.polygon([...edge1, ...edge2.slice().reverse()].map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, stroke: false, fillColor: BUS_RED, fillOpacity: 0.88, className: "bus-lane-fill" }));
+        gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + sp.near, a.stopDist + sp.far, o0 + inner * hw).map((p) => ll(o, p)), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 2, opacity: 0.95, className: "bus-lane-line" }));
+      }
       // arm id chip
       const rank = groupRank(a);
       const chipAt = onArm(a, Math.max(a.stopDist + 16, far - 26 - rank * 20), 0);
@@ -250,7 +259,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   /* ---------- handles ---------- */
-  function clearHandles() { gHandles.clearLayers(); gBp.clearLayers(); bpKey = ""; markers.clear(); joinMarkers.clear(); centreMarker = null; ringMarker = null; ringCircle = null; handleKey = ""; hideMenu(); }
+  function clearHandles() { gHandles.clearLayers(); gBp.clearLayers(); bpKey = ""; markers.clear(); joinMarkers.clear(); busMarkers.clear(); centreMarker = null; ringMarker = null; ringCircle = null; handleKey = ""; hideMenu(); }
 
   const RING_PX = 66;
   const arrowSvg = svgHtml(["M7 12h10", "M9 8l-4 4 4 4", "M15 8l4 4-4 4"], 18);
@@ -260,7 +269,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (!geom) return clearHandles();
     const o = origin();
     const showJoin = (a) => tool === "move" || tool === "rotate" || (tool === "select" && a.id === selected);
-    const key = `${tool}|${selected}|${geom.arms.map((a) => a.id).join(",")}|${centreMode}`;
+    const key = `${tool}|${selected}|${geom.arms.map((a) => a.id).join(",")}|${centreMode}|${selected && tool === "select" && geom.arms.some((a) => a.id === selected && a.busLane) ? "bus" : ""}`;
     if (key !== handleKey && !gesture) {
       clearHandles();
       handleKey = key;
@@ -274,6 +283,16 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         if (isSel) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
         markers.set(a.id, m);
         gHandles.addLayer(m);
+      }
+      for (const a of geom.arms) {   // bus lane ends of the selected road: white dots ringed in blue
+        if (tool !== "select" || a.id !== selected || !a.busLane) continue;
+        for (const which of ["start", "end"]) {
+          const m = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 950,
+            icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="bus-handle" data-which="${which}" tabindex="0" role="slider" aria-label="Bus lane ${which === "start" ? "start (distance from the junction)" : "end (setback before the junction)"}" title="Drag along the road. Arrow keys nudge 1 m when focused."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
+          wireBusHandle(m, a.id, which);
+          busMarkers.set(`${a.id}:${which}`, m);
+          gHandles.addLayer(m);
+        }
       }
       for (const a of geom.arms) {
         if (!showJoin(a)) continue;
@@ -297,6 +316,14 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       }
     }
     for (const a of geom.arms) {
+      const sp = busLaneSpan(a);
+      for (const which of ["start", "end"]) {
+        const bm = busMarkers.get(`${a.id}:${which}`);
+        if (!bm || !sp || (gesture && gesture.kind === "bus" && gesture.id === a.id && gesture.which === which)) continue;
+        bm.setLatLng(ll(o, onArm(a, a.stopDist + (which === "start" ? sp.far : sp.near), entryOffset(a, 0))));
+        const el = bm.getElement && bm.getElement(), hd = el && el.querySelector(".bus-handle");
+        if (hd) { const v = Math.round(which === "start" ? sp.far : sp.near); hd.setAttribute("aria-valuenow", String(v)); hd.setAttribute("aria-valuemin", "0"); hd.setAttribute("aria-valuemax", String(Math.round(sp.total))); hd.setAttribute("aria-valuetext", `${v} m ${which === "start" ? "from" : "before"} the junction`); }
+      }
       const m = markers.get(a.id);
       if (m && !(gesture && gesture.id === a.id)) m.setLatLng(ll(o, onArm(a, a.stopDist + a.length - (a.id === selected ? 0 : groupRank(a) * 10), 0)));
       const j = joinMarkers.get(a.id);
@@ -532,6 +559,48 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       marker.getElement()?.classList.remove("ime-free", "ime-bad");
       if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { lastMerge = { key: "", t: 0 }; history.push(g.before); }
       handleKey = ""; after();
+    });
+  }
+
+  /** The two ends of a bus lane: drag along the road (1 m steps); with the handle focused the arrow keys nudge it 1 m (Shift 5 m). Returns the new scenario or the same one. */
+  function busSpanTo(cur, id, which, dist) {
+    return E.setBusLaneSpan(cur, id, which === "start" ? { start_m: dist, keep: "end" } : { end_m: dist, keep: "start" });
+  }
+  function wireBusHandle(marker, id, which) {
+    const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -22], className: "ime-tip" });
+    const read = () => { const a = geom && geom.arms.find((q) => q.id === id), sp = busLaneSpan(a); return { a, sp }; };
+    const say = () => { const { sp } = read(); if (sp) tip.setContent(which === "start" ? `Starts ${Math.round(sp.far)} m from the junction` : `Ends ${Math.round(sp.near)} m before the junction`); };
+    marker.on("dragstart", () => { gesture = { kind: "bus", id, which, before: cloneScenario(scenario()) }; marker.bindTooltip(tip).openTooltip(); say(); });
+    marker.on("drag", () => {
+      const { a, sp } = read();
+      if (!a || !sp) return;
+      const pos = marker.getLatLng(), [x, y] = toXY(origin(), pos.lat, pos.lng);
+      const dist = Math.round(sp.total - projectOnPolyline(a.entry[0].centre, x, y).s);   // metres from the stop line, snapped to 1 m
+      live(busSpanTo(scenario(), id, which, dist));
+      const r = read();
+      if (r.sp) marker.setLatLng(ll(origin(), onArm(r.a, r.a.stopDist + (which === "start" ? r.sp.far : r.sp.near), entryOffset(r.a, 0))));
+      say();
+    });
+    marker.on("dragend", () => {
+      const g = gesture; gesture = null;
+      marker.unbindTooltip();
+      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { lastMerge = { key: "", t: 0 }; history.push(g.before); }
+      handleKey = ""; after();
+    });
+    marker.on("add", () => {
+      const hd = marker.getElement() && marker.getElement().querySelector(".bus-handle");
+      if (!hd) return;
+      hd.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 5 : 1;
+        const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? step : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -step : 0;
+        if (!d) return;
+        e.preventDefault(); e.stopPropagation();
+        const { sp } = read();
+        if (!sp) return;
+        commitMerge(busSpanTo(scenario(), id, which, Math.round(which === "start" ? sp.far : sp.near) + d), `bus:${id}:${which}`);
+        const el = busMarkers.get(`${id}:${which}`)?.getElement()?.querySelector(".bus-handle");
+        if (el) el.focus();
+      });
     });
   }
 
@@ -788,7 +857,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.medianCustom = h("div", { class: "ime-custom" }, ui.medianInput, h("span", { text: "m wide (0 = painted line)" }));
     medianRow.append(ui.medianCustom);
     ui.freeLeft = h("input", { type: "checkbox", role: "switch", "data-field": "free_left", "aria-label": "Free left (turn without waiting for the signal)", onchange: () => commit(E.setFreeLeft(scenario(), selected, ui.freeLeft.checked)) });
-    ui.kerbLeft = h("input", { type: "checkbox", role: "switch", "data-field": "kerb_lane_left_only", "aria-label": "Kerbside lane: left turns only", onchange: () => { if (!commit(E.setKerbLeftOnly(scenario(), selected, ui.kerbLeft.checked), "The kerbside lane needs at least 2 entry lanes.")) syncCard(); } });
+    ui.kerbLeft = h("input", { type: "checkbox", role: "switch", "data-field": "kerb_lane_left_only", "aria-label": "Kerbside lane: left turns only", onchange: () => { if (!commit(E.setKerbLeftOnly(scenario(), selected, ui.kerbLeft.checked), arm() && arm().bus_lane ? "Switch the bus lane off first: the kerbside lane cannot be both." : "The kerbside lane needs at least 2 entry lanes.")) syncCard(); } });
+    buildBusSection();
     ui.length = h("input", { type: "number", min: 40, max: 400, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
       onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); } });
     ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
@@ -840,6 +910,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         h("span", { class: "ime-lbl", text: "Free left (turn without waiting for the signal)" }), ui.freeLeft),
       ui.kerbRow = h("label", { class: "ime-row ime-switch ime-kerb-row", title: "The kerbside entry lane carries only left turns; through and right traffic use the other lanes" },
         h("span", { class: "ime-lbl", text: "Kerbside lane: left turns only" }), ui.kerbLeft),
+      ui.busCard,
       ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
@@ -857,6 +928,66 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     layoutCard();
     syncCard();
   }
+  /** The "Bus lane" section of the road card (v0.10): checkbox, whole / part of the road, the two distances and how strictly other traffic obeys it. */
+  function buildBusSection() {
+    const numField = (field, label, which) => h("input", { type: "number", min: 0, max: 400, step: 1, class: "ime-num bus-num", "data-field": field, "aria-label": label,
+      onchange: () => { const raw = ui[which].value, v = Number(raw); if (raw === "" || !Number.isFinite(v)) return syncCard(); commit(E.setBusLaneSpan(scenario(), selected, which === "busStart" ? { start_m: v } : { end_m: v })); syncCard(); } });
+    ui.busOn = h("input", { type: "checkbox", role: "switch", "data-field": "bus_lane", "aria-label": "Bus lane",
+      onchange: () => { const a = arm(); if (!commit(E.setBusLane(scenario(), selected, ui.busOn.checked), a ? E.busLaneBlock(scenario(), a) : null)) syncCard(); } });
+    ui.busLen = [["whole", "Whole road"], ["part", "Part of the road"]].map(([val, text]) => h("button", { type: "button", class: "ime-seg", "data-val": val, "data-field": "bus_len", "aria-pressed": "false", text,
+      onclick: () => commit(E.setBusLaneSpan(scenario(), selected, val === "whole" ? { whole: true } : { part: true })) }));
+    ui.busStart = numField("bus_start_m", "Bus lane starts this far from the junction, in metres", "busStart");
+    ui.busEnd = numField("bus_end_m", "Bus lane ends this far before the junction, in metres", "busEnd");
+    ui.busHint = h("div", { class: "bus-hint" });
+    ui.busComplyVal = h("output", { class: "bus-comply-val" });
+    ui.busComply = h("input", { type: "range", min: 0, max: 100, step: 5, class: "bus-range", "data-field": "bus_compliance", "aria-label": "Obeyed by other traffic, percent",
+      oninput: () => { commitMerge(E.setBusCompliance(scenario(), selected, Number(ui.busComply.value) / 100), `buscomp:${selected}`); ui.busComplyVal.textContent = `${ui.busComply.value}%`; syncBusHint(); } });
+    ui.busComplyHint = h("div", { class: "bus-hint" });
+    ui.busReason = h("div", { class: "bus-reason", hidden: true });
+    ui.busBody = h("div", { class: "bus-body" },
+      h("div", { class: "bus-len", role: "group", "aria-label": "Bus lane length" }, ui.busLen),
+      h("div", { class: "bus-fields" },
+        h("label", { class: "bus-field" }, h("span", { text: "Starts from the junction" }), h("span", { class: "bus-input" }, ui.busStart, h("em", { text: "m" }))),
+        h("label", { class: "bus-field" }, h("span", { text: "Ends before the junction" }), h("span", { class: "bus-input" }, ui.busEnd, h("em", { text: "m" })))),
+      ui.busHint,
+      h("div", { class: "bus-comply" },
+        h("div", { class: "bus-comply-head" }, h("span", { text: "Obeyed by other traffic" }), ui.busComplyVal),
+        ui.busComply,
+        h("div", { class: "bus-scale" }, h("span", { text: "Ignored" }), h("span", { text: "Strictly obeyed" })),
+        ui.busComplyHint));
+    ui.busCard = h("div", { class: "bus-card", "data-section": "bus-lane" },
+      h("label", { class: "bus-head" }, h("span", { class: "bus-swatch", "aria-hidden": "true" }), h("span", { class: "bus-title", text: "Bus lane" }), ui.busOn),
+      h("div", { class: "bus-sub", text: "Kerbside lane · buses only · same signals as everyone" }),
+      ui.busReason, ui.busBody);
+  }
+  function syncBusHint() {
+    const a = arm(); const bl = a && a.bus_lane;
+    if (!bl) return;
+    ui.busHint.textContent = `Or drag the blue handles on the map. The last ${bl.end_m} m stay open so left-turning traffic can move across.`;
+    const c = bl.compliance, tenths = Math.round((1 - c) * 10);
+    ui.busComplyHint.textContent = c >= 0.995 ? "Other vehicles keep out, except in the last stretch where they turn left."
+      : c <= 0.005 ? "Ignored: every other vehicle may drive in it, so buses queue with everyone."
+      : `About ${tenths} in 10 other vehicles drive in it anyway; buses behind them slow down.`;
+  }
+  function syncBusSection(a) {
+    const bl = a.bus_lane, why = E.busLaneBlock(scenario(), a);
+    ui.busCard.classList.toggle("on", !!bl);
+    ui.busOn.checked = !!bl; ui.busOn.disabled = !!why && !bl;
+    ui.busReason.hidden = !why; ui.busReason.textContent = why ? (bl ? `Not used here: ${why.charAt(0).toLowerCase()}${why.slice(1)}` : why) : "";
+    ui.busBody.hidden = !bl;
+    if (!bl) return;
+    const whole = bl.start_m == null;
+    for (const b of ui.busLen) b.setAttribute("aria-pressed", String(b.dataset.val === (whole ? "whole" : "part")));
+    ui.busStart.disabled = whole;
+    ui.busStart.max = String(Math.min(400, Math.round(a.length_m)));
+    ui.busEnd.max = String(Math.max(0, Math.min(200, Math.round(a.length_m) - 10)));
+    if (document.activeElement !== ui.busStart) ui.busStart.value = String(whole ? Math.min(400, Math.round(a.length_m)) : bl.start_m);
+    if (document.activeElement !== ui.busEnd) ui.busEnd.value = String(bl.end_m);
+    ui.busComply.value = String(Math.round(bl.compliance * 100));
+    ui.busComplyVal.textContent = `${Math.round(bl.compliance * 100)}%`;
+    syncBusHint();
+  }
+
   /** Typed bearing (0.01 deg resolution). */
   function setBearingTo(raw) {
     const a = arm(); if (!a) return;
@@ -972,6 +1103,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     for (const b of ui.way) b.setAttribute("aria-pressed", String(b.dataset.val === way));
     ui.freeLeft.checked = !!a.free_left; ui.freeLeft.disabled = nIn === 0 || scenario().control.type === "roundabout";
     ui.kerbRow.hidden = nIn < 2; ui.kerbLeft.checked = !!a.kerb_lane_left_only;
+    syncBusSection(a);
     if (document.activeElement !== ui.length) ui.length.value = String(+(+a.length_m).toFixed(2));
     const vols = scenario().movements.filter((mv) => mv.from_approach === a.id);
     const est = vols.length && vols.every((mv) => mv.volume_source === "estimated");

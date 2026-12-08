@@ -9,8 +9,9 @@ import math
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from imvt.engine import geometry
+from imvt.engine import geometry, signal_conflicts
 from imvt.models import (
+    DEFAULT_PCU_FACTORS,
     DEFAULT_VEHICLE_MIX,
     Approach,
     ApproachResult,
@@ -134,6 +135,8 @@ class _Mov:
     dests: list[tuple[str, float]] = field(default_factory=list)  # every destination road with its share
     cap_scale: float = 1.0  # capacity factor from the network layer (spillback from a blocked link)
     pf: float = 1.0  # HCM progression factor applied to the uniform delay (coordinated through movements)
+    bus_c: float | None = None  # compliance of this approach's bus lane (None = no active bus lane)
+    bus_pcu: float = 0.0  # PCU/h of buses; with an active bus lane ``v_pcu`` is the non-bus flow only
 
 
 def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
@@ -175,8 +178,119 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
                 dests=dests,
             )
         )
+    _setup_bus_lanes(scenario, movs, warnings)
     _share_lanes(movs)
     return movs, warnings
+
+
+# --------------------------------------------------------------------------
+# bus lanes (v0.10): a buses-only kerbside entry lane on part or all of a road, same signals as everyone
+# --------------------------------------------------------------------------
+def bus_mix(scenario: Scenario) -> tuple[float, float]:
+    """(share of buses in the vehicle mix, PCU of one bus)."""
+    mix = scenario.vehicle_mix or DEFAULT_VEHICLE_MIX
+    return mix.get("bus", 0.0), scenario.pcu_factors.get("bus", DEFAULT_PCU_FACTORS["bus"])
+
+
+def bus_lane_active(scenario: Scenario, a: Approach) -> bool:
+    """A bus lane only changes the model at signalised junctions, on roads that keep at least one other lane."""
+    return a.bus_lane is not None and a.lanes >= 2 and scenario.control.type == "signal" and not a.kerb_lane_left_only
+
+
+def bus_stretch(a: Approach) -> tuple[float, float]:
+    """(far end, near end) of the bus lane, metres from the stop line (the far end is the road length if whole)."""
+    bl = a.bus_lane
+    assert bl is not None
+    far = a.length_m if bl.start_m is None else min(bl.start_m, a.length_m)
+    return far, min(bl.end_m, far)
+
+
+def _setup_bus_lanes(scenario: Scenario, movs: list[_Mov], warnings: list[str]) -> None:
+    share, pcu_bus = bus_mix(scenario)
+    for mv in movs:
+        a = mv.approach
+        if mv.kind == "main" and bus_lane_active(scenario, a):
+            assert a.bus_lane is not None
+            mv.bus_c = a.bus_lane.compliance
+            mv.bus_pcu = mv.v_veh * share * pcu_bus
+            mv.v_pcu = max(0.0, mv.v_pcu - mv.bus_pcu)
+
+
+def _bus_label(a: Approach) -> str:
+    return a.name if a.name else f"Road {a.id}"
+
+
+def _lanes_text(n: float) -> str:
+    return f"{n:.1f}".rstrip("0").rstrip(".")
+
+
+def _bus_lane_notes(scenario: Scenario, movs: list[_Mov]) -> list[str]:
+    notes: list[str] = []
+    done: set[str] = set()
+    for a in scenario.approaches:
+        if a.bus_lane is None:
+            continue
+        if scenario.control.type != "signal":
+            notes.append(f"{_bus_label(a)}: bus lanes are modelled at signalised junctions only; ignored here")
+            continue
+        if a.lanes < 2 or a.id in done:
+            continue
+        if a.kerb_lane_left_only:
+            notes.append(f"{_bus_label(a)}: the kerbside lane is reserved for left turns, so the bus lane is ignored")
+            continue
+        done.add(a.id)
+        far, near = bus_stretch(a)
+        mv = next((m for m in movs if m.from_id == a.id and m.bus_c is not None), None)
+        lanes_gen = a.lanes - a.bus_lane.compliance
+        if mv is not None:
+            lanes_gen = float(mv.extra.get("lanes_gen", lanes_gen))
+        text = f"{_bus_label(a)}: bus lane over {far - near:.0f} m"
+        if a.bus_lane.start_m is not None:
+            text += f" ({near:.0f}-{far:.0f} m before the junction)"
+        plural = "" if abs(lanes_gen - 1) < 1e-9 else "s"
+        text += f" \u2014 other traffic has {_lanes_text(lanes_gen)} lane{plural} there"
+        if a.bus_lane.compliance < 1:
+            text += f" (about {round((1 - a.bus_lane.compliance) * 100)}% of other vehicles use the bus lane anyway)"
+        notes.append(text)
+    return notes
+
+
+def _eval_bus_groups(
+    scenario: Scenario, movs: list[_Mov], eff: list[float], cycle: float, t_h: float
+) -> None:
+    """Bus lane group of each bus-laned approach: one lane, the bus flow plus the non-compliant vehicles that use it,
+    through the shared signal. One lane group (HCM): v/c from the group flow and the flow-weighted lane capacity,
+    one delay for all its vehicles. Writes ``extra['bus_delay']`` on each of the approach's main movements."""
+    roads: dict[str, list[_Mov]] = {}
+    for mv in movs:
+        if mv.kind == "main" and mv.bus_c is not None:
+            roads.setdefault(mv.from_id, []).append(mv)
+    for items in roads.values():
+        c = items[0].bus_c or 0.0
+        flows = [m.bus_pcu + (1.0 - c) * m.v_pcu / max(0.1, float(m.extra.get("lanes_gen", 1.0))) for m in items]
+        total = sum(flows)
+        nb = float(items[0].extra.get("bus_stops_h", 0.0))
+        f_bb = bus_blockage_factor(1, nb) if nb > 0 else 1.0
+        if cycle <= 0 or total <= 0:
+            for m in items:
+                m.extra["bus_delay"] = DELAY_CAP_S if m.bus_pcu > 0 and cycle <= 0 else 0.0
+            continue
+        # flow-weighted lane capacity (PCU/h) and green ratio of the lane group
+        cap = gc = 0.0
+        for m, f in zip(items, flows, strict=True):
+            g = sum(eff[i] for i in _phase_indices(scenario, m))
+            cap += f / total * m.sat * f_bb * m.f_turn * g / cycle * m.cap_scale
+            gc += f / total * g / cycle
+        if cap <= 1e-9 or gc <= 0:
+            for m in items:
+                m.extra["bus_delay"] = DELAY_CAP_S if m.bus_pcu > 0 else 0.0
+            continue
+        x = total / cap
+        d1 = 0.5 * cycle * (1 - gc) ** 2 / max(1e-9, 1 - min(1.0, x) * gc)
+        d2 = 900.0 * t_h * ((x - 1) + math.sqrt((x - 1) ** 2 + 8 * K_INCR * I_UPSTREAM * x / (cap * t_h)))
+        for m in items:
+            m.extra["bus_delay"] = d1 + d2
+            m.extra["bus_x"] = x
 
 
 def kerb_left_only(a: Approach) -> bool:
@@ -204,6 +318,11 @@ def _share_lanes(movs: list[_Mov]) -> None:
             lanes -= 1
             if not items:
                 continue
+        c = items[0].bus_c
+        if c is not None and lanes >= 2:
+            lanes -= c  # the bus lane takes the kerbside lane from the vehicles that keep out of it
+        for i in items:
+            i.extra["lanes_gen"] = lanes
         total = sum(i.v_pcu for i in items)
         for i in items:
             # zero-volume movements get an equal share purely for informational capacity
@@ -455,6 +574,20 @@ def _apply_objects(scenario: Scenario, movs: list[_Mov], warnings: list[str]) ->
             mvs = [m for m in movs if m.from_id == o.road and m.kind == "main"]
             if not mvs:
                 continue
+            if mvs[0].bus_c is not None:
+                far, near = bus_stretch(a)
+                if near <= o.s_m <= far:
+                    share, _ = bus_mix(scenario)
+                    vol_all = sum(m.v_veh for m in movs if m.from_id == o.road and m.kind != "gs")
+                    rate = o.buses_per_hour if o.buses_per_hour is not None else vol_all * share
+                    nb = rate * o.stop_share.get("bus", 1.0)
+                    for m in mvs:
+                        m.extra["bus_stops_h"] = float(m.extra.get("bus_stops_h", 0.0)) + nb
+                    notes.append(
+                        f"{kind} on {o.road} ({o.s_m:.0f} m from the stop line) is inside the bus lane: "
+                        "it no longer blocks other traffic"
+                    )
+                    continue
             n_lanes = mvs[0].approach.lanes
             vol = sum(m.v_veh for m in movs if m.from_id == o.road and m.kind != "gs")
             weights = {id(m): 1.0 for m in mvs}
@@ -733,9 +866,16 @@ def evaluate(
             mv.los = _los(mv.delay, mv.x, LOS_UNSIG)
     notes += _free_left_notes(scenario, movs)
 
+    # ---- bus lane groups (signal control only) ----
+    if ctl.type == "signal":
+        _eval_bus_groups(scenario, main, eff, cycle, t_h)
+    notes += _bus_lane_notes(scenario, movs)
+
     # ---- finalize per-movement ----
     results: list[MovementResult] = []
     over: list[str] = []
+    bus_share, _ = bus_mix(scenario)
+    bus_n = bus_sum = oth_n = oth_sum = 0.0
     for mv in movs:
         if mv.v_veh <= 0:
             mv.x, mv.delay, mv.los = 0.0, 0.0, "A"
@@ -749,6 +889,15 @@ def evaluate(
         mv.delay = delay
         mv.x = vc
         mv.queue = _finite(mv.v_pcu * delay / 3600.0 * QUEUE_M_PER_VEH / max(mv.lane_share, 1.0), 1e6)
+        # buses vs everyone else (a bus lane gives buses their own lane group; otherwise the movement's delay)
+        gen_delay, bus_delay = delay, delay
+        if mv.bus_c is not None and "bus_delay" in mv.extra:
+            bus_delay = _finite(float(mv.extra["bus_delay"]) + (mv.extra_delay if mv.v_veh > 0 else 0.0), DELAY_CAP_S)
+            mv.delay = (1.0 - bus_share) * gen_delay + bus_share * bus_delay
+        bus_n += mv.v_veh * bus_share
+        bus_sum += mv.v_veh * bus_share * bus_delay
+        oth_n += mv.v_veh * (1.0 - bus_share)
+        oth_sum += mv.v_veh * (1.0 - bus_share) * gen_delay
         if vc > 1 and mv.v_veh > 0 and mv.kind == "main":
             over.append(f"{mv.from_id}:{mv.turn}")
         results.append(
@@ -758,10 +907,10 @@ def evaluate(
                 to_approach=mv.to_id,
                 split=_split_report(mv),
                 volume_vph=mv.v_veh,
-                volume_pcu=mv.v_pcu,
+                volume_pcu=mv.v_pcu + mv.bus_pcu,
                 capacity_pcu=_finite(mv.c, 1e9),
                 v_c=vc,
-                delay_s=delay,
+                delay_s=mv.delay,
                 queue_m=mv.queue,
                 los=mv.los,
                 grade_separated=mv.kind == "gs",
@@ -769,6 +918,10 @@ def evaluate(
         )
     if over:
         warnings.append("oversaturated movements (v/c > 1): " + ", ".join(over))
+    # v0.10 signal plan: conflicting greens in one phase (warning only)
+    if ctl.type == "signal":
+        warnings.extend(signal_conflicts.describe(scenario, c) for c in signal_conflicts.phase_conflicts(scenario))
+    # end v0.10 signal plan
 
     # ---- approaches ----
     app_results: list[ApproachResult] = []
@@ -812,6 +965,8 @@ def evaluate(
         signal_timing=timing,
         warnings=warnings,
         notes=notes,
+        bus_delay_s=_finite(bus_sum / bus_n, DELAY_CAP_S) if bus_n > 0 else None,
+        other_delay_s=_finite(oth_sum / oth_n, DELAY_CAP_S) if oth_n > 0 and bus_n > 0 else None,
     )
 
 

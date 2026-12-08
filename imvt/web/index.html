@@ -93,9 +93,14 @@
     <div class="jpicker-row" id="jpicker-row" hidden>
       <div class="jpicker" id="jpicker" role="tablist" aria-label="Junctions in this network"></div>
       <span class="jp-hint" id="jp-hint"></span>
+      <div class="view-switch" id="view-switch" role="group" aria-label="Workspace view">
+        <button type="button" id="view-map-btn" data-view="map" aria-pressed="true">Map</button>
+        <button type="button" id="view-plan-btn" data-view="plan" aria-pressed="false" aria-controls="signal-plan">Signal plan</button>
+      </div>
     </div>
 
     <section id="workspace-card" class="stage-wrap" aria-label="Junction workspace">
+      <div class="sp-view" id="signal-plan" role="region" aria-label="Signal plan" hidden></div>
       <div class="stage">
         <div class="ws-maps" id="ws-maps" data-split="0">
           <figure class="ws-pane" id="pane-baseline" data-design="baseline">

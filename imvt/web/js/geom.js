@@ -420,6 +420,7 @@ function buildArms(scenario, roundabout) {
     const off = [clamp(Number(ao[0]) || 0, -MAX_OFFSET, MAX_OFFSET), clamp(Number(ao[1]) || 0, -MAX_OFFSET, MAX_OFFSET)];
     return { id: a.id, role: a.role || "main", serviceOf: a.service_of || null, flyover: isOver(a), gradeSep: gradeSepOf(a), oneWay, kerbPlus, kerbMinus, off, shape: Array.isArray(a.shape) ? a.shape : [], _ax: null, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
              freeLeftFlag: !!a.free_left && !roundabout, leftOnlyFlag: !!a.kerb_lane_left_only && !roundabout && nEntry >= 2, leftOnly: false,
+             busLane: !roundabout && scenario.control && scenario.control.type === "signal" && a.bus_lane && nEntry >= 2 && oneWay !== "exit" ? { start: Number.isFinite(a.bus_lane.start_m) ? a.bus_lane.start_m : null, end: Number.isFinite(a.bus_lane.end_m) ? a.bus_lane.end_m : 30, compliance: Number.isFinite(a.bus_lane.compliance) ? a.bus_lane.compliance : 0.7 } : null,
              speedKmh: clamp(Number(a.speed_kmh) || 40, 10, 120), stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
   });
   // stop-line distance: clear of the neighbouring road's kerb at both corners (arms with near-equal bearings, e.g. a main road and its
@@ -838,7 +839,7 @@ export function buildGeometry(scenario) {
 
   const outArms = arms.map((a) => ({
     id: a.id, role: a.role, serviceOf: a.serviceOf, flyover: a.flyover, gradeSep: a.gradeSep, oneWay: a.oneWay, kerbPlus: a.kerbPlus, kerbMinus: a.kerbMinus, off: a.off, bearing: a.bearing, name: a.name, curved: !!a._ax, axis: a._ax ? a._ax.pts : null, _ax: a._ax, entry: a.entry, exit: a.exit,
-    kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, speedKmh: a.speedKmh,
+    kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, busLane: a.leftOnly ? null : a.busLane, speedKmh: a.speedKmh,
     stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),
   }));

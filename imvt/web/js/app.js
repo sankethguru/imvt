@@ -20,6 +20,8 @@ import { designHeadline, formatClock } from "./headline.js";
 import * as NE from "./network-edit.js";
 import { createNetworkTools } from "./network-tools.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
+import { createSignalPlan } from "./signal-plan-view.js";
+import { applyPreset as applySignalPreset, phaseLabel as signalPhaseLabel, moveLabel as signalMoveLabel } from "./signal-plan.js";
 
 const STORE_KEY = "imvt.state.v1";
 const FRESH_KEY = "imvt.fresh.v1"; // set by Start fresh: a reload stays empty instead of loading the demo junction
@@ -1307,6 +1309,9 @@ function buildStrip(pane) {
   const tile = (k, label, unit) => h("div", { className: "m-tile" },
     h("span", { className: "m-k", text: label }),
     h("span", { className: "m-v" }, h("b", { "data-v": k, text: "0" }), h("small", { "data-u": k, text: unit })));
+  const busTile = (k, label, kind) => h("div", { className: `m-tile bus-tile ${kind}`, "data-tile": k, hidden: true },   // v0.10: only while a road has a bus lane
+    h("span", { className: "m-k", text: label }),
+    h("span", { className: "m-v" }, h("b", { "data-v": k, text: "\u2013" }), h("small", { "data-u": k, text: "s" })));
   const spark = h("canvas", { className: "m-spark", width: "240", height: "56", "aria-label": "Queue over the last 60 seconds", role: "img" });
   el.replaceChildren(
     h("div", { className: "m-name" }, h("span", { className: "dot " + (pane === "baseline" ? "a" : "b") }),
@@ -1314,8 +1319,16 @@ function buildStrip(pane) {
         h("span", { "data-v": "name", text: pane === "baseline" ? "Current design" : DESIGN_LABEL[pane] }),
         h("span", { className: "m-vehicles", "data-v": "vehicles", "aria-live": "off", text: "" }))),
     tile("tp", "Throughput", "veh/min"), tile("q", "Queue", "vehicles"), tile("d", "Avg delay", "s"),
+    busTile("bd", "Avg delay \u00b7 buses", "bus"), busTile("od", "Avg delay \u00b7 other traffic", "other"),
     h("div", { className: "m-tile spark" }, h("span", { className: "m-k", text: "Queue, last 60 s" }), spark));
   ws.strips[pane] = { el, spark };
+}
+
+/** Does design `key` (a scenario or a network) have a bus lane on any road? */
+function designHasBusLane(key) {
+  const net = state.networks[key];
+  const list = net ? net.junctions.map((j) => j.scenario) : [state.scenarios[key]];
+  return list.some((sc) => sc && (sc.approaches || []).some((a) => a.bus_lane));
 }
 
 function paintStrip(pane, key, st) {
@@ -1331,6 +1344,12 @@ function paintStrip(pane, key, st) {
   set("tp", String(Math.round(st.throughput_vpm)));
   set("q", String(st.queue));
   set("d", String(Math.round(st.avg_delay_s)));
+  // buses vs other traffic (v0.10): shown only while a road in this design has a bus lane
+  const showBus = designHasBusLane(key);
+  s.el.classList.toggle("with-bus", showBus);
+  for (const t of s.el.querySelectorAll(".bus-tile")) t.hidden = !showBus;
+  const dtxt = (x) => (Number.isFinite(x) ? String(Math.round(x)) : "\u2013");
+  set("bd", dtxt(st.bus_delay_s)); set("od", dtxt(st.other_delay_s));
   const u = s.el.querySelector('[data-u="q"]');
   const ut = `avg ${st.avgQueue.toFixed(0)}${st.jammed ? ` · ${st.jammed} jammed` : ""}`;
   if (u && u.textContent !== ut) u.textContent = ut;
@@ -1762,7 +1781,41 @@ function previewSection(s) {
       h("span", {}, h("i", { style: "background:#2bb673" }), "Green in selected phase")));
 }
 
+/* ---------- v0.10 signal plan view (Map | Signal plan switch) ---------- */
+const signalUI = { view: null, mode: "map" };
+function ensureSignalView() {
+  if (signalUI.view) return signalUI.view;
+  const host = $("signal-plan");
+  if (!host) return null;
+  signalUI.view = createSignalPlan({
+    host,
+    getScenario: () => cur(),
+    getJunctionId: () => (junctionOfDesign(state.active) ? junctionOfDesign(state.active).id : state.activeJ),
+    getDesignLabel: () => (state.compare ? DESIGN_LABEL[state.active] : ""),
+    onChange: () => touch(),
+    confirmFn: confirmDialog,
+    makeSignal: () => { const sc = cur(); if (!sc) return; sc.control.type = "signal"; if (!sc.control.phases.length) applySignalPreset(sc, "opposite"); touch(); signalRefresh(true); },
+  });
+  return signalUI.view;
+}
+function signalRefresh(force = false) {
+  if (signalUI.mode !== "plan") return;
+  const v = ensureSignalView();
+  if (v) force ? v.render() : v.refresh();
+}
+function setView(mode) {
+  signalUI.mode = mode === "plan" ? "plan" : "map";
+  const plan = signalUI.mode === "plan";
+  const stage = document.querySelector("#workspace-card .stage");
+  if ($("signal-plan")) $("signal-plan").hidden = !plan;
+  if (stage) stage.hidden = plan;
+  for (const b of document.querySelectorAll("#view-switch button")) b.setAttribute("aria-pressed", b.dataset.view === signalUI.mode ? "true" : "false");
+  if (plan) signalRefresh(true);
+  else window.dispatchEvent(new Event("resize"));   // the map was hidden: let it re-measure
+}
+
 function updatePreview() {
+  signalRefresh();
   const s = cur();
   if (!preview.host || !preview.host.isConnected || !s) return;
   try {
@@ -1877,30 +1930,11 @@ function controlSection(s) {
       h("label", { className: "field check" }, checkbox("Auto timing (Webster)", c.auto_timing, (v) => { c.auto_timing = v; touch(); }), "Auto timing (Webster)"),
     ));
     if (c.auto_timing) sec.append(h("p", { className: "hint", text: "Greens are recomputed by Webster's method; the values below are used as a starting point." }));
-    const phases = h("div", {});
-    const allowed = s.movements.filter((m) => m.allowed && !m.grade_separated);
-    c.phases.forEach((p, i) => {
-      const moves = h("div", { className: "phase-moves" });
-      for (const m of allowed) {
-        const on = p.movements.some((r) => r.from_approach === m.from_approach && r.turn === m.turn);
-        const lbl = `${m.from_approach} ${TURN_LABELS[m.turn]}`;
-        const cb = checkbox(`Phase ${i + 1} serves ${lbl}`, on, (v) => {
-          p.movements = p.movements.filter((r) => !(r.from_approach === m.from_approach && r.turn === m.turn));
-          if (v) p.movements.push({ from_approach: m.from_approach, turn: m.turn });
-          touch(); renderProblems();
-        });
-        moves.append(h("label", {}, cb, lbl));
-      }
-      phases.append(h("div", { className: "phase" },
-        h("div", { className: "phase-head" },
-          h("strong", { text: `Phase ${i + 1}` }),
-          textInput(`Phase ${i + 1} name`, p.name, (v) => { p.name = v; save(); }),
-          field("Green (s)", numField(`Phase ${i + 1} green seconds`, p.green_s, (v) => { p.green_s = v; touch(); }, { min: 5, max: 180, step: 1 })),
-          h("button", { type: "button", className: "small danger", "aria-label": `Remove phase ${i + 1}`, onclick: () => { c.phases.splice(i, 1); touch(); renderEditor(); }, text: "Remove" })),
-        moves));
-    });
-    sec.append(phases,
-      h("button", { type: "button", onclick: () => { c.phases.push({ name: `Phase ${c.phases.length + 1}`, green_s: 30, movements: [] }); touch(); renderEditor(); }, text: "+ Add phase" }),
+    // v0.10: the phases are edited in the Signal plan view; this is a read-only summary with a link to it
+    const summary = h("ol", { className: "phase-summary" });
+    c.phases.forEach((p, i) => summary.append(h("li", { text: `${signalPhaseLabel(p, i)} \u00B7 ${p.green_s} s green: ${p.movements.length ? p.movements.map((r) => signalMoveLabel(s, r)).join(", ") : "all red"}` })));
+    sec.append(summary,
+      h("button", { type: "button", id: "edit-in-signal-plan", text: "Edit in Signal plan", onclick: () => { setView("plan"); const b = $("signal-plan"); if (b) b.scrollIntoView({ block: "start" }); } }),
       h("div", { id: "phase-problems", "aria-live": "polite" }));
   } else if (c.type === "roundabout") {
     sec.append(h("div", { className: "field-grid" },
@@ -2011,6 +2045,20 @@ function metricCard(title, baseTxt, propTxt, delta, up) {
       h("span", { className: "val prop", "aria-label": "Option B", text: propTxt })),
     h("div", { className: `delta ${delta.direction} ${up}`, text: delta.text }));
 }
+/** "Avg delay · buses" and "Avg delay · other traffic" cards (v0.10), only when the results have buses. */
+function busCards(b, p) {
+  if (!designHasBusLane("baseline") && !designHasBusLane("proposed")) return [];
+  if (!Number.isFinite(b.bus_delay_s) && !(p && Number.isFinite(p.bus_delay_s))) return [];
+  const one = (title, key, cls) => {
+    const bv = b[key], pv = p ? p[key] : null;
+    const fmt = (x) => (Number.isFinite(x) ? `${f1(x)} s` : "n/a");
+    const card = p ? metricCard(title, fmt(bv), fmt(pv), formatDelta((pv ?? 0) - (bv ?? 0), { unit: "s" }), dirOf((pv ?? 0) - (bv ?? 0))) : metricCard(title, fmt(bv));
+    card.classList.add("bus-card-metric", cls);
+    card.dataset.metric = key;
+    return card;
+  };
+  return [one("Avg delay \u00b7 buses", "bus_delay_s", "bus"), one("Avg delay \u00b7 other traffic", "other_delay_s", "other")];
+}
 const dirOf = (d) => (d > 0 ? "up" : d < 0 ? "down" : "same");
 const f1 = (n) => (Number.isFinite(n) ? n.toFixed(1) : "n/a");
 
@@ -2033,7 +2081,8 @@ function renderResults(keepTab = null) {
         metricCard("Level of service", b.los),
         metricCard("Worst v/c", b.worst_v_c.toFixed(2)),
         metricCard("Total delay", `${f1(b.total_delay_veh_h)} veh-h`),
-        metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`)));
+        metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`),
+        ...busCards(b, null)));
   } else {
     const dDelay = p.avg_delay_s - b.avg_delay_s;
     const dVC = p.worst_v_c - b.worst_v_c;
@@ -2047,6 +2096,7 @@ function renderResults(keepTab = null) {
         metricCard("Worst v/c", b.worst_v_c.toFixed(2), p.worst_v_c.toFixed(2), formatDelta(dVC, { digits: 2 }), dirOf(dVC)),
         metricCard("Total delay", `${f1(b.total_delay_veh_h)} veh-h`, `${f1(p.total_delay_veh_h)} veh-h`, formatDelta(dTot, { unit: "veh-h" }), dirOf(dTot)),
         metricCard("Throughput", `${Math.round(b.throughput_vph)} veh/h`, `${Math.round(p.throughput_vph)} veh/h`, formatDelta(dThr, { digits: 0, unit: "veh/h", higherIsBetter: true }), dirOf(dThr)),
+        ...busCards(b, p),
       ));
   }
 
@@ -2371,6 +2421,7 @@ function setTab(name, { silent = false } = {}) {
   if (advancedOpen() && !silent) renderEditor();
   if (!state.split && ws.maps.baseline) { mountPane("baseline"); refreshEditors(); }
   if (!silent) { renderTrafficIfOpen(); refreshNetworkChrome(); }
+  signalRefresh();
   updateTags(); updateBadge(); uiTick(true);
 }
 function updateButtons() {
@@ -2447,6 +2498,7 @@ function wire() {
       });
     }).observe($("ws-maps"));
   }
+  for (const b of document.querySelectorAll("#view-switch button")) b.addEventListener("click", () => setView(b.dataset.view));
   $("compare-add-btn").addEventListener("click", () => enableCompare());
   $("remove-b-btn").addEventListener("click", disableCompare);
   $("compare-btn").addEventListener("click", onCompare);
