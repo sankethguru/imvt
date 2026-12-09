@@ -17,6 +17,7 @@ from imvt.models import (
     ApproachResult,
     Movement,
     MovementResult,
+    Placement,
     Results,
     Scenario,
     SignalTiming,
@@ -29,6 +30,40 @@ from imvt.models import (
 SAT_FLOW_PER_M = 525.0
 # Turn adjustment factors (HCM-style left/right turn adjustments; u-turn is judgement).
 TURN_FACTORS = {"through": 1.0, "left": 0.90, "right": 0.85, "u_turn": 0.70}
+# v0.12 corner radius -------------------------------------------------------------------------------------------
+# The left-turn adjustment follows the kerb radius of the turn (a tight corner slows the turn, a wide one speeds it up).
+# The automatic radius keeps the plain 0.90; with explicit radii the factor is 0.90 at the 10 m reference and moves
+# 0.004 per metre of radius (mild), kept within 0.82 - 0.96.
+CORNER_REF_RADIUS_M = 10.0
+LEFT_FACTOR_PER_M = 0.004
+LEFT_FACTOR_RANGE = (0.82, 0.96)
+
+
+def corner_radius_m(a: Approach, b: Approach | None) -> float | None:
+    """Kerb radius of the turn from road ``a`` into road ``b``: the average of their radii.
+
+    Automatic counts as 10 m; None when both are automatic.
+    """
+    ra = a.corner_radius_m
+    rb = b.corner_radius_m if b is not None else None
+    if ra is None and rb is None:
+        return None
+    return ((CORNER_REF_RADIUS_M if ra is None else ra) + (CORNER_REF_RADIUS_M if rb is None else rb)) / 2
+
+
+def left_turn_factor(radius_m: float | None) -> float:
+    """HCM-style left-turn saturation factor for a kerb radius in metres (None = automatic = 0.90); monotone."""
+    if radius_m is None:
+        return TURN_FACTORS["left"]
+    lo, hi = LEFT_FACTOR_RANGE
+    return min(hi, max(lo, TURN_FACTORS["left"] + LEFT_FACTOR_PER_M * (radius_m - CORNER_REF_RADIUS_M)))
+
+
+def _turn_factor(turn: str, a: Approach, b: Approach | None) -> float:
+    return left_turn_factor(corner_radius_m(a, b)) if turn == "left" else TURN_FACTORS[turn]
+
+
+# v0.12 end of corner radius
 # Start-up lost time per phase, s (HCM 2000 l1 default ~2 s) - effective green = G + Y - this.
 STARTUP_LOST_S = 2.0
 # HCM 2000 eq. 16-20 incremental delay parameters: k (pre-timed) and I (isolated).
@@ -174,7 +209,8 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
                 v_veh=m.volume_vph,
                 v_pcu=m.volume_vph * pcu,
                 kind=kind,
-                f_turn=TURN_FACTORS[m.turn],
+                # v0.12 corner radius: the left-turn factor follows the kerb radius
+                f_turn=_turn_factor(m.turn, a, appr.get(dest)),
                 sat=SAT_FLOW_PER_M * a.lane_width_m,
                 dests=dests,
             )
@@ -632,6 +668,7 @@ def _apply_objects(scenario: Scenario, movs: list[_Mov], warnings: list[str]) ->
             f"Speed breaker on {o.road} ({o.speed_kmh:.0f} km/h on a {road_kmh:.0f} km/h road) "
             f"adds about {d:.1f} s of delay per vehicle"
         )
+    notes += _apply_lane_dividers(scenario, movs)
     return notes
 
 
@@ -1107,4 +1144,95 @@ def _apply_lane_changes(scenario: Scenario, movs: list[_Mov], inflow_cap: dict[s
                 m.cap_scale = min(m.cap_scale, r)
             note += f"; the {pretty(demand)} PCU/h that leaves here is more, so discharge from the junction is limited"
         notes.append(note)
+    return notes
+
+
+# --------------------------------------------------------------------------
+# v0.12 lane dividers
+# --------------------------------------------------------------------------
+DIVIDER_NEAR_M = 60.0  # a divider that starts this close to the stop line (or nearer) locks lane use at the stop line
+DIVIDER_FLU = 0.9  # lane utilisation factor of a hard divider (concrete / bollards); painted: 1 - 0.1 x lane discipline
+DIVIDER_FLU_MIN = 0.8
+
+
+def divider_runs(a: Approach, side: str, line: int, s0: float, s1: float) -> list[tuple[float, float]]:
+    """The parts of ``[s0, s1]`` (m from the stop line) where BOTH lanes either side of lane line ``line`` exist,
+    given the road's v0.11 lane changes (the kerbside lane of the pair is slot ``n0 - line`` counted from the
+    centre line). Twin of ``dividerRuns`` in ``objects.js``."""
+    direction = "in" if side == "entry" else "out"
+    if not lane_changes.steps(a, direction):
+        return [(s0, s1)]
+    n0 = a.lanes if side == "entry" else a.exit_lanes
+    slot = n0 - line
+    runs: list[tuple[float, float]] = []
+    start: float | None = None
+    k = 0
+    while True:
+        x = min(s0 + k * 0.5, s1)
+        on = lane_changes.lanes_at(a, direction, x) > slot + 0.5 + 1e-9
+        if on and start is None:
+            start = x
+        if not on and start is not None:
+            if x - start > 0.5:
+                runs.append((start, x))
+            start = None
+        if x >= s1:
+            break
+        k += 1
+    if start is not None and s1 - start > 0.5:
+        runs.append((start, s1))
+    return runs
+
+
+def valid_divider(a: Approach, o: Placement) -> bool:
+    """Does lane divider ``o`` have two lanes in its direction and an existing lane line?"""
+    n = a.exit_lanes if o.side == "exit" else (0 if a.exit_only else a.lanes)
+    return n >= 2 and 1 <= o.lane_line <= n - 1
+
+
+def _apply_lane_dividers(scenario: Scenario, movs: list[_Mov]) -> list[str]:
+    """Lane dividers lock lane use near the stop line: a lane utilisation factor (fLU) on the movements of that road.
+
+    Concrete and bollards: 0.9. Painted is advisory, so the penalty scales with the lane discipline d: 1 - 0.1 d.
+    Only entry-side dividers that start within the last 60 m before the stop line count; the others are noted.
+    """
+    notes: list[str] = []
+    appr = {a.id: a for a in scenario.approaches}
+    factor: dict[str, float] = {}
+    d = scenario.lane_discipline
+    for o in scenario.objects:
+        if o.type != "lane_divider":
+            continue
+        a = appr[o.road]
+        side = "entry" if o.side == "entry" else "exit"
+        if not valid_divider(a, o):
+            notes.append(f"Lane divider on {o.road} ignored: its direction has fewer than two lanes")
+            continue
+        runs = divider_runs(a, side, o.lane_line, o.s_m, o.s_m + o.length_m)
+        what = f"Lane divider ({o.divider_style}) on {o.road} between lanes {o.lane_line} and {o.lane_line + 1}"
+        if not runs:
+            notes.append(f"{what} lies where one of the two lanes does not exist: no effect")
+            continue
+        if sum(b - a0 for a0, b in runs) < o.length_m - 0.75:
+            what += " (shortened to where both lanes exist)"
+        if side == "exit":
+            notes.append(f"{what} is on the exit side: no capacity effect (weaving on exit roads is not modelled)")
+            continue
+        if min(r[0] for r in runs) >= DIVIDER_NEAR_M:
+            notes.append(f"{what} starts more than {DIVIDER_NEAR_M:.0f} m from the stop line: no capacity effect")
+            continue
+        penalty = 0.1 * (d if o.divider_style == "painted" else 1.0)
+        f = 1.0 - penalty
+        factor[o.road] = max(DIVIDER_FLU_MIN, factor.get(o.road, 1.0) * f)
+        how = "nobody may cross it"
+        if o.divider_style == "painted":
+            how = f"scaled by the lane discipline ({d:.2f}), since a painted line is advisory"
+        notes.append(
+            f"{what} locks lane use near the stop line ({how}): lane utilisation factor fLU = {f:.2f} on {o.road}"
+        )
+    for road, f in factor.items():
+        for mv in movs:
+            if mv.from_id == road and mv.kind == "main":
+                mv.sat *= f
+                mv.f_obj *= f
     return notes

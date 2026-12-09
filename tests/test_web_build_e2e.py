@@ -90,7 +90,7 @@ def test_palette_ghost_place_stretch_select_undo(browser, base_url):
         pg.click("#map .ime-btn[aria-label^='Build']")
         pg.wait_for_selector(".imb-palette:not([hidden])")
         assert [h.inner_text() for h in pg.locator(".imb-cat h4").all()] == ["TRANSIT", "BARRIERS", "SIGNS"]
-        assert pg.locator(".imb-item").count() == 6
+        assert pg.locator(".imb-item").count() == 7   # v0.12: + Lane divider (under Barriers)
         assert all(b["height"] >= 44 and b["width"] >= 44 for b in (t.bounding_box() for t in pg.locator(".imb-item").all()))
         # ghost: green with a distance on the road, red with a reason inside the junction
         pg.click(".imb-item[data-key='bus_stop']")

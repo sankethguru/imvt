@@ -73,7 +73,7 @@ import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from imvt.engine import analytic, lane_changes
@@ -109,6 +109,36 @@ def road_speed_ms(a: Approach) -> float:
 
 def _speed_attr(v: float) -> str:
     return f"{v:.3f}"
+
+
+# v0.12 corner radius -------------------------------------------------------------------------------------------
+# A road's ``corner_radius_m`` becomes the node's ``radius`` (netconvert rounds the junction with it: a larger radius
+# sets the stop lines back, as in the sim); a left turn between roads with an explicit radius gets the connection
+# speed v = sqrt(a_lat * R).
+CORNER_A_LAT = 2.5
+
+
+def _node_radius(sc: Scenario) -> float | None:
+    """Node ``radius``: the mean of the roads' radii (automatic counts as 10 m); None when every road is automatic."""
+    if all(a.corner_radius_m is None for a in sc.approaches):
+        return None
+    vals = [analytic.CORNER_REF_RADIUS_M if a.corner_radius_m is None else a.corner_radius_m for a in sc.approaches]
+    return round(sum(vals) / len(vals), 2)
+
+
+def _corner_speed_attr(sc: Scenario, lk: _Link) -> str | None:
+    """Connection ``speed`` of a left turn with an explicit kerb radius (sqrt(a_lat * R), capped), else None."""
+    if lk.turn != "left":
+        return None
+    appr = {a.id: a for a in sc.approaches}
+    a, b = appr.get(lk.from_id), appr.get(lk.to_id)
+    r = analytic.corner_radius_m(a, b) if a is not None else None
+    if r is None:
+        return None
+    return _speed_attr(min(road_speed_ms(a), math.sqrt(CORNER_A_LAT * r)))
+
+
+# v0.12 end of corner radius
 NETCONVERT_TIMEOUT_S = 120
 SUMO_TIMEOUT_S = 600
 LATERAL_RESOLUTION = 0.8
@@ -205,6 +235,7 @@ class _Seg:
     bay: bool = False  # carries an extra kerbside lane for a bus bay
     bus: bool = False  # the kerbside lane of this segment is a bus lane (``allow="bus"``)
     lanes: int = 0  # lane count of this segment (v0.11 lane changes; 0 = the count at the junction)
+    divide: list[tuple[int, str]] = field(default_factory=list)  # v0.12 lane dividers: (SUMO lane index, style)
 
 
 @dataclass
@@ -274,6 +305,8 @@ def _layout(scenario: Scenario) -> _Layout:
             pts = {o.s_m - BREAKER_HALF_M, o.s_m + BREAKER_HALF_M}
         elif o.type == "bus_stop" and o.stop_kind == "bay":
             pts = {o.s_m - BAY_RUNWAY_M, o.s_m + BAY_APPROACH_M}
+        elif o.type == "lane_divider":
+            pts = {o.s_m, o.s_m + o.length_m}   # v0.12: the arm is split at both ends of a divider
         else:
             continue
         cuts.setdefault(o.road, set()).update(round(x, 1) for x in pts)
@@ -334,6 +367,7 @@ def _layout(scenario: Scenario) -> _Layout:
                 base = "in_" if side == "in" else "out_"
                 edge = f"{base}{a.id}" if k == 0 else f"{base}{a.id}_u{k}"
                 segs.append(_Seg(edge, lo, hi, closed, speed, k, bay, bus and (n - 1) not in closed, n))
+            _mark_dividers(scenario, a, side, segs)   # v0.12
             if side == "in":
                 segs.reverse()  # travel order: far end first, junction last
             chains[(a.id, side)] = segs
@@ -414,6 +448,7 @@ def _layout(scenario: Scenario) -> _Layout:
         elif a.lanes >= 2 and a.kerb_lane_left_only:
             notes.append(f"Bus lane on {a.id} ignored: the kerbside lane is reserved for left turns")
     notes += lane_change_notes(scenario)
+    notes += divider_notes(scenario, chains)
     notes = analytic.ban_notes(scenario) + notes
     return _Layout(cut_list, chains, stops, warnings, notes)
 
@@ -566,6 +601,8 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     ntype = {"signal": "traffic_light", "roundabout": "priority", "uncontrolled": "right_before_left"}[ctl.type]
     nodes = ET.Element("nodes")
     centre = ET.SubElement(nodes, "node", id="C", x="0", y="0", type=ntype)
+    if (rad := _node_radius(scenario)) is not None:   # v0.12 corner radius
+        centre.set("radius", str(rad))
     if ctl.type == "signal":
         centre.set("tl", "C")
     if ctl.type == "roundabout":
@@ -581,6 +618,7 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     nod = outdir / "imvt.nod.xml"
     _write(nodes, nod)
 
+    painted_allow = _painted_allow(bool(_bus_compliance(scenario)))   # v0.12
     # ---- edges ----
     edges = ET.Element("edges")
     for a in scenario.approaches:
@@ -612,6 +650,7 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                     ET.SubElement(el, "lane", index=str(ln), disallow="all")
                 if g.bus:
                     ET.SubElement(el, "lane", index=str(n - 1), allow="bus")   # the bus lane: kerbside = left-most lane
+                _divider_lane_attrs(el, g, painted_allow)
     decks = _rotary_decks(scenario)
     for dk in decks:
         attrs = {"from": dk.from_node, "to": dk.to_node, "shape": _shape_attr(dk.shape)}
@@ -625,6 +664,8 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     for lk in links:
         attrs = {"from": f"in_{lk.from_id}", "to": f"out_{lk.to_id}",
                  "fromLane": str(lk.from_lane), "toLane": str(lk.to_lane)}
+        if (spd := _corner_speed_attr(scenario, lk)) is not None:   # v0.12 corner radius
+            attrs["speed"] = spd
         if ctl.type == "signal":
             attrs["tl"] = "C"
             attrs["linkIndex"] = str(lk.index)
@@ -669,6 +710,11 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
         for cls in classes:
             if cls != "bus":
                 ET.SubElement(routes, "vType", id=f"{cls}_ig", **{**VTYPES[cls], "vClass": "bus"})
+    painted = _painted_keys(lay)
+    if painted and scenario.lane_discipline < 1.0:  # v0.12: ignorers of painted lines get a vClass they may cross with
+        for cls in classes:
+            if cls != "bus":
+                ET.SubElement(routes, "vType", id=f"{cls}_pd", **{**VTYPES[cls], "vClass": PAINTED_IGNORER_CLASS})
     for idx, m in enumerate(keep):
         if m.v_veh <= 0:
             continue
@@ -684,8 +730,13 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                     rate = _override_rate(bus_override, lay, keep, m, to_id, share, rate)
                 if rate <= 0 or share <= 0:
                     continue
-                for tag, part in _bus_lane_split(cls, m.from_id, bus_c):
-                    for suffix, p, chosen in _stop_variants(route_stops, cls, ignores=tag != ""):
+                splits = [
+                    (tag0 + ptag, part0 * ppart, tag0 != "")
+                    for tag0, part0 in _bus_lane_split(cls, m.from_id, bus_c)
+                    for ptag, ppart in _painted_split(scenario, painted, cls, tag0, {(m.from_id, "in"), (to_id, "out")})
+                ]
+                for tag, part, ign in splits:
+                    for suffix, p, chosen in _stop_variants(route_stops, cls, ignores=ign):
                         r = rate * part * p
                         if r <= 1e-9:
                             continue
@@ -1351,6 +1402,8 @@ def build_network_files(
         ctl = nj.sc.control
         ntype = {"signal": "traffic_light", "roundabout": "priority", "uncontrolled": "right_before_left"}[ctl.type]
         c = ET.SubElement(nodes, "node", id=f"{jid}_C", x=f"{ox:.3f}", y=f"{oy:.3f}", type=ntype)
+        if (rad := _node_radius(nj.sc)) is not None:   # v0.12 corner radius
+            c.set("radius", str(rad))
         if ctl.type == "signal":
             c.set("tl", f"{jid}_C")
         for a in nj.sc.approaches:
@@ -1369,6 +1422,7 @@ def build_network_files(
     nod = outdir / "imvt.nod.xml"
     _write(nodes, nod)
 
+    painted_allow = _painted_allow(any(_bus_compliance(nj.sc) for nj in njs.values()))   # v0.12
     # ---- edges ----
     edges = ET.Element("edges")
     nlanes: dict[str, int] = {}
@@ -1400,6 +1454,7 @@ def build_network_files(
                         ET.SubElement(el, "lane", index=str(ln), disallow="all")
                     if g.bus:
                         ET.SubElement(el, "lane", index=str(n - 1), allow="bus")
+                    _divider_lane_attrs(el, g, painted_allow)
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
@@ -1416,6 +1471,8 @@ def build_network_files(
         for lk in nj.links:
             attrs = {"from": f"{jid}_in_{lk.from_id}", "to": f"{jid}_out_{lk.to_id}",
                      "fromLane": str(lk.from_lane), "toLane": str(lk.to_lane)}
+            if (spd := _corner_speed_attr(nj.sc, lk)) is not None:   # v0.12 corner radius
+                attrs["speed"] = spd
             if signal:
                 attrs["tl"] = f"{jid}_C"
                 attrs["linkIndex"] = str(lk.index)
@@ -1476,6 +1533,11 @@ def build_network_files(
         for cls in all_classes:
             if cls != "bus":
                 ET.SubElement(routes, "vType", id=f"{cls}_ig", **{**VTYPES[cls], "vClass": "bus"})
+    net_painted = {(jid, road, side) for jid, nj in njs.items() for road, side in _painted_keys(nj.lay)}   # v0.12
+    if net_painted and any(nj.sc.lane_discipline < 1.0 for nj in njs.values()):
+        for cls in all_classes:
+            if cls != "bus":
+                ET.SubElement(routes, "vType", id=f"{cls}_pd", **{**VTYPES[cls], "vClass": PAINTED_IGNORER_CLASS})
     rng = random.Random(seed)
     flows: list[tuple[float, ET.Element]] = []
     for pi, p in enumerate(paths):
@@ -1498,8 +1560,21 @@ def build_network_files(
             split = [("", 1.0)] if cls == "bus" or not path_c else [
                 (tag, part) for tag, part in (("", min(path_c)), ("_ig", 1.0 - min(path_c))) if part > 1e-9
             ]
+            on_path = [
+                njs[jid].sc.lane_discipline
+                for jid, arm, dest, _i in p.steps
+                if (jid, arm, "in") in net_painted or (jid, dest, "out") in net_painted
+            ]
+            if cls != "bus" and on_path:   # v0.12: ignoring a painted line = the "_pd" type for the whole trip
+                d = min(on_path)
+                split = [
+                    (tag + ptag, part * pp)
+                    for tag, part in split
+                    for ptag, pp in ((("", d), ("_pd", 1.0 - d)) if tag == "" else (("", 1.0),))
+                    if pp > 1e-9
+                ]
             for tag, part in split:
-                for suffix, prob, chosen in _stop_variants(stops, cls, ignores=tag != ""):
+                for suffix, prob, chosen in _stop_variants(stops, cls, ignores=tag.startswith("_ig")):
                     r = rate * part * prob
                     if r <= 1e-9:
                         continue
@@ -1892,4 +1967,96 @@ def lane_change_notes(scenario: Scenario) -> list[str]:
                 f"the road is split into edges there, with {c.lanes} lane{'s' if c.lanes != 1 else ''} beyond it; "
                 f"the edge changes in the middle of the {st.taper:.0f} m taper, where traffic merges"
             )
+    return notes
+
+
+# ---------------------------------------------------------------------------
+# v0.12 lane dividers
+# ---------------------------------------------------------------------------
+# A divider forbids lane changes across the line between two lanes, over its stretch, with SUMO's per-lane
+# ``changeLeft`` / ``changeRight`` (the vehicle classes that MAY change). Concrete and bollards allow only the class
+# "authority", which no vType uses: nobody crosses. Painted is advisory: the non-bus vehicles that ignore it are the
+# same vType with the vClass "custom1", which the painted lanes allow (the share is 1 - lane discipline, like the
+# bus-lane compliance split); buses and vehicles that ignore a bus lane (vClass "bus") are allowed to cross only when
+# the scenario has a bus lane. Edges are split at both ends of the divider by ``_layout``; only segments whose two lanes
+# both exist (and keep existing into the next segment, so a merging lane is never trapped) carry the restriction.
+PAINTED_IGNORER_CLASS = "custom1"
+HARD_DIVIDER_CLASS = "authority"
+
+
+def _painted_allow(has_bus_lane: bool) -> str:
+    """The vehicle classes that may change lane across a painted line."""
+    return f"{PAINTED_IGNORER_CLASS} bus" if has_bus_lane else PAINTED_IGNORER_CLASS
+
+
+def _mark_dividers(scenario: Scenario, a: Approach, side: str, segs: list[_Seg]) -> None:
+    """Record on each segment of one direction (``segs`` nearest the junction first) the divider lines it carries."""
+    want = "entry" if side == "in" else "exit"
+    n0 = _lane_count(a, side)
+    for o in scenario.objects:
+        if o.type != "lane_divider" or o.road != a.id or o.side != want or not analytic.valid_divider(a, o):
+            continue
+        lo_idx = n0 - 1 - o.lane_line  # SUMO lane index of the lane on the centre-line side of the line
+        for k, g in enumerate(segs):
+            if not o.s_m <= (g.lo + g.hi) / 2 <= o.s_m + o.length_m:
+                continue
+            if lo_idx + 1 > (g.lanes or n0) - 1:
+                continue  # one of the two lanes does not exist here
+            nxt = (segs[k - 1] if k > 0 else None) if side == "in" else (segs[k + 1] if k + 1 < len(segs) else None)
+            if nxt is not None and lo_idx + 1 > (nxt.lanes or n0) - 1:
+                continue  # the kerbside lane of the pair ends into the next segment: it must be free to merge
+            g.divide = [d for d in g.divide if d[0] != lo_idx or d[1] == "painted"] + [(lo_idx, o.divider_style)]
+
+
+def _divider_lane_attrs(el: ET.Element, g: _Seg, painted_allow: str) -> None:
+    """Write the lane-change restrictions for segment ``g``'s dividers: lane ``lo`` (centre-line side of the line)
+    may not change towards ``lo + 1`` and lane ``lo + 1`` not towards ``lo``. The network is built with ``--lefthand``,
+    where SUMO reads ``changeLeft`` as "towards the lower lane index" (measured: right-hand ones are ignored)."""
+    for lo, style in g.divide:
+        allow = painted_allow if style == "painted" else HARD_DIVIDER_CLASS
+        for idx, attr in ((lo, "changeRight"), (lo + 1, "changeLeft")):
+            lane = next((e for e in el.findall("lane") if e.get("index") == str(idx)), None)
+            if lane is None:
+                lane = ET.SubElement(el, "lane", index=str(idx))
+            lane.set(attr, allow)
+
+
+def _painted_keys(lay: _Layout) -> set[tuple[str, str]]:
+    """(road, "in" | "out") directions that carry a painted divider in the SUMO network."""
+    return {key for key, segs in lay.chains.items() if any(st == "painted" for g in segs for _, st in g.divide)}
+
+
+def _painted_split(
+    scenario: Scenario, painted: set[tuple[str, str]], cls: str, bus_tag: str, route: set[tuple[str, str]]
+) -> list[tuple[str, float]]:
+    """(vType suffix, share): ``""`` keeps to painted lines, ``"_pd"`` ignores them (share = 1 - lane discipline)."""
+    if cls == "bus" or bus_tag != "" or not (route & painted):
+        return [("", 1.0)]
+    d = scenario.lane_discipline
+    return [(t, p) for t, p in (("", d), ("_pd", 1.0 - d)) if p > 1e-9]
+
+
+def divider_notes(scenario: Scenario, chains: dict[tuple[str, str], list[_Seg]]) -> list[str]:
+    """Plain sentences about how lane dividers are simulated."""
+    notes: list[str] = []
+    appr = {a.id: a for a in scenario.approaches}
+    for o in scenario.objects:
+        if o.type != "lane_divider":
+            continue
+        a = appr[o.road]
+        what = f"Lane divider ({o.divider_style}) on {o.road} between lanes {o.lane_line} and {o.lane_line + 1}"
+        if not analytic.valid_divider(a, o):
+            notes.append(f"{what} ignored: its direction has fewer than two lanes")
+            continue
+        side = "in" if o.side == "entry" else "out"
+        if not any(g.divide for g in chains.get((o.road, side), [])):
+            notes.append(f"{what} is not simulated: it is too short or one of its two lanes does not exist there")
+        elif o.divider_style == "painted":
+            share = round(scenario.lane_discipline * 100)
+            notes.append(
+                f"{what} is advisory: {share}% of cars, taxis, autos, two-wheelers, trucks and bicycles keep to it "
+                "(SUMO changeLeft/changeRight); the rest ignore it. Buses always keep to it"
+            )
+        else:
+            notes.append(f"{what} blocks lane changes over {o.length_m:.0f} m (SUMO changeLeft/changeRight)")
     return notes

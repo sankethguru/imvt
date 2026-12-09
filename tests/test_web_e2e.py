@@ -104,6 +104,9 @@ def new_blank(pg, arms):
     menu_item(pg, "#new-btn", f"#blank{arms}-btn")
     confirm_ok(pg)
     pg.wait_for_function(f"window.__imvt.ws.cores.baseline.geometry.arms.length === {arms}", timeout=8000)
+    # a multi-junction start (the demo) can already show an N-arm junction: also wait for the single-junction network
+    pg.wait_for_function("(() => { const n = window.__imvt.state.networks && window.__imvt.state.networks.baseline;"
+                         " return !n || n.junctions.length === 1; })()", timeout=8000)
 
 
 def enter_compare(pg):

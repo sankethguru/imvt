@@ -111,7 +111,9 @@ export function drawAsphalt(c, geometry, cl) {
   for (const a of ordered) {
     c.fillStyle = a.role === "service" ? (cl.asphaltSvc || cl.asphalt) : cl.asphalt;
     const far = armFar(a), k = a.kerbPlus, km = a.kerbMinus;
-    if (rb) { // slightly flared entry/exit towards the ring
+    if (rb && a.fillets && (a.fillets.plus || a.fillets.minus)) { // v0.12: curved kerbs into the ring (the extra asphalt of each kerb curve)
+      for (const f of [a.fillets.plus, a.fillets.minus]) if (f) tracePoly(c, f.fill), c.fill();
+    } else if (rb) { // slightly flared entry/exit towards the ring
       const s0 = a.stopDist || 12, s1 = Math.max(2, rb.rOuter - 2), fl = 2.2;
       c.beginPath();
       c.moveTo(a.u[0] * s1 + a.p[0] * (k + fl), a.u[1] * s1 + a.p[1] * (k + fl));
@@ -156,6 +158,50 @@ export function drawSeparators(c, geometry, cl) {
   }
 }
 
+/* ------------------------------------ v0.12 roundabout mouths, kerb curves and splitter islands ------------------------------------ */
+const cwAngle = (p) => Math.atan2(p[0], p[1]);   // clockwise from north
+/** Angular spans [start, extent] (clockwise radians) of the ring's outer circle taken by road mouths (between the two kerb curves of a road). */
+export function mouthSpans(geometry) {
+  const out = [];
+  for (const a of geometry.arms) {
+    const f = a.fillets;
+    if (!f || !f.plus || !f.minus) continue;
+    const a0 = cwAngle(f.minus.T2);
+    let ext = cwAngle(f.plus.T2) - a0;
+    while (ext < 0) ext += Math.PI * 2;
+    if (ext > Math.PI) continue;
+    out.push([a0, ext]);
+  }
+  return out;
+}
+/** Stroke the circle of radius r except inside the given spans (clockwise-from-north [start, extent] pairs): arcs between neighbouring mouths. */
+function ringArcs(c, r, spans) {
+  const TAU = Math.PI * 2;
+  c.beginPath();
+  if (!spans.length) c.arc(0, 0, r, 0, TAU);
+  else {
+    const sp = spans.map(([a0, ext]) => [((a0 % TAU) + TAU) % TAU, ext]).sort((x, y) => x[0] - y[0]);
+    for (let i = 0; i < sp.length; i++) {
+      const from = sp[i][0] + sp[i][1], next = sp[(i + 1) % sp.length];
+      const to = next[0] + (i + 1 === sp.length ? TAU : 0);
+      if (to - from < 1e-3) continue;
+      c.moveTo(r * Math.sin(from), r * Math.cos(from));
+      c.arc(0, 0, r, Math.PI / 2 - from, Math.PI / 2 - to, true);
+    }
+  }
+  c.stroke();
+}
+/** Teardrop splitter island between the entry and exit lanes of a roundabout road: wide at the ring, a point out beyond the stop line. */
+export function splitterIsland(a, rb) {
+  const hw0 = Math.max(1.3, (a.mh || 0.75) + 0.6), r0 = rb.rOuter + 0.8;
+  const f = a.fillets && (a.fillets.plus || a.fillets.minus);
+  const tip = (a.stopDist || 12) + 5 + 0.25 * (f ? f.R : 8);
+  const S0 = Math.sqrt(Math.max(1, r0 * r0 - hw0 * hw0));
+  const side = (sg) => { const out = []; for (let i = 0; i <= 14; i++) { const t = i / 14; out.push([a.u[0] * (S0 + (tip - S0) * t) + a.p[0] * sg * hw0 * Math.pow(1 - t, 0.75), a.u[1] * (S0 + (tip - S0) * t) + a.p[1] * sg * hw0 * Math.pow(1 - t, 0.75)]); } return out; };
+  const base = [[a.u[0] * r0, a.u[1] * r0]];
+  return [...side(1), ...side(-1).reverse().slice(1), ...base];
+}
+
 /* ------------------------------------ markings, islands, kerbs ------------------------------------ */
 export function drawMarkings(c, geometry, cl) {
   const rb = geometry.roundabout;
@@ -167,17 +213,23 @@ export function drawMarkings(c, geometry, cl) {
     c.fillStyle = cl.island; c.strokeStyle = cl.islandEdge; c.lineWidth = 0.5;
     c.beginPath(); c.arc(0, 0, rb.rInner, 0, Math.PI * 2); c.fill(); c.stroke();
     c.strokeStyle = cl.edge; c.lineWidth = 0.14;
-    c.beginPath(); c.arc(0, 0, rb.rOuter - 0.35, 0, Math.PI * 2); c.stroke();
+    const mouths = mouthSpans(geometry);   // v0.12: the ring's outer kerb and edge line stop where a road opens into it
+    ringArcs(c, rb.rOuter - 0.35, mouths);
     c.beginPath(); c.arc(0, 0, rb.rInner + 0.35, 0, Math.PI * 2); c.stroke();
     c.strokeStyle = cl.kerb; c.lineWidth = 0.4;
-    c.beginPath(); c.arc(0, 0, rb.rOuter, 0, Math.PI * 2); c.stroke();
+    ringArcs(c, rb.rOuter, mouths);
   }
   drawSeparators(c, geometry, cl);
   // kerbs along arms
   c.strokeStyle = cl.kerb; c.lineWidth = 0.45; c.lineCap = "butt";
   for (const a of geometry.arms) {
     const far = armFar(a), s0 = a.stopDist || 12;
-    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) strokePath(c, a.profile && a.profile.any ? kerbLine(a, sg, s0, far) : armLine(a, s0, far, sg * k));
+    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) {
+      const f = rb && a.fillets ? (sg > 0 ? a.fillets.plus : a.fillets.minus) : null;   // v0.12: the straight kerb starts where its curve into the ring ends
+      const from = f ? Math.min(s0, f.Sc) : s0;
+      strokePath(c, a.profile && a.profile.any ? kerbLine(a, sg, from, far) : armLine(a, from, far, sg * k));
+      if (f) strokePath(c, f.arc);
+    }
   }
   // corner kerb arcs: short polygon pieces (mouth segments are long, corner samples are short)
   if (!rb) {
@@ -216,13 +268,9 @@ export function drawMarkings(c, geometry, cl) {
     if (!rb) drawBusLane(c, a, cl);
     if (!rb) drawLaneMarks(c, a, cl);
     if (rb) {
-      const r0 = rb.rOuter + 0.8, r1 = s0 + 9;
+      const isl = splitterIsland(a, rb);
       c.fillStyle = cl.island; c.strokeStyle = cl.islandEdge; c.lineWidth = 0.2;
-      c.beginPath();
-      c.moveTo(a.u[0] * r0 + a.p[0] * 1.3, a.u[1] * r0 + a.p[1] * 1.3);
-      c.lineTo(a.u[0] * r1, a.u[1] * r1);
-      c.lineTo(a.u[0] * r0 - a.p[0] * 1.3, a.u[1] * r0 - a.p[1] * 1.3);
-      c.closePath(); c.fill(); c.stroke();
+      tracePoly(c, isl); c.fill(); c.stroke();
       c.strokeStyle = cl.stop; c.lineWidth = 0.35; c.setLineDash([0.7, 0.5]);
       for (const e of a.entry) lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.setLineDash([]);
@@ -240,7 +288,7 @@ export function drawMarkings(c, geometry, cl) {
       c.strokeStyle = cl.stop; c.lineWidth = 0.4; c.setLineDash([]);
       for (const e of a.entry) if (!overFlyLane(geometry, a, e.index)) lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.fillStyle = cl.zebra;
-      for (let x = -a.kerbMinus + 0.5; x < a.kerbPlus - 0.4; x += 1.1) {
+      for (let x = -a.kerbMinus + 0.5; a.zebra !== false && x < a.kerbPlus - 0.4; x += 1.1) {
         if (a.median && Math.abs(x + 0.3) < (a.medianW || 0) / 2 + 0.2) continue;
         const cx = a.off[0] + a.p[0] * (x + 0.3) + a.u[0] * (s0 - 3), cy = a.off[1] + a.p[1] * (x + 0.3) + a.u[1] * (s0 - 3);
         c.save(); c.translate(cx, cy); c.rotate(Math.atan2(a.u[1], a.u[0]));
@@ -884,6 +932,31 @@ function drawMedianBarrier(c, sh, px) {
   for (const [x, y] of dotsAlong(pts, Math.max(2.5, 14 * px))) { c.fillStyle = "#e8edf3"; c.strokeStyle = "#4a525d"; c.lineWidth = Math.max(0.05, px * 0.8); c.beginPath(); c.arc(x, y, pr, 0, Math.PI * 2); c.fill(); c.stroke(); }
 }
 
+/** v0.12 lane divider: painted = solid white line, bollards = a row of orange-white posts, concrete = a narrow grey raised strip with light kerb edges. */
+function drawLaneDivider(c, sh, px) {
+  const runs = sh.runPaths && sh.runPaths.length ? sh.runPaths : [];
+  c.lineCap = "butt"; c.lineJoin = "round"; c.setLineDash([]);
+  for (const pts of runs) {
+    if (pts.length < 2) continue;
+    if (sh.style === "bollards") {
+      const pr = Math.max(0.22, 2.4 * px);
+      for (const [x, y] of dotsAlong(pts, Math.max(2.4, 12 * px), 0.6)) {
+        c.fillStyle = "rgba(0,0,0,.4)"; c.beginPath(); c.arc(x + pr * 0.25, y - pr * 0.25, pr, 0, Math.PI * 2); c.fill();
+        c.fillStyle = "#ff7a1a"; c.strokeStyle = "#ffffff"; c.lineWidth = Math.max(0.06, pr * 0.42);
+        c.beginPath(); c.arc(x, y, pr, 0, Math.PI * 2); c.fill(); c.stroke();
+        c.fillStyle = "#ffffff"; c.beginPath(); c.arc(x, y, pr * 0.34, 0, Math.PI * 2); c.fill();
+      }
+    } else if (sh.style === "concrete") {
+      c.strokeStyle = "rgba(0,0,0,.45)"; c.lineWidth = Math.max(0.7, 7 * px); strokePath(c, pts.map((p) => [p[0] + 0.1, p[1] - 0.1]));
+      c.strokeStyle = "#dfe4ea"; c.lineWidth = Math.max(0.62, 6 * px); strokePath(c, pts);
+      c.strokeStyle = "#8b939f"; c.lineWidth = Math.max(0.4, 3.8 * px); strokePath(c, pts);
+    } else {
+      c.strokeStyle = "rgba(0,0,0,.28)"; c.lineWidth = Math.max(0.3, 2.9 * px); strokePath(c, pts);
+      c.strokeStyle = "#ffffff"; c.lineWidth = Math.max(0.2, 2 * px); strokePath(c, pts);
+    }
+  }
+}
+
 function drawKerbRailing(c, sh, px) {
   const pts = sh.path;
   c.lineCap = "round"; c.lineJoin = "round";
@@ -956,6 +1029,7 @@ export function drawObjects(ctx, geometry, scenario, opts = {}) {
     for (const [, sh] of byType("bus_stop")) drawBusStopGround(ctx, sh, px, cl);
     for (const [, sh] of byType("speed_breaker")) drawSpeedBreaker(ctx, sh, px, geometry);
     for (const [, sh] of byType("median_barrier")) drawMedianBarrier(ctx, sh, px);
+    for (const [, sh] of byType("lane_divider")) drawLaneDivider(ctx, sh, px);
     for (const [, sh] of byType("kerb_railing")) drawKerbRailing(ctx, sh, px);
     for (const [, sh] of byType("barricade")) drawBarricade(ctx, sh, px);
     for (const [, sh] of byType("bus_stop")) drawShelter(ctx, sh, px);

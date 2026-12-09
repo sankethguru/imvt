@@ -106,6 +106,13 @@ function objectsGroup(geometry, scenario) {
     } else if (o === "median_barrier") {
       g.append(el("path", { d: dPath(sh.path), fill: "none", stroke: "#6f7885", "stroke-width": 0.62, "stroke-linecap": "round" }), el("path", { d: dPath(sh.path), fill: "none", stroke: "#aeb6c1", "stroke-width": 0.3, "stroke-linecap": "round" }));
       dots(sh.path, 2.5, 0.26, "#e8edf3", "#4a525d");
+    } else if (o === "lane_divider") {
+      for (const pts of sh.runPaths || []) {
+        if (pts.length < 2) continue;
+        if (sh.style === "bollards") dots(pts, 2.4, 0.24, "#ff7a1a", "#ffffff");
+        else if (sh.style === "concrete") g.append(el("path", { d: dPath(pts), fill: "none", stroke: "#dfe4ea", "stroke-width": 0.66 }), el("path", { d: dPath(pts), fill: "none", stroke: "#8b939f", "stroke-width": 0.42 }));
+        else g.append(el("path", { d: dPath(pts), fill: "none", stroke: "rgba(0,0,0,.28)", "stroke-width": 0.3 }), el("path", { d: dPath(pts), fill: "none", stroke: "#ffffff", "stroke-width": 0.2 }));
+      }
     } else if (o === "kerb_railing") {
       g.append(el("path", { d: dPath(sh.path), fill: "none", stroke: "#c9d1da", "stroke-width": 0.2, "stroke-linecap": "round" }));
       dots(sh.path, 2, 0.17, "#f2f5f8", "#394049");
@@ -201,6 +208,9 @@ export function renderJunction(container, scenario, opts = {}) {
     };
     const shapes = [];
     for (const a of arms) shapes.push(dPath(armPoly(a), true));
+    if (rb) {   // v0.12: the curved kerbs of each road into the ring
+      for (const a of arms) for (const f of a.fillets ? [a.fillets.plus, a.fillets.minus] : []) if (f) shapes.push(dPath(f.fill, true));
+    }
     if (rb) shapes.push(`M${r2(rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(-rb.rOuter)} 0 A${rb.rOuter} ${rb.rOuter} 0 1 0 ${r2(rb.rOuter)} 0 Z`);
     else shapes.push(dPath(geom.junction.polygon, true));
     for (const sh of shapes) {
@@ -320,7 +330,7 @@ export function renderJunction(container, scenario, opts = {}) {
         gM.append(g);
       }
       // zebra
-      gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbMinus + 0.4), onArm(a, D + 2.7, a.kerbPlus - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
+      if (a.zebra !== false) gM.append(el("path", { d: lineD(onArm(a, D + 2.7, -a.kerbMinus + 0.4), onArm(a, D + 2.7, a.kerbPlus - 0.4)), class: "jv-white", "stroke-width": 3, "stroke-dasharray": "0.65 0.65", opacity: 0.92 }));
     }
     root.append(gM);
     root.append(objectsGroup(geom, scenario));

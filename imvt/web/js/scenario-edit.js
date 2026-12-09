@@ -474,6 +474,15 @@ export function setFreeLeft(scenario, id, on) {
   return finish(s);
 }
 
+/** v0.12: switch the zebra crossing at a road's mouth on or off (visual only). `zebra` is omitted while on (the default). */
+export function setZebra(scenario, id, on) {
+  const arm = armOf(scenario, id);
+  if (!arm || (arm.zebra !== false) === !!on) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).zebra = !!on;
+  return finish(s);
+}
+
 export function setArmName(scenario, id, name) {
   const arm = armOf(scenario, id);
   if (!arm || (arm.name || "") === name) return scenario;
@@ -898,7 +907,7 @@ export function createHistory(limit = 50) {
 /* ------------------------------------------------------------------ built objects (Build palette) */
 export const MAX_OBJECTS = 200;
 export const OBJECT_LIMITS = { s_m: [0, 400], length_m: [0, 400], speed_kmh: [5, 60], buses_per_hour: [0, 600], share: [0, 1], dwell_s: [0, 600] };
-const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker"];
+const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker", "lane_divider"];
 const STOP_CLASSES = ["bus", "auto", "taxi", "car", "two_wheeler"];
 
 export const getObjects = (s) => (s && Array.isArray(s.objects) ? s.objects : []);
@@ -915,6 +924,10 @@ export function pruneObjects(s) {
     const n = lanesOfSide(arm, o.side === "exit" ? "exit" : "entry");
     if (o.type !== "median_barrier" && n < 1) continue;
     if (o.type === "median_barrier" && (lanesOfSide(arm, "entry") < 1 || lanesOfSide(arm, "exit") < 1)) continue;
+    if (o.type === "lane_divider") {   // v0.12: needs two lanes in its direction; the lane line follows the lane count
+      if (n < 2) continue;
+      o.lane_line = clamp(Math.round(Number(o.lane_line) || 1), 1, n - 1);
+    }
     if (o.type === "barricade") {
       const lanes = (o.lanes || []).filter((i) => i < n);
       if (n < 2 || !lanes.length) continue;                 // a closure must leave a lane open
@@ -933,6 +946,10 @@ function cleanObject(o) {
   c.length_m = Math.round(cl(c.length_m || 0, OBJECT_LIMITS.length_m) * 10) / 10;
   c.side = c.side === "exit" ? "exit" : "entry";
   c.lanes = [...new Set((c.lanes || []).map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < 8))].sort((a, b) => a - b);
+  if (c.type === "lane_divider") {
+    c.lane_line = clamp(Math.round(Number(c.lane_line) || 1), 1, 7);
+    c.divider_style = ["painted", "bollards", "concrete"].includes(c.divider_style) ? c.divider_style : "painted";
+  }
   if (c.type === "speed_breaker") c.speed_kmh = Math.round(cl(c.speed_kmh ?? 15, OBJECT_LIMITS.speed_kmh));
   if (c.type === "bus_stop") {
     c.stop_kind = c.stop_kind === "bay" ? "bay" : "kerbside";

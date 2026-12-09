@@ -5,6 +5,11 @@
 export const ARM_LENGTH = 120;     // m drawn/simulated upstream of the stop line
 export const MEDIAN_HALF = 0.75;   // half width of the centre-line gap between opposing flows (m)
 export const CORNER_RADIUS = 10;   // kerb fillet radius at junction mouths (m)
+// v0.12 corner radius (Approach.corner_radius_m; null = automatic). Each kerb corner uses the average of its two roads' radii.
+export const ROUNDABOUT_AUTO_R = 8;      // automatic radius of the kerb curves into the ring (m)
+export const CORNER_LIMITS = [3, 50];
+export const A_LAT_CORNER = 2.5;         // m/s2: turning speed v = sqrt(A_LAT_CORNER * R)
+const RB_STOP_MIN = 5, RB_STOP_MAX = 14; // stop line distance from the ring's outer edge: 5 m, up to 14 m when a smooth corner needs room
 
 const DEG = Math.PI / 180;
 const TWO_PI = Math.PI * 2;
@@ -360,6 +365,25 @@ function kerbCorner(ai, aj) {
 const MAX_OFFSET = 150;
 const CLUSTER_DEG = 8;
 
+/* ---------- v0.12 corner radius ---------- */
+/** Kerb radius of the corner between roads ai and aj: the average of their radii (automatic = CORNER_RADIUS). */
+export const cornerRadius = (ai, aj) => ((ai.cornerR ?? CORNER_RADIUS) + (aj.cornerR ?? CORNER_RADIUS)) / 2;
+/** Distance from the corner point Q to where the kerb curve meets each kerb line (capped, like before: 30 m for the automatic radius). */
+const cornerTangent = (R, psi) => Math.min(Math.max(30, 2 * R), R / Math.tan(psi / 2));
+/** Roundabout: the kerb curve of a road side (sg = +1 inbound side, -1 outbound side) of radius R is tangent to the kerb line (offset k from the
+ *  axis) and to the ring's outer circle rO: its centre is at (Sc, sg * (k + R)) in (axis, side) coordinates with Sc = sqrt((rO + R)^2 - (k + R)^2). */
+const rbTangentS = (rO, k, R) => Math.sqrt(Math.max(0, (rO + R) * (rO + R) - (k + R) * (k + R)));
+/** Largest radius whose tangent point is no farther than `S` from the centre. */
+const rbMaxRadius = (rO, k, S) => (S * S - rO * rO + k * k) / (2 * (rO - k));
+/** Stop line distance of a roundabout road: 5 m beyond the ring, further out (up to 14 m) when a large corner radius needs the room. */
+function rbStopDist(a, rO) {
+  let d = rO + RB_STOP_MIN;
+  if (a.cornerR == null) return d;   // automatic: the curve is made to fit the usual 5 m
+  const R = a.cornerR;
+  for (const k of [a.kerbPlus, a.kerbMinus]) if (rO - k >= 1.5) d = Math.max(d, Math.min(rO + RB_STOP_MAX, rbTangentS(rO, k, R) + 0.5));
+  return d;
+}
+
 /** Group arms whose bearings are within CLUSTER_DEG of their neighbour (parallel roads). Returns clusters in clockwise order, each with
  *  { arms (by lateral position), plus, minus }: the arms whose kerbs are outermost on the +p (clockwise) and -p sides. */
 function clusterArms(arms) {
@@ -420,9 +444,9 @@ function buildArms(scenario, roundabout) {
     const ao = roundabout ? [0, 0] : offsetOf(a);
     const off = [clamp(Number(ao[0]) || 0, -MAX_OFFSET, MAX_OFFSET), clamp(Number(ao[1]) || 0, -MAX_OFFSET, MAX_OFFSET)];
     return { id: a.id, role: a.role || "main", serviceOf: a.service_of || null, flyover: isOver(a), gradeSep: gradeSepOf(a), oneWay, kerbPlus, kerbMinus, off, shape: Array.isArray(a.shape) ? a.shape : [], _ax: null, bearing: a.bearing_deg, name: a.name || "", u, p, laneWidth: w, nEntry, nExit, kerbOffset, mh, medianW, len, median: null,
-             freeLeftFlag: !!a.free_left && !roundabout, leftOnlyFlag: !!a.kerb_lane_left_only && !roundabout && nEntry >= 2, leftOnly: false,
+             zebra: a.zebra !== false, freeLeftFlag: !!a.free_left && !roundabout, leftOnlyFlag: !!a.kerb_lane_left_only && !roundabout && nEntry >= 2, leftOnly: false,
              busLane: !roundabout && scenario.control && scenario.control.type === "signal" && a.bus_lane && nEntry >= 2 && oneWay !== "exit" ? { start: Number.isFinite(a.bus_lane.start_m) ? a.bus_lane.start_m : null, end: Number.isFinite(a.bus_lane.end_m) ? a.bus_lane.end_m : 30, compliance: Number.isFinite(a.bus_lane.compliance) ? a.bus_lane.compliance : 0.7 } : null,
-             speedKmh: clamp(Number(a.speed_kmh) || 40, 10, 120), stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
+             speedKmh: clamp(Number(a.speed_kmh) || 40, 10, 120), cornerR: Number.isFinite(a.corner_radius_m) ? clamp(a.corner_radius_m, ...CORNER_LIMITS) : null, fillets: null, stopDist: 12, kerbClear: 0, kerbClearLeft: 0, entry: [], exit: [], mouth: null, freeLeft: null };
   });
   // stop-line distance: clear of the neighbouring road's kerb at both corners (arms with near-equal bearings, e.g. a main road and its
   // service roads, form one cluster whose outermost kerbs meet the neighbouring clusters)
@@ -432,8 +456,10 @@ function buildArms(scenario, roundabout) {
     const ai = clusters[k].plus, aj = clusters[(k + 1) % nc].minus;
     const c = kerbCorner(ai, aj);
     if (c) {
-      ai.stopDist = Math.max(ai.stopDist, c.si + 5); aj.stopDist = Math.max(aj.stopDist, c.sj + 5);
-      const t = Math.min(30, CORNER_RADIUS / Math.tan(c.psi / 2));
+      // v0.12: a road with an explicit corner radius sets its stop line back by 0.6 x the radius so the left-turn arc fits between the stop lines
+      const gap = ai.cornerR != null || aj.cornerR != null ? Math.max(5, 0.6 * cornerRadius(ai, aj)) : 5;
+      ai.stopDist = Math.max(ai.stopDist, c.si + gap); aj.stopDist = Math.max(aj.stopDist, c.sj + gap);
+      const t = cornerTangent(cornerRadius(ai, aj), c.psi);
       ai.kerbClear = Math.max(ai.kerbClear, c.si + t); aj.kerbClearLeft = Math.max(aj.kerbClearLeft, c.sj + t);
     }
   }
@@ -445,7 +471,7 @@ function buildArms(scenario, roundabout) {
   arms._clusters = clusters;
   const rOuter = roundabout ? Math.max(5, (scenario.control.inscribed_diameter_m || 40) / 2) : 0;
   for (const a of arms) {
-    a.stopDist = roundabout ? rOuter + 5 : Math.min(60, a.stopDist);
+    a.stopDist = roundabout ? rbStopDist(a, rOuter) : Math.min(60, a.stopDist);
     const D = a.stopDist;
     // v0.11: a roundabout road keeps its bend points and length like any other road: straight from the ring's edge (bearing = direction of the
     // first segment from the centre) to the stop line, then along its shape. Joining-point offsets are ignored (roads meet the ring radially).
@@ -466,9 +492,47 @@ function buildArms(scenario, roundabout) {
       a.exit.push({ index: i, width: a.laneWidth, centre: armLine(a, D, far, o) });
     }
     a.mouth = [pointOnArm(a, D, -a.kerbMinus), pointOnArm(a, D, a.kerbPlus)];
+    if (roundabout) a.fillets = roundaboutFillets(a, rOuter);   // v0.12 kerb curves into the ring
     if (a.medianW > 0) a.median = medianPolygon(a, D);
   }
   return arms;
+}
+
+/** Points of an arc about C of radius r from angle a1 counter-clockwise by `delta` (radians), about every `step` metres. */
+function arcPts(C, r, a1, delta, step = 0.6) {
+  const n = Math.max(2, Math.ceil((Math.abs(delta) * r) / step));
+  const out = [];
+  for (let i = 0; i <= n; i++) { const t = a1 + (delta * i) / n; out.push([C[0] + r * Math.cos(t), C[1] + r * Math.sin(t)]); }
+  return out;
+}
+const ccwDelta = (a1, a2) => { let d = mod(a2 - a1, TWO_PI); if (d > Math.PI * 1.5) d -= TWO_PI; return Math.max(0, d); };
+
+/** v0.12: the two kerb curves of a roundabout road (+p = inbound side, -p = outbound side) joining the straight kerb to the ring:
+ *  { plus, minus } each { R, k, Sc, C, T1, T2, X0, arc, fill } or null (road too wide for the ring). `fill` is the extra asphalt (the spandrel
+ *  between the kerb line, the ring and the curve). The curve never starts beyond the stop line, so a large radius is reduced to fit. */
+function roundaboutFillets(a, rO) {
+  const out = { plus: null, minus: null };
+  const D = a.stopDist, R0 = a.cornerR ?? ROUNDABOUT_AUTO_R;
+  for (const [key, sg, k] of [["plus", 1, a.kerbPlus], ["minus", -1, a.kerbMinus]]) {
+    if (rO - k < 1.5) continue;
+    const R = Math.max(2, Math.min(R0, rbMaxRadius(rO, k, D - 0.5)));
+    const Sc = rbTangentS(rO, k, R);
+    const at = (S, o) => [a.u[0] * S + a.p[0] * sg * o, a.u[1] * S + a.p[1] * sg * o];
+    const C = at(Sc, k + R), T1 = at(Sc, k);
+    const cl = Math.hypot(C[0], C[1]);
+    const T2 = [(C[0] * rO) / cl, (C[1] * rO) / cl];
+    const a1 = Math.atan2(T1[1] - C[1], T1[0] - C[0]), a2 = Math.atan2(T2[1] - C[1], T2[0] - C[0]);
+    let d = mod(a2 - a1, TWO_PI); if (d > Math.PI) d -= TWO_PI;
+    const arc = arcPts(C, R, a1, d);
+    const X0 = at(Math.sqrt(Math.max(0, rO * rO - k * k)), k);
+    const b2 = Math.atan2(T2[1], T2[0]), b0 = Math.atan2(X0[1], X0[0]);
+    let dr = mod(b0 - b2, TWO_PI); if (dr > Math.PI) dr -= TWO_PI;
+    const nr = Math.max(1, Math.ceil((Math.abs(dr) * rO) / 0.8));
+    const ring = [];
+    for (let i = 1; i <= nr; i++) { const t = b2 + (dr * i) / nr; ring.push([rO * Math.cos(t), rO * Math.sin(t)]); }
+    out[key] = { R, k, Sc, C, T1, T2, X0, arc, fill: [...arc, ...ring] };
+  }
+  return out;
 }
 
 /** Kerbed median island of an arm: straight sides from the far end to the junction mouth, rounded (semicircular) nose at the mouth. */
@@ -501,7 +565,7 @@ function junctionPolygon(arms, roundabout, rOuter, corners) {
     const ai = clusters[k].plus, aj = clusters[(k + 1) % nc].minus;
     const c = nc >= 2 ? kerbCorner(ai, aj) : null;
     if (c) {
-      const t = Math.min(30, CORNER_RADIUS / Math.tan(c.psi / 2));
+      const t = cornerTangent(cornerRadius(ai, aj), c.psi);
       const T1 = add(add(ai.off, mul(ai.p, ai.kerbPlus)), mul(ai.u, c.si + t));
       const T2 = add(add(aj.off, mul(aj.p, -aj.kerbMinus)), mul(aj.u, c.sj + t));
       found.push({ ai, aj, T1, Q: c.Q, T2 });
@@ -534,7 +598,7 @@ function junctionPolygon(arms, roundabout, rOuter, corners) {
   return poly;
 }
 
-function normalPath(ai, aj, laneIdx, exitIdx, turn, gs = false, gsLanes = null, gsExit = null) {
+function normalPath(ai, aj, laneIdx, exitIdx, turn, gs = false, gsLanes = null, gsExit = null, kr = null) {
   const D = ai.stopDist;
   // a flyover carries the whole carriageway, an underpass its through lanes: the path runs down the middle of those entry lanes and of the exit lanes
   const mean = (n, f) => { let t = 0; for (let i = 0; i < n; i++) t += f(i); return t / n; };
@@ -544,6 +608,7 @@ function normalPath(ai, aj, laneIdx, exitIdx, turn, gs = false, gsLanes = null, 
   const E = pointOnArm(ai, D, oe);
   const X = pointOnArm(aj, aj.stopDist, oxx);
   const end = pointOnArm(aj, aj.stopDist + aj.len, oxx);
+  if (kr != null && turn === "left" && !gs) { const f = leftFilletPath(ai, aj, E, X, oe, oxx, kr); if (f) return f; }   // v0.12 corner radius
   const chord = dist(E, X);
   const k = turn === "u_turn" ? Math.max(chord * 0.5 + 3, 6) : Math.max(chord * 0.38, 3);
   const curve = bezier3(E, add(E, mul(ai.u, -k)), sub(X, mul(aj.u, k)), X);
@@ -551,7 +616,61 @@ function normalPath(ai, aj, laneIdx, exitIdx, turn, gs = false, gsLanes = null, 
   return { path: j.path, stopS: j.marks[0], exitS: j.marks[1] };
 }
 
+/** v0.12: a left turn along a circular arc concentric with the kerb corner (radius = kerb radius + the lane's distance from the kerb), between the
+ *  entry lane line and the exit lane line. Null when the arc does not fit between the stop lines (the Bezier path is used then). */
+function leftFilletPath(ai, aj, E, X, oe, oxx, kr) {
+  const din = [-ai.u[0], -ai.u[1]], dout = aj.u;
+  const cr = cross(din, dout);
+  if (cr < 0.1) return null;
+  const theta = Math.atan2(cr, dot(din, dout));
+  const XE = sub(X, E);
+  const t = cross(XE, dout) / cr, q = cross(XE, din) / cr;
+  if (!(t > 0.5) || !(q < -0.5)) return null;
+  const tn = Math.tan(theta / 2);
+  const r0 = kr + ((ai.kerbPlus - oe) + (aj.kerbMinus - Math.abs(oxx))) / 2;
+  const r = Math.min(Math.max(2, r0), t / tn, -q / tn);
+  if (!(r >= 1.5)) return null;
+  const tau = r * tn;
+  const P = add(E, mul(din, t));
+  const T1 = sub(P, mul(din, tau)), T2 = add(P, mul(dout, tau));
+  const C = add(T1, mul([-din[1], din[0]], r));
+  const arc = arcPts(C, r, Math.atan2(T1[1] - C[1], T1[0] - C[0]), theta);
+  const j = joinPieces([armLine(ai, ai.stopDist, ai.stopDist + ai.len, oe).reverse(), [E, T1, ...arc, T2, X], armLine(aj, aj.stopDist, aj.stopDist + aj.len, oxx)]);
+  return { path: j.path, stopS: j.marks[0], exitS: j.marks[1], turnR: r };
+}
+
+/** v0.12: entry and exit through the kerb curves. The entry arc is concentric with the +p kerb curve (radius = curve radius + the lane's distance from
+ *  the kerb), leaves the lane line no later than the stop line and meets the ring's centre-line tangentially (the two circles touch from outside);
+ *  the exit arc is the same on the -p side. */
+function roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc) {
+  const D = ai.stopDist, Dj = aj.stopDist;
+  const oe = entryOffset(ai, laneIdx), exo = -exitOffset(aj, exitIdx);
+  if (!(rc - oe > 1) || !(rc - exo > 1)) return null;
+  const fi = ai.fillets.plus, fj = aj.fillets.minus;
+  const fit = (r0, off, S) => Math.max(2, Math.min(r0, (S * S - rc * rc + off * off) / (2 * (rc - off))));
+  const rIn = fit(fi.k + fi.R - oe, oe, D), rOut = fit(fj.k + fj.R - exo, exo, Dj);
+  const lamI = oe + rIn, lamO = exo + rOut;
+  const ScI = Math.sqrt(Math.max(0, (rc + rIn) * (rc + rIn) - lamI * lamI)), ScO = Math.sqrt(Math.max(0, (rc + rOut) * (rc + rOut) - lamO * lamO));
+  const at = (a, S, o) => [a.u[0] * S + a.p[0] * o, a.u[1] * S + a.p[1] * o];
+  const C1 = at(ai, ScI, lamI), T1 = at(ai, ScI, oe), Tin = mul(C1, rc / (rc + rIn));
+  const C2 = at(aj, ScO, -lamO), T2 = at(aj, ScO, -exo), Tout = mul(C2, rc / (rc + rOut));
+  const bi = ai.bearing * DEG, bj = aj.bearing * DEG;
+  const phiIn = bi + Math.atan2(lamI, ScI), phiOut = bj - Math.atan2(lamO, ScO);
+  let delta = mod(phiOut - phiIn, TWO_PI);
+  if (delta < 0.12) delta += TWO_PI;
+  const E = pointOnArm(ai, D, oe), X = pointOnArm(aj, Dj, exitOffset(aj, exitIdx));
+  const arcIn = arcPts(C1, rIn, Math.atan2(T1[1] - C1[1], T1[0] - C1[0]), ccwDelta(Math.atan2(T1[1] - C1[1], T1[0] - C1[0]), Math.atan2(Tin[1] - C1[1], Tin[0] - C1[0])));
+  const arcOut = arcPts(C2, rOut, Math.atan2(Tout[1] - C2[1], Tout[0] - C2[0]), ccwDelta(Math.atan2(Tout[1] - C2[1], Tout[0] - C2[0]), Math.atan2(T2[1] - C2[1], T2[0] - C2[0])));
+  const ring = [];
+  const steps = Math.max(2, Math.ceil((delta * rc) / 0.8));
+  for (let i = 0; i <= steps; i++) { const phi = phiIn + (delta * i) / steps; ring.push([rc * Math.sin(phi), rc * Math.cos(phi)]); }
+  const j = joinPieces([armLine(ai, D, D + ai.len, oe).reverse(), [E, T1, ...arcIn], ring, [...arcOut, T2, X], armLine(aj, Dj, Dj + aj.len, exitOffset(aj, exitIdx))]);
+  return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1], turnR: Math.min(rIn, rOut) };
+}
+
 function roundaboutPath(ai, aj, laneIdx, exitIdx, rc) {
+  const f = ai.fillets && ai.fillets.plus && aj.fillets && aj.fillets.minus ? roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc) : null;
+  if (f) return f;
   const D = ai.stopDist;
   const oe = entryOffset(ai, laneIdx);
   const ox = -exitOffset(aj, exitIdx);
@@ -794,12 +913,13 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
         const nT = fly ? Math.max(1, Math.ceil(ai.nEntry / 2)) : 0;
         const inner = (n, k) => Array.from({ length: Math.min(k, n) }, (_, i) => n - Math.min(k, n) + i);
         built = fly ? normalPath(ai, aj, entryLane, exitLane, m.turn, true, inner(ai.nEntry, nT), aj.oneWay === "both" ? inner(aj.nExit, nT) : null)
-          : normalPath(ai, aj, entryLane, exitLane, m.turn, gradeSeparated, lanes);
+          : normalPath(ai, aj, entryLane, exitLane, m.turn, gradeSeparated, lanes, null, ai.cornerR != null || aj.cornerR != null ? cornerRadius(ai, aj) : null);
         if (fly) deckLanes = nT;
       }
         paths.push({
           to, share, exitLane, path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
           rb: roundabout && built.phiIn != null ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin } : null,
+          turnR: built.turnR ?? null,
         });
         if (isFree && allowed && paths.length === 1) ai.freeLeft = { lane: lanes.length ? lanes[0] : 0 };
       }
@@ -810,7 +930,7 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
       const mv = {
         key, from: id, turn: m.turn, to: p0.to, allowed, gradeSeparated, freeLeft: isFree,
         gradeSep, lanes, entryLane, exitLane: p0.exitLane, path: p0.path, stopS: p0.stopS, exitS: p0.exitS, length: p0.length,
-        paths, rb: p0.rb,
+        paths, rb: p0.rb, cornerR: roundabout ? (ai.fillets && ai.fillets.plus ? ai.fillets.plus.R : null) : cornerRadius(ai, armById.get(p0.to) || ai), turnR: p0.turnR ?? null,
       };
       if (deckLanes) mv.deckLanes = deckLanes;   // lanes per direction carried by the flyover deck
       if (gradeSep === "underpass") Object.assign(mv, underpassInfo(ai, armById.get(p0.to), mv));
@@ -844,8 +964,8 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
 
   const outArms = arms.map((a) => ({
     id: a.id, role: a.role, serviceOf: a.serviceOf, flyover: a.flyover, gradeSep: a.gradeSep, oneWay: a.oneWay, kerbPlus: a.kerbPlus, kerbMinus: a.kerbMinus, off: a.off, bearing: a.bearing, name: a.name, curved: !!a._ax, axis: a._ax ? a._ax.pts : null, _ax: a._ax, entry: a.entry, exit: a.exit,
-    kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, busLane: a.leftOnly ? null : a.busLane, speedKmh: a.speedKmh,
-    stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
+    zebra: a.zebra, kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, busLane: a.leftOnly ? null : a.busLane, speedKmh: a.speedKmh,
+    cornerR: a.cornerR, fillets: a.fillets, stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
     profile: a.profile, kerbPlusMax: a.kerbPlusMax, kerbMinusMax: a.kerbMinusMax,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),
   }));

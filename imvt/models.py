@@ -111,6 +111,11 @@ class Approach(BaseModel):
             "turning traffic is shared among them. Chosen by the user; never changed by angle."
         ),
     )
+    corner_radius_m: float | None = Field(
+        default=None, ge=3, le=50,
+        description="Kerb corner radius where this road meets the junction (v0.12); None = automatic",
+    )
+    zebra: bool = Field(default=True, description="Draw a zebra crossing at this road's mouth (v0.12; visual only)")
     lane_changes: list[LaneChange] = Field(
         default_factory=list, description="Lane count changes along the road (v0.11), per direction"
     )
@@ -196,7 +201,7 @@ class MovementRef(BaseModel):
     turn: Turn
 
 
-PlacementType = Literal["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker"]
+PlacementType = Literal["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker", "lane_divider"]
 
 # Who stops at a bus stop, and for how long (editable per stop).
 DEFAULT_STOP_SHARE: dict[str, float] = {"bus": 1.0, "auto": 0.2, "taxi": 0.15, "car": 0.05, "two_wheeler": 0.02}
@@ -224,6 +229,12 @@ class Placement(BaseModel):
     dwell_s: dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_DWELL_S))
     # speed breaker
     speed_kmh: float = Field(default=15, ge=5, le=60)
+    # lane divider (v0.12): sits on the line between lane `lane_line - 1` and lane `lane_line` (0 = kerbside lane)
+    lane_line: int = Field(default=1, ge=1, le=7, description="Lane divider: lane line (1 = lanes 0|1)")
+    divider_style: Literal["painted", "bollards", "concrete"] = Field(
+        default="painted",
+        description="painted = advisory (obeyed per lane discipline); bollards/concrete = no lane changes across it",
+    )
 
 
 class SignalPhase(BaseModel):

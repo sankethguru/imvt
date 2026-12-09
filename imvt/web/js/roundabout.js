@@ -3,6 +3,7 @@
 import { cloneScenario } from "./logic.js";
 import { toXY } from "./geo.js";
 import { moveCentre, LIMITS } from "./scenario-edit.js";
+import { buildGeometry } from "./geom.js";
 
 export const DIAMETER_LIMITS = [10, 200];   // mirrors Control.inscribed_diameter_m
 export const CIRC_LANE_LIMITS = [1, 4];     // mirrors Control.circulating_lanes
@@ -15,8 +16,8 @@ const polyLen = (pts) => { let t = 0; for (let i = 1; i < pts.length; i++) t += 
 
 export const isRoundabout = (s) => !!(s && s.control && s.control.type === "roundabout");
 export const diameterOf = (s) => (s && s.control && s.control.inscribed_diameter_m > 0 ? s.control.inscribed_diameter_m : 40);
-/** The stop line of a roundabout road sits 5 m beyond the ring's outer edge (geom.js). */
-const stopDistFor = (d) => Math.max(5, d / 2) + 5;
+/** Stop line distance of every road of a roundabout scenario (geom.js: 5 m beyond the ring's outer edge, further for a large corner radius). */
+const stopDists = (s) => new Map(buildGeometry(s).arms.map((q) => [q.id, q.stopDist]));
 
 /**
  * Set the inscribed (outer) diameter in metres, snapped to `snap` (default 1 m) and kept within 10-200 m. The roads re-attach to the ring; their
@@ -32,8 +33,9 @@ export function setRoundaboutDiameter(scenario, d, { snap = 1 } = {}) {
   if (v === old && scenario.control.inscribed_diameter_m === v) return scenario;
   const s = cloneScenario(scenario);
   s.control.inscribed_diameter_m = v;
-  const D = stopDistFor(v), D0 = stopDistFor(old);
+  const D0s = stopDists(scenario), Ds = stopDists(s);
   for (const a of s.approaches) {
+    const D = Ds.get(a.id) ?? 0, D0 = D0s.get(a.id) ?? 0;
     if (a.shape && a.shape.length) a.length_m = clamp(Math.round(polyLen([[0, 0], ...a.shape]) - D), ...LIMITS.length);
     else a.length_m = clamp(round2((Number(a.length_m) || 120) - (D - D0)), ...LIMITS.length);
   }

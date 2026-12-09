@@ -19,8 +19,9 @@
 //   + type specific: bay polygon + shelter + sStop (bus stops), taper lines (barricades), across/zone (speed breakers), ...
 // }
 import { armPoint, armLine, entryOffset, exitOffset, projectOnPolyline } from "./geom.js";
+import { slotRuns } from "./lane-changes.js";
 
-export const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker"];
+export const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker", "lane_divider"];
 export const STOP_LEN_KERBSIDE = 14;   // m: one bus length plus a little
 export const STOP_LEN_BAY = 30;        // m: the lay-by with its entry and exit tapers
 export const BAY_DEPTH = 3;            // m: how far the bay cuts into the footpath
@@ -32,7 +33,10 @@ export const MIN_STRETCH = 5;          // m
 export const MAX_STRETCH = 400;
 export const MIN_S = 3;                // m: nothing nearer than this to the junction mouth
 export const STRAIGHT_KAPPA = 1 / 120; // curvature (1/m) above which kerb is "not straight"
-export const DEFAULT_LENGTH = { barricade: 20, median_barrier: 30, kerb_railing: 20 };
+export const DEFAULT_LENGTH = { barricade: 20, median_barrier: 30, kerb_railing: 20, lane_divider: 60 };
+export const DIVIDER_START = 10;       // m: a lane divider placed by a tap starts this far from the junction mouth (v0.12)
+export const DIVIDER_STYLES = ["painted", "bollards", "concrete"];
+export const DIVIDER_STYLE_NAMES = { painted: "Painted", bollards: "Bollards", concrete: "Concrete" };
 
 /** Catalogue shown by the palette. `key` is the palette item id (bus_stop has two items). */
 export const CATALOGUE = [
@@ -44,14 +48,15 @@ export const CATALOGUE = [
     { key: "barricade", type: "barricade", name: "Barricade", hint: "Closes lanes. Drag along the road to set its length" },
     { key: "median_barrier", type: "median_barrier", name: "Median barrier", hint: "Blocks right turns and U-turns across the median. Drag along the road" },
     { key: "kerb_railing", type: "kerb_railing", name: "Kerb railing", hint: "Pedestrian railing along the kerb. Drag along the road" },
+    { key: "lane_divider", type: "lane_divider", name: "Lane divider", hint: "Painted line, bollards or a concrete strip between two lanes: no lane changes across it. Tap a lane line or drag along the road" },
   ] },
   { cat: "Signs", items: [
     { key: "speed_breaker", type: "speed_breaker", name: "Speed breaker", hint: "Hump across the lanes: vehicles slow down" },
   ] },
 ];
 export const itemByKey = (key) => CATALOGUE.flatMap((c) => c.items).find((i) => i.key === key) || null;
-export const TYPE_NAMES = { bus_stop: "Bus stop", barricade: "Barricade", median_barrier: "Median barrier", kerb_railing: "Kerb railing", speed_breaker: "Speed breaker" };
-export const isStretch = (type) => type === "barricade" || type === "median_barrier" || type === "kerb_railing";
+export const TYPE_NAMES = { bus_stop: "Bus stop", barricade: "Barricade", median_barrier: "Median barrier", kerb_railing: "Kerb railing", speed_breaker: "Speed breaker", lane_divider: "Lane divider" };
+export const isStretch = (type) => type === "barricade" || type === "median_barrier" || type === "kerb_railing" || type === "lane_divider";
 export const objectName = (o) => (o.type === "bus_stop" && o.stop_kind === "bay" ? "Bus bay" : TYPE_NAMES[o.type] || o.type);
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -73,6 +78,24 @@ export function objectExtent(o) {
 
 /** Lateral offset (+ = inbound side of the road line) of lane `i` on `side`. */
 export function laneOffset(arm, side, i) { return side === "exit" ? exitOffset(arm, i) : entryOffset(arm, i); }
+/** Lateral offset of lane line `line` (v0.12): the line between lane `line - 1` and lane `line` of `side` (0 = kerbside lane). */
+export function laneLineOffset(arm, side, line) { return (laneOffset(arm, side, line - 1) + laneOffset(arm, side, line)) / 2; }
+/**
+ * Where a lane divider really exists (v0.12): the parts of [s0, s1] (m from the mouth) where BOTH lanes either side of the line exist, given the
+ * road's v0.11 lane changes. -> { runs: [[a, b], ...], clipped: boolean }. The kerbside lane of the pair is slot n0 - line (slots count from the centre line).
+ */
+export function dividerRuns(arm, side, line, s0, s1) {
+  const p = arm && arm.profile ? (side === "exit" ? arm.profile.out : arm.profile.in) : null;
+  if (!p || p.trivial) return { runs: [[s0, s1]], clipped: false };
+  const slot = nLanes(arm, side) - line, len = Math.max(arm.length || s1, s1);
+  const runs = [];
+  for (const [a, b] of slotRuns(p, slot, len)) {
+    const lo = Math.max(a, s0), hi = Math.min(b, s1);
+    if (hi - lo > 0.5) runs.push([lo, hi]);
+  }
+  const total = runs.reduce((t, r) => t + r[1] - r[0], 0);
+  return { runs, clipped: total < s1 - s0 - 0.75 };
+}
 /** Lateral offset of the kerb on `side`. */
 export const kerbOffset = (arm, side) => (side === "exit" ? -arm.kerbMinus : arm.kerbPlus);
 /** Lateral extent [lo, hi] of a set of lanes on a side. */
@@ -196,10 +219,22 @@ export function placementShape(geometry, obj) {
       out.polygon = polyBand(arm, S0, S1, off - 0.12, off + 0.12);
       return finish(armLine(arm, S0, S1, off), off - 0.12, off + 0.12);
     }
+    case "lane_divider": {
+      const line = clamp(Math.round(Number(obj.lane_line) || 1), 1, Math.max(1, nl - 1));
+      out.lanes = []; out.laneLine = line; out.style = O_STYLE(obj);
+      const off = nl >= 2 ? laneLineOffset(arm, side, line) : laneOffset(arm, side, 0);
+      const dr = nl >= 2 ? dividerRuns(arm, side, line, e0, e1) : { runs: [], clipped: false };
+      out.runs = dr.runs; out.clipped = dr.clipped;
+      out.runPaths = dr.runs.map(([a, b]) => armLine(arm, D + a, D + b, off));
+      out.offset = off;
+      out.polygon = polyBand(arm, S0, S1, off - 0.35, off + 0.35);
+      return finish(armLine(arm, S0, S1, off), off - 0.35, off + 0.35);
+    }
     default:
       return null;
   }
 }
+const O_STYLE = (o) => (DIVIDER_STYLES.includes(o.divider_style) ? o.divider_style : "painted");
 
 /** Yellow chevron cells of a speed breaker as polygons (the rest of the footprint is black): one V per lane, apex towards the oncoming traffic. */
 export function speedBreakerStripes(geometry, sh) {
@@ -235,6 +270,7 @@ function clash(scenario, obj, ignoreId) {
     if (mt === "median_barrier" && ot === "median_barrier" && overlap(mine, theirs)) return "Overlaps another median barrier";
     if (mt === "kerb_railing" && ot === "kerb_railing" && sameSide(o, obj) && overlap(mine, theirs)) return "Overlaps another kerb railing";
     if (mt === "speed_breaker" && ot === "speed_breaker" && sameSide(o, obj) && overlap(mine, theirs, 8)) return "Too close to another speed breaker";
+    if (mt === "lane_divider" && ot === "lane_divider" && sameSide(o, obj) && o.lane_line === obj.lane_line && overlap(mine, theirs)) return "Overlaps another divider on this lane line";
     if (mt === "bus_stop" && ot === "kerb_railing" && sameSide(o, obj) && overlap(mine, theirs)) return "A kerb railing is in the way";
     if (mt === "kerb_railing" && ot === "bus_stop" && sameSide(o, obj) && overlap(mine, theirs)) return "A bus stop is in the way";
   }
@@ -274,6 +310,10 @@ export function canPlace(scenario, geometry, obj, opts = {}) {
     }
     case "median_barrier":
       if (arm.oneWay !== "both") return bad("Needs a two-way road with a median");
+      break;
+    case "lane_divider":
+      if (nl < 2) return bad("Needs two or more lanes in this direction");
+      if (!Number.isInteger(obj.lane_line) || obj.lane_line < 1 || obj.lane_line > nl - 1) return bad("That lane line does not exist here");
       break;
     default:
       break;
@@ -324,7 +364,7 @@ export function nextObjectId(scenario, prefix = "ob") {
   for (let n = 1; n < 1000; n++) if (!ids.has(`${prefix}${n}`)) return `${prefix}${n}`;
   return `${prefix}${Date.now() % 100000}`;
 }
-const ID_PREFIX = { bus_stop: "bs", barricade: "bar", median_barrier: "mb", kerb_railing: "kr", speed_breaker: "sb" };
+const ID_PREFIX = { bus_stop: "bs", barricade: "bar", median_barrier: "mb", kerb_railing: "kr", speed_breaker: "sb", lane_divider: "ld" };
 
 /** A new object with every field defaulted (the shape the Python model expects). `item` is a CATALOGUE item or { type, stop_kind }. */
 export function newObject(scenario, item, fields = {}) {
@@ -336,6 +376,7 @@ export function newObject(scenario, item, fields = {}) {
   if (type === "median_barrier") o.length_m = DEFAULT_LENGTH.median_barrier;
   if (type === "kerb_railing") o.length_m = DEFAULT_LENGTH.kerb_railing;
   if (type === "speed_breaker") o.speed_kmh = 15;
+  if (type === "lane_divider") Object.assign(o, { length_m: DEFAULT_LENGTH.lane_divider, s_m: DIVIDER_START, lane_line: 1, divider_style: "painted" });
   return Object.assign(o, fields);
 }
 
@@ -352,6 +393,14 @@ export function snapPlacement(scenario, geometry, item, x, y, opts = {}) {
   const s = Math.round(snap.s);
   const fields = { road: arm.id, side };
   fields.s_m = Math.max(0, s);
+  if (type === "lane_divider") {   // v0.12: a tap picks the nearest internal lane line; the divider starts 10 m from the mouth and runs 60 m (less on a short road)
+    const n = nLanes(arm, side);
+    let best = 1, bd = Infinity;
+    for (let k = 1; k < n; k++) { const d = Math.abs(laneLineOffset(arm, side, k) - snap.lat); if (d < bd) { bd = d; best = k; } }
+    fields.lane_line = best;
+    fields.s_m = DIVIDER_START;
+    fields.length_m = Math.max(MIN_STRETCH, Math.min(DEFAULT_LENGTH.lane_divider, Math.floor(arm.length - DIVIDER_START)));
+  }
   if (type === "barricade") {
     const n = nLanes(arm, side);
     fields.lanes = Array.from({ length: clamp(Math.round(item.laneCount || 1), 1, Math.max(1, n)) }, (_, i) => i);
@@ -371,6 +420,7 @@ export function stretchObject(scenario, geometry, base, ax, ay, x, y, opts = {})
   const a = projectToRoad(arm, ax, ay), b = projectToRoad(arm, x, y);
   const lo = Math.round(Math.min(a.s, b.s)), hi = Math.round(Math.max(a.s, b.s));
   const obj = { ...base, s_m: Math.max(0, lo), length_m: clamp(hi - Math.max(0, lo), 0, MAX_STRETCH) };
+  if (obj.type === "lane_divider") obj.s_m = Math.max(MIN_S, obj.s_m);
   if (obj.length_m < MIN_STRETCH) obj.length_m = base.length_m && !opts.drag ? base.length_m : Math.max(obj.length_m, MIN_STRETCH);
   const v = canPlace(scenario, geometry, obj, opts);
   return { obj, ok: v.ok, reason: v.reason };

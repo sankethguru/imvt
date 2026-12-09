@@ -33,6 +33,11 @@
 //                    d < 1: the closed band grows through the taper and the lateral model keeps vehicles out of it).
 //      median_barrier  right turns and U-turns from that road, and right turns into it, are not simulated (sim.banned).
 //      speed_breaker   speed cap over +/-10 m (baked into each movement's speed profile with anticipatory braking).
+//      lane_divider  (v0.12, entry side) no lane change across the line between two lanes over [s, s + length] (clipped to where both lanes exist). Bollards and
+//                    concrete block every vehicle; painted is advisory: each vehicle decides at spawn (hash of the arrival) whether it respects it, with
+//                    probability = lane discipline (1 in lane mode). Lane mode: voluntary lane changes across the line are skipped (a merge out of an
+//                    ending lane is never blocked, so nobody gets stuck). Chaos mode: the line is a wall in the lateral model for respecting vehicles inside
+//                    the stretch, and from 30 m upstream they prefer the side of the line their turn needs. sim.dividerStats() counts crossings.
 //    sim.objectStats() reports seen / flagged / stopped counts per stop and class (used by the tests).
 //  * v0.10: bus lane (Approach.bus_lane, signal control only) = the kerbside entry lane (lane 0) between `end_m` and `start_m` metres before the
 //    stop line (start_m null = the whole road). Buses (through and left) queue in it; every other vehicle decides at spawn (hash of the arrival, so seeds
@@ -50,7 +55,7 @@
 
 import * as G from "./geom.js";
 import { entryPlan, exitMerges } from "./lane-changes.js";
-import { BAY_DEPTH, BAY_TAPER, STOP_LEN_BAY, SPEED_BREAKER_ZONE, BARRICADE_TAPER, laneOffset, kerbOffset } from "./objects.js";
+import { BAY_DEPTH, BAY_TAPER, STOP_LEN_BAY, SPEED_BREAKER_ZONE, BARRICADE_TAPER, laneOffset, kerbOffset, dividerRuns } from "./objects.js";
 
 /** Opacity of drawn lane markings for a lane discipline value: full at >= 0.5, fading to 25% at 0 (nobody follows them). */
 export const laneMarkingAlpha = (d) => (d >= 0.5 ? 1 : 0.25 + 1.5 * Math.max(0, d));
@@ -86,6 +91,7 @@ const DYN = {
   bicycle: { a: 1.0, b: 2.0, T: 1.0, s0: 0.8 },
 };
 const A_LAT = 2.3; // comfortable lateral acceleration for curve speed limits
+const A_LAT_CORNER = 2.5; // v0.12: turning speed in the box from the kerb-curve radius, v = sqrt(A_LAT_CORNER * R)
 const HIST_BIN = 10; // seconds per throughput history bin
 const HIST_MAX = 36;
 
@@ -287,6 +293,20 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     busByArm.set(arm.id, { far: bl.start == null ? 1e9 : bl.start, near: bl.end, comply: bl.compliance, band: [ai.cl[0] - arm.entry[0].width / 2, ai.cl[0] + arm.entry[0].width / 2] });
   }
   const hasBus = busByArm.size > 0;
+  /* ---- v0.12 lane dividers (entry side): arm id -> [{ id, k, soft, wall, runs, near, far }]; runs in metres before the stop line ---- */
+  const dvByArm = new Map(), dvStats = {};
+  OBJS.forEach((o) => {
+    if (o.type !== "lane_divider" || sideOf(o) !== "entry") return;
+    const arm = armById.get(o.road), ai = armInfo.get(o.road), n = arm ? arm.nEntry : 0, ln = Math.round(Number(o.lane_line) || 0);
+    if (!arm || !ai || n < 2 || ln < 1 || ln > n - 1 || ai.cl[ln - 1] == null || ai.cl[ln] == null) return;
+    const { runs } = dividerRuns(arm, "entry", ln, o.s_m, o.s_m + (o.length_m || 0));
+    if (!runs.length) return;
+    let list = dvByArm.get(o.road); if (!list) dvByArm.set(o.road, (list = []));
+    list.push({ id: o.id, k: list.length, soft: o.divider_style === "painted" || !["bollards", "concrete"].includes(o.divider_style), wall: (ai.cl[ln - 1] + ai.cl[ln]) / 2,
+      runs, near: Math.min(...runs.map((r) => r[0])), far: Math.max(...runs.map((r) => r[1])) });
+    dvStats[o.id] = { id: o.id, road: o.road, style: o.divider_style || "painted", crossings: 0, vehicles: 0, respecting: 0 };
+  });
+  const hasDividers = dvByArm.size > 0;
   const hasClosures = hasClosures0 || lanePlanArms > 0, needLC = hasClosures || hasStops || hasBus;
   const busOverride = new Map(); // road -> buses per hour (entry-side stop with an explicit buses_per_hour)
   for (const o of stopObjs) if (sideOf(o) === "entry" && o.buses_per_hour != null && !busOverride.has(o.road)) busOverride.set(o.road, Math.max(0, o.buses_per_hour));
@@ -334,7 +354,10 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     // box and the curvature limit (the backward pass below gives anticipatory braking)
     const vc = new Float64Array(m.N);
     const limF = ((arm && arm.speedKmh) || 40) / 3.6, limT = ((toArm && toArm.speedKmh) || 40) / 3.6;
-    const boxCap = g.turn === "through" ? 1e9 : g.turn === "u_turn" ? UTURN_V : TURN_V;
+    let boxCap = g.turn === "through" ? 1e9 : g.turn === "u_turn" ? UTURN_V : TURN_V;
+    // v0.12 corner radius: where the path follows a kerb curve (a left turn with an explicit radius, every movement through a roundabout's entry and exit
+    // curves) the speed in the box is v = sqrt(a_lat * R) of that curve; the speed limit still caps it (lim below)
+    if (gp.turnR != null && g.turn !== "u_turn") boxCap = Math.max(2.5, Math.sqrt(A_LAT_CORNER * gp.turnR));
     for (let i = 0; i < m.N; i++) {
       const a = Math.max(0, i - 2), b = Math.min(m.N - 1, i + 2);
       const dth = Math.abs(angDelta(m.ph[b], m.ph[a]));
@@ -405,6 +428,13 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     // built objects on this movement's path
     m.stopObjs = []; m.closures = []; m.spawnLanes = m.lanes;
     m.bus = hasBus && !m.gradeSep && m.turn !== "u_turn" ? busByArm.get(m.from) || null : null;
+    m.dvs = null;   // v0.12 lane dividers on this movement's entry road, each with the side of the line the movement's own lanes are on (need: -1 | 0 | 1)
+    if (hasDividers && !m.gradeSep && dvByArm.has(m.from)) {
+      m.dvs = dvByArm.get(m.from).map((d) => {
+        const sg = new Set(m.lanes.map((li) => Math.sign(li.c - d.wall)).filter((x) => x !== 0));
+        return { ...d, need: sg.size === 1 ? [...sg][0] : 0 };
+      });
+    }
     if (OBJS.length && !m.gradeSep) {
       OBJS.forEach((o, oi) => {
         const entry = sideOf(o) === "entry";
@@ -839,6 +869,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (inj ? bestRoom < 0.4 : bestRoom < 2.5 + 0.9 * v0 * 0.5 + (bestLead ? 0 : -99)) return null;
     const v = makeVehicle(m, bestLane, arr);
     if (obey) { v.bl = bl; v.wantKerb = m.turn === "left" && bestLane.lane !== 0; }
+    if (m.dvs) v.dvs = pickDividers(m, arr);
     v.s = s0;
     place(v);
     if (!m.gradeSep && !spawnClear(v)) {
@@ -861,6 +892,45 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     v.region = 0; v.tpos = v.s;
     if (inj) injected++; else spawned++;
     return v;
+  }
+  /** v0.12: the dividers this vehicle respects. Bollards and concrete bind everyone; a painted line binds with probability = lane discipline (decided now, per arrival). */
+  function pickDividers(m, arr) {
+    const salt = (arr.salt || 0) + (arr.n != null ? arr.n : (arr.id || 0)) * 7919;
+    let out = null;
+    for (const d of m.dvs) {
+      if (d.soft && disc < 1 && !(hash2(salt, 93 + d.k) < disc)) continue;
+      (out || (out = [])).push(d);
+      dvStats[d.id].respecting++;
+    }
+    return out;
+  }
+  /** Would changing from lane `from` to lane `to` cross a respected divider the vehicle is alongside? */
+  function dividerBlocks(v, to) {
+    const ai = armInfo.get(v.from), dd = v.m.stopS - v.s;
+    if (!ai || ai.cl[to] == null) return false;
+    const cs = ai.cl[v.li.lane], ct = ai.cl[to];
+    for (const d of v.dvs) {
+      if ((cs - d.wall) * (ct - d.wall) >= 0) continue;
+      for (const r of d.runs) if (dd + v.length > r[0] && dd < r[1]) return true;
+    }
+    return false;
+  }
+  /** Count crossings of the lines (any vehicle, respecting or not) inside the stretches: a change of side while alongside a divider. */
+  function trackDividers() {
+    for (const v of vehicles) {
+      const dvs = v.m.dvs;
+      if (!dvs || v.region !== 0) { if (v.dvSide) v.dvSide = null; continue; }
+      const dd = v.m.stopS - v.s;
+      for (const d of dvs) {
+        const inside = d.runs.some((r) => dd > r[0] && dd < r[1]);
+        if (!v.dvSide) v.dvSide = [];
+        if (!inside) { v.dvSide[d.k] = 0; continue; }
+        const side = v.c < d.wall ? -1 : 1, prev = v.dvSide[d.k] || 0;
+        if (!prev) dvStats[d.id].vehicles++;
+        else if (prev !== side) dvStats[d.id].crossings++;
+        v.dvSide[d.k] = side;
+      }
+    }
   }
   function nearestLane(m, laneIdx) {
     let best = null, bd = 1e9;
@@ -1263,7 +1333,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   }
 
   /* ---- lane discipline: lateral decisions ---- */
-  const cands = new Float64Array(24), nb = [], bandLo = new Float64Array(8), bandHi = new Float64Array(8);
+  const cands = new Float64Array(24), nb = [], bandLo = new Float64Array(16), bandHi = new Float64Array(16);
   const cPrefOk = (v, lo, hi) => v.cPref >= lo && v.cPref <= hi;
   const latRate = (v) => v.small ? 1.5 : v.type === "auto" ? 1.0 : 0.8;
   /** Pick a target lateral position across the whole inbound carriageway (region 0) for a chaos-mode vehicle. */
@@ -1311,6 +1381,14 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       bandLo[nBand] = ai.kerbSide > 0 ? cl.bHi - w : cl.bLo; bandHi[nBand] = ai.kerbSide > 0 ? cl.bHi : cl.bLo + w; nBand++;
     }
     if (v.bl) { const dd = v.m.stopS - v.s; if (dd > v.bl.near && dd < v.bl.far) { bandLo[nBand] = v.bl.band[0]; bandHi[nBand] = v.bl.band[1]; nBand++; } }   // bus lane: forbidden ground for obeying vehicles
+    if (v.dvs) for (const d of v.dvs) {   // v0.12 lane dividers: the line is a wall for respecting vehicles inside the stretch
+      const dd = v.m.stopS - v.s;
+      if (d.runs.some((r) => dd + v.length > r[0] && dd < r[1])) {
+        if (nBand >= bandLo.length) break;
+        if (cur < d.wall) { bandLo[nBand] = Math.max(d.wall, cur + hw); bandHi[nBand] = ai.cHi + 5; } else { bandLo[nBand] = ai.cLo - 5; bandHi[nBand] = Math.min(d.wall, cur - hw); }
+        nBand++;
+      }
+    }
     if (ai.leftOnlyBand && v.m.turn !== "left") { bandLo[nBand] = ai.leftOnlyBand[0]; bandHi[nBand] = ai.leftOnlyBand[1]; nBand++; }   // the kerbside lane is for left turns only
     const vsmall = v.small, rateMove = 1.2;
     let best = -1e9, bestC = cur;
@@ -1341,6 +1419,10 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let score = gap - rateMove * Math.abs(c2 - cur) - disc * 34 * dl;
       if (!v.small) score -= (1 - disc) * 3 * Math.abs(c2 - v.cPref);
       if (pref) score -= disc * 14 * (pref > 0 ? (hi - c2) / span : (c2 - lo) / span);
+      if (v.dvs) for (const d of v.dvs) { // lane divider ahead: pick the side of the line the turn needs before the stretch starts (30 m lookahead)
+        const dd = v.m.stopS - v.s;
+        if (d.need && dd >= d.far - 1 && dd < d.far + 30 && Math.sign(c2 - d.wall) !== d.need) score -= 60;
+      }
       if (bayP) score -= 80 * Math.abs(c2 - ai.cl[0]) / span;
       if (kerbP) score -= 80 * (kerbP > 0 ? (hi - c2) / span : (c2 - lo) / span);
       if (score > best + 1e-9) { best = score; bestC = c2; }
@@ -1568,10 +1650,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (v.region !== 0 || v.gradeSeparated || v.bayed || time < v.nextLc) continue;
       const m = v.m, ai = armInfo.get(v.from);
       if (!ai) continue;
-      let target = -1, forced = false;
+      let target = -1, forced = false, mand = false;
       if (m.closures.length) {
         for (const cl of m.closures) {
           if (v.s >= cl.sNear || v.s < cl.sFar - (cl.mz || MERGE_ZONE) || !cl.lanes.has(v.li.lane)) continue;
+          mand = true;   // a merge out of a closed or ending lane is never blocked by a divider
           // nearest lane that no pending closure of this movement closes
           const cur = v.li.lane, n = ai.cl.length, ps = ai.pos;
           const pz = (k) => (ps ? ps[k] : k);   // position across the road, kerb side first (lanes beyond a lane change are not in id order)
@@ -1596,6 +1679,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (target < 0 && v.wantKerb && v.li.lane > 0 && m.stopS - v.s < v.bl.near) target = v.li.lane - 1;   // setback: the left-turner crosses into the bus lane
       if (target < 0) continue;
       v.nextLc = time + 0.4;
+      if (!mand && v.dvs && dividerBlocks(v, target)) continue;   // v0.12 lane divider: stays in its lane, crosses once the divider ends
       if (laneGapOk(v, target, forced)) changeLane(v, target);
     }
   }
@@ -1703,6 +1787,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       steer(dt);
       accelerate();
       integrate(dt);
+      if (hasDividers) trackDividers();
       cleanup();
       while (time - binStart >= HIST_BIN) {
         binStart += HIST_BIN;
@@ -1715,6 +1800,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     get banned() { return bannedKeys.slice(); },
     /** Per bus stop: how many vehicles of each class passed (seen), were picked to stop (flagged) and actually stopped. */
     objectStats() { return JSON.parse(JSON.stringify(objStats)); },
+    /** v0.12: per lane divider, how many vehicles passed alongside it, how many of them respect it and how many changed side over its stretch. */
+    dividerStats() { return JSON.parse(JSON.stringify(dvStats)); },
     get dwelling() { return dwellCount; },
     signalState(key) { return sigMap.get(key) || "none"; },
     phaseIndex() { return isSignal ? sigIdx : null; },

@@ -7,6 +7,21 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+### Added
+- **Entry and exit flares** at any junction: in the road panel, widen a road by up to 3 lanes for its last stretch
+  before the junction (for example "+1 lane over 30 m"), and the same on the way out. Flares show up as lane changes
+  too, so the animation, the numbers and SUMO all use the extra lanes.
+- **New roundabouts get an entry flare automatically** (+1 lane over 30 m on each road), with Undo.
+- **Corner radius** per road: Auto, Sharp, Normal, Smooth or a custom size. Kerbs curve accordingly, roundabouts get
+  curved entries and exits with proper splitter islands, and vehicles take wider corners faster (in the animation,
+  the numbers and SUMO).
+- **Zebra crossing switch** for each road, to hide the zebra where there isn't one (it's visual only for now).
+- **Lane divider** in the Build palette: place it on any lane line and drag its ends. Choose painted, bollards or
+  concrete. Bollards and concrete stop all lane changes across it; a painted line is respected as well as the
+  junction's lane discipline says. Works in the animation, the numbers and SUMO.
+
 ## [0.11.0] - 2026-12-09
 
 ### Added

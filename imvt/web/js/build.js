@@ -48,6 +48,7 @@ export const ICON = {
   median_barrier: SV(`<rect x="2" y="10" width="28" height="12" rx="3" fill="currentColor" opacity=".12"/><path d="M3 16h26" stroke="#6f7885" stroke-width="5" stroke-linecap="round"/><path d="M3 16h26" stroke="#c4ccd6" stroke-width="2.2" stroke-linecap="round"/><g fill="#eef2f6" stroke="#4a525d" stroke-width="1.1"><circle cx="6" cy="16" r="1.9"/><circle cx="12.7" cy="16" r="1.9"/><circle cx="19.3" cy="16" r="1.9"/><circle cx="26" cy="16" r="1.9"/></g>`),
   kerb_railing: SV(`${KERB}<path d="M3 15h26" stroke="#c9d1da" stroke-width="2" stroke-linecap="round"/><path d="M3 19h26" stroke="#c9d1da" stroke-width="1.2" stroke-linecap="round" opacity=".7"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".75"><path d="M5 12.5v9M12 12.5v9M19 12.5v9M26 12.5v9"/></g>`),
   speed_breaker: SV(`<rect x="3" y="9" width="26" height="14" rx="2.4" fill="currentColor" opacity=".12"/><g stroke-linecap="butt"><path d="M7 21l4.5-8 4.5 8" stroke="#f5c400" stroke-width="3.2" stroke-linejoin="miter"/><path d="M14.8 21l4.5-8 4.5 8" stroke="#f5c400" stroke-width="3.2" stroke-linejoin="miter"/><path d="M11 21l4.5-8 4.5 8" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter" opacity=".8"/></g>`),
+  lane_divider: SV(`<rect x="2" y="6" width="28" height="20" rx="2.6" fill="#59626f"/><path d="M3.6 8.6h24.8M3.6 23.4h24.8" stroke="#fff" stroke-width="1" opacity=".75"/><path d="M3 16h26" stroke="#fff" stroke-width="2.2"/><path d="M6.5 12.2h5M20.5 19.8h5" stroke="#f5c400" stroke-width="1.6" stroke-linecap="round" opacity=".9"/>`),
   build: SV(`<path d="M5 26l9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="M13 9.2a5.4 5.4 0 017.5-1.9l-3.3 3.3 1.8 3.5 3.5 1.8 3.3-3.3a5.4 5.4 0 01-7.4 7.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`),
   close: SV('<path d="M8 8l16 16M24 8L8 24" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>'),
   trash: SV('<path d="M6 9h20M13 9V6h6v3M9 9l1 17h12l1-17M13.5 14v8M18.5 14v8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'),
@@ -64,6 +65,7 @@ const HINT = {
   median_barrier: "Drag along the road's median. Esc to cancel.",
   kerb_railing: "Drag along the kerb. Esc to cancel.",
   speed_breaker: "Click the road where the hump goes. Esc to cancel.",
+  lane_divider: "Tap a lane line (the road needs two lanes in that direction) or drag along it. Esc to cancel.",
 };
 
 export function createBuildTool(opts) {
@@ -214,7 +216,17 @@ export function createBuildTool(opts) {
     enableDrag();
     setStatus(); updateTip(); schedule();
   }
+  /** The lane divider needs a direction with two or more lanes somewhere. */
+  function updateTiles() {
+    const t = tiles.get("lane_divider"), g = geom();
+    if (!t) return;
+    const ok = !g || g.arms.some((a) => a.nEntry >= 2 || a.nExit >= 2);
+    t.disabled = !ok;
+    t.title = ok ? O.itemByKey("lane_divider").hint : "Needs a road with two or more lanes in one direction";
+    if (!ok && item && item.key === "lane_divider") cancelItem();
+  }
   function showPalette() {
+    updateTiles();
     palette.hidden = !(open && !selectedId);
     palette.classList.toggle("imb-sheet", sheetQuery());
   }
@@ -266,7 +278,7 @@ export function createBuildTool(opts) {
   }
 
   /* ---------------------------------------------------------------- pointer handling */
-  const IGNORE = ".ime-toolbar, .imb-palette, .ime-card, .ime-menu, .imb-confirm, .leaflet-control, .ime-hint, .ime-toast, .ime-imgctl";
+  const IGNORE = ".ime-toolbar, .imb-palette, .ime-card, .ime-menu, .imb-confirm, .leaflet-control, .ime-hint, .ime-toast, .ime-imgctl, .ldv-handle";
   const world = (ev) => {
     const r = container.getBoundingClientRect();
     const ll = map.containerPointToLatLng(L.point(ev.clientX - r.left, ev.clientY - r.top));
@@ -455,6 +467,7 @@ export function createBuildTool(opts) {
       ui.side = segRow("Side of the road", [["entry", "Inbound"], ["exit", "Outbound"]], (v) => {
         const c = cur(), patch = { side: v };
         if (c.type === "barricade") patch.lanes = [0];
+        if (c.type === "lane_divider") patch.lane_line = clamp(c.lane_line || 1, 1, Math.max(1, nl(v) - 1));
         edit(patch);
       });
       rows.push(ui.side.row);
@@ -463,10 +476,18 @@ export function createBuildTool(opts) {
       ui.kind = segRow("Type", [["kerbside", "Kerbside"], ["bay", "Bus bay"]], (v) => edit({ stop_kind: v }));
       rows.push(ui.kind.row);
     }
-    ui.pos = numField("Distance from the stop line", () => cur().s_m, 0, 400, 5, (v) => edit({ s_m: clamp(Math.round(v), 0, 400) }), "m");
+    if (o.type === "lane_divider") {   // v0.12: style, lane line, start, length
+      ui.dstyle = segRow("Style", O.DIVIDER_STYLES.map((k) => [k, O.DIVIDER_STYLE_NAMES[k]]), (v) => edit({ divider_style: v }));
+      ui.dstyleHelp = h("div", { class: "ime-sub imb-dv-help" });
+      ui.lline = h("div", { class: "ime-segs", role: "group", "aria-label": "Lane line" });
+      ui.llineHelp = h("div", { class: "ime-sub imb-dv-help" });
+      rows.push(ui.dstyle.row, ui.dstyleHelp, h("div", { class: "ime-row col" }, h("span", { class: "ime-lbl", text: "Lane line (lanes numbered from the kerb)" }), ui.lline, ui.llineHelp));
+      ui.pos = numField("Start", () => cur().s_m, O.MIN_S, 400, 1, (v) => edit({ s_m: clamp(Math.round(v), O.MIN_S, 400) }), "m");
+    } else ui.pos = numField("Distance from the stop line", () => cur().s_m, 0, 400, 5, (v) => edit({ s_m: clamp(Math.round(v), 0, 400) }), "m");
     rows.push(ui.pos.row);
     if (O.isStretch(o.type)) {
-      ui.len = numField("Length", () => cur().length_m, O.MIN_STRETCH, 400, 5, (v) => edit({ length_m: clamp(Math.round(v), O.MIN_STRETCH, 400) }), "m");
+      const lstep = o.type === "lane_divider" ? 1 : 5;
+      ui.len = numField("Length", () => cur().length_m, O.MIN_STRETCH, 400, lstep, (v) => edit({ length_m: clamp(Math.round(v), O.MIN_STRETCH, 400) }), "m");
       rows.push(ui.len.row);
     }
     if (o.type === "barricade") {
@@ -499,6 +520,7 @@ export function createBuildTool(opts) {
         })));
       rows.push(h("div", { class: "ime-row col" }, h("span", { class: "ime-lbl", text: "Stopping behaviour" }), ui.tbl));
     }
+    if (o.type === "lane_divider") rows.push(ui.clipNote = h("div", { class: "ime-note imb-dv-clip", hidden: true }));
     ui.del = h("button", { type: "button", class: "ime-delete", onclick: deleteSelected }, buildIcon("trash", 18), h("span", { text: `Delete ${O.objectName(o).toLowerCase()}` }));
     cardEl.replaceChildren(
       h("div", { class: "ime-card-head" }, ui.iconWrap = h("span", { class: "imb-card-icon" }, buildIcon(o.type === "bus_stop" && o.stop_kind === "bay" ? "bus_bay" : o.type, 30)), h("div", { class: "imb-card-ttl" }, ui.title, ui.sub),
@@ -523,6 +545,7 @@ export function createBuildTool(opts) {
     if (ui.side) ui.side.set(o.side);
     if (ui.kind) { ui.kind.set(o.stop_kind || "kerbside"); }
     if (ui.len) ui.len.set(o.length_m);
+    if (ui.dstyle) syncDivider(o);
     if (ui.speed) ui.speed.set(o.speed_kmh ?? 15);
     if (ui.lanesN) {
       const a = scenario().approaches.find((x) => x.id === o.road);
@@ -543,6 +566,119 @@ export function createBuildTool(opts) {
     }
   }
 
+  const DV_HELP = {
+    painted: "Advisory: each driver keeps to it with a chance equal to the lane discipline.",
+    bollards: "Posts that nobody drives across: no lane changes over its length.",
+    concrete: "A raised strip that nobody crosses: no lane changes over its length.",
+  };
+  function syncDivider(o) {
+    const a = scenario().approaches.find((x) => x.id === o.road);
+    const n = a ? (o.side === "exit" ? a.exit_lanes : (a.exit_only ? 0 : a.lanes)) : 0;
+    ui.dstyle.set(o.divider_style || "painted");
+    ui.dstyleHelp.textContent = DV_HELP[o.divider_style || "painted"];
+    const line = o.lane_line || 1;
+    ui.lline.replaceChildren(...Array.from({ length: Math.max(0, n - 1) }, (_, i) => h("button", { type: "button", class: "ime-seg", "data-line": String(i + 1), "aria-pressed": String(line === i + 1),
+      "aria-label": `Between lanes ${i + 1} and ${i + 2}`, title: `Between lanes ${i + 1} and ${i + 2}`, onclick: () => edit({ lane_line: i + 1 }) }, `${i + 1} | ${i + 2}`)));
+    ui.llineHelp.textContent = n >= 2 ? `Between lanes ${line} and ${line + 1}${line === 1 ? " (lane 1 is the kerbside lane)" : ""}` : "This direction has only one lane";
+    const sh = geom() ? O.placementShape(geom(), o) : null;
+    const clipped = !!(sh && sh.clipped);
+    ui.clipNote.hidden = !clipped;
+    ui.clipNote.textContent = clipped ? "Shortened: it only exists where both lanes exist (a lane change ends one of them)." : "";
+    placeHandles(o, sh);
+  }
+
+  /* ---- lane divider end handles (v0.12): two draggable dots on the line, 1 m snap ---- */
+  const handleLayer = L.layerGroup().addTo(map);
+  const handles = new Map();   // "start" | "end" -> marker
+  let handleDrag = null;
+  const handleIcon = (which) => L.divIcon({ className: "ime-end-wrap", iconSize: [44, 44], iconAnchor: [22, 22],
+    html: `<div class="ldv-handle" data-which="${which}" tabindex="0" role="slider" aria-label="Lane divider ${which === "start" ? "start (distance from the stop line)" : "end"}" title="Drag along the line. Arrow keys nudge 1 m when focused."><span></span></div>` });
+  function dividerEnds(o) {
+    const arm = geom() && geom().arms.find((q) => q.id === o.road);
+    if (!arm) return null;
+    const sh = O.placementShape(geom(), o);
+    if (!sh || sh.path.length < 2) return null;
+    return { arm, a: sh.path[0], b: sh.path[sh.path.length - 1] };   // path runs outward: first = start (near the stop line)
+  }
+  /** The divider that results from putting end `which` at s metres from the stop line (1 m snap, 5 m minimum, inside the road). */
+  function dividerWith(o, which, s) {
+    const arm = geom() && geom().arms.find((q) => q.id === o.road);
+    const end = o.s_m + o.length_m;
+    s = Math.round(s);
+    if (which === "start") { const ns = clamp(s, O.MIN_S, end - O.MIN_STRETCH); return { ...o, s_m: ns, length_m: end - ns }; }
+    const ne = clamp(s, o.s_m + O.MIN_STRETCH, Math.min(arm ? arm.length : 400, o.s_m + O.MAX_STRETCH));
+    return { ...o, length_m: ne - o.s_m };
+  }
+  function placeHandles(o, sh) {
+    if (!o || o.type !== "lane_divider") return clearHandles();
+    const ends = dividerEnds(o);
+    if (!ends) return clearHandles();
+    for (const which of ["start", "end"]) {
+      let m = handles.get(which);
+      if (!m) {
+        m = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 960, icon: handleIcon(which) });
+        wireHandle(m, which);
+        handles.set(which, m); handleLayer.addLayer(m);
+      }
+      if (handleDrag && handleDrag.which === which) continue;
+      const p = which === "start" ? ends.a : ends.b, ll = toLatLon(origin(), p[0], p[1]);
+      m.setLatLng([ll.lat, ll.lng ?? ll.lon]);
+      const hd = m.getElement && m.getElement() && m.getElement().querySelector(".ldv-handle");
+      if (hd) { hd.setAttribute("aria-valuenow", String(Math.round(which === "start" ? o.s_m : o.s_m + o.length_m))); hd.setAttribute("aria-valuemin", "0"); hd.setAttribute("aria-valuemax", String(Math.round(ends.arm.length))); }
+    }
+    void sh;
+  }
+  function clearHandles() { handleLayer.clearLayers(); handles.clear(); handleDrag = null; }
+  function wireHandle(marker, which) {
+    const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -22], className: "ime-tip" });
+    const say = (o) => tip.setContent(which === "start" ? `Starts ${fmtM(o.s_m)} m from the stop line` : `Ends ${fmtM(o.s_m + o.length_m)} m from the stop line`);
+    marker.on("dragstart", () => {
+      const o = E.getObject(scenario(), selectedId);
+      if (!o) return;
+      handleDrag = { which, base: o, next: o, ok: true, reason: "" };
+      marker.bindTooltip(tip).openTooltip(); say(o);
+    });
+    marker.on("drag", () => {
+      if (!handleDrag) return;
+      const o = handleDrag.base, arm = geom().arms.find((q) => q.id === o.road);
+      if (!arm) return;
+      const pos = marker.getLatLng(), [x, y] = toXY(origin(), pos.lat, pos.lng);
+      const next = dividerWith(o, which, O.projectToRoad(arm, x, y).s);
+      const v = O.canPlace(scenario(), geom(), next, { ignoreId: o.id });
+      handleDrag.next = next; handleDrag.ok = v.ok; handleDrag.reason = v.reason;
+      target = { obj: { ...next }, ok: v.ok, reason: v.reason, point: [x, y] }; view = { ...next };
+      const sh = O.placementShape(geom(), next), p = sh && (which === "start" ? sh.path[0] : sh.path[sh.path.length - 1]);
+      if (p) { const ll = toLatLon(origin(), p[0], p[1]); marker.setLatLng([ll.lat, ll.lng ?? ll.lon]); }
+      say(next); schedule();
+    });
+    marker.on("dragend", () => {
+      const d = handleDrag; handleDrag = null;
+      marker.unbindTooltip(); target = null; view = null;
+      if (d && d.ok) opts.commit(E.updateObject(scenario(), d.base.id, { s_m: d.next.s_m, length_m: d.next.length_m }));
+      else if (d && d.reason) toast(d.reason);
+      const o = E.getObject(scenario(), selectedId); if (o) placeHandles(o);
+      schedule();
+    });
+    marker.on("add", () => {
+      const hd = marker.getElement() && marker.getElement().querySelector(".ldv-handle");
+      if (!hd) return;
+      hd.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 5 : 1;
+        const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? step : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -step : 0;
+        if (!d) return;
+        e.preventDefault(); e.stopPropagation();
+        const o = E.getObject(scenario(), selectedId);
+        if (!o) return;
+        const next = dividerWith(o, which, (which === "start" ? o.s_m : o.s_m + o.length_m) + d);
+        const v = O.canPlace(scenario(), geom(), next, { ignoreId: o.id });
+        if (!v.ok) { toast(v.reason); return; }
+        opts.commit(E.updateObject(scenario(), o.id, { s_m: next.s_m, length_m: next.length_m }));
+        const el = handles.get(which) && handles.get(which).getElement() && handles.get(which).getElement().querySelector(".ldv-handle");
+        if (el) el.focus();
+      });
+    });
+  }
+
   function selectObject(id) {
     if (!id || !E.getObject(scenario(), id)) return clearSelection();
     if (selectedId === id) { syncCard(); return; }
@@ -555,7 +691,7 @@ export function createBuildTool(opts) {
   }
   function clearSelection() {
     if (!selectedId) return;
-    selectedId = null; cardEl.hidden = true; cardEl.replaceChildren(); ui = {};
+    selectedId = null; cardEl.hidden = true; cardEl.replaceChildren(); ui = {}; clearHandles();
     showPalette(); schedule();
     if (opts.onObjectSelect) opts.onObjectSelect(null);
   }
@@ -614,6 +750,7 @@ export function createBuildTool(opts) {
       container.removeEventListener("click", onClickCapture, true);
       map.off("move zoom viewreset resize moveend", redraw); map.off("zoomanim", onZoomAnim); map.off("zoomend", onZoomEnd);
       if (ro) ro.disconnect();
+      clearHandles(); map.removeLayer(handleLayer);
       palette.remove(); tip.remove(); confirmEl.remove(); cardEl.remove(); canvas.remove();
       container.classList.remove("imb-placing", "imb-hit");
       enableDrag();

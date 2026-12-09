@@ -12,6 +12,8 @@ import { createBuildTool } from "./build.js";
 import * as RB from "./roundabout.js";
 import * as LCH from "./lane-changes.js";   // v0.11 lane changes
 import { createLaneChangeUi } from "./lane-changes-ui.js";
+import { createFlareUi } from "./flares-ui.js";   // v0.12 flares + corner radius
+import * as FL from "./flares.js";
 
 const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 export const ESRI_ATTRIBUTION = "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community";
@@ -864,17 +866,25 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const fabBtn = h("button", { type: "button", class: "ime-btn ime-fab-btn", "aria-expanded": "false", "aria-label": "Edit roads", title: "Edit roads",
     onclick: (e) => { e.preventDefault(); const open = toolbarEl.classList.toggle("ime-open"); fabBtn.setAttribute("aria-expanded", String(open)); } },
     icon(["M12 20h9", "M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"]), h("span", { text: "Edit" }));
+  /** v0.12: switching a junction to a roundabout (this UI action only, never an import) gives each road with entry lanes and no lane change near the
+   *  junction a +1 lane entry flare over 30 m, in the same undo step; a toast says so once. */
+  function switchControl(k) {
+    const cur = scenario();
+    let next = E.setControl(cur, k), added = 0;
+    if (next !== cur && k === "roundabout") ({ scenario: next, added } = FL.addRoundaboutFlares(next));
+    if (commit(next) && added) toast(FL.FLARE_TOAST, { kind: "info", undo });
+  }
   const ctlDefs = [["signal", ICONS.signal, "Signal", "Signal control"], ["roundabout", ICONS.roundabout, "Roundabout", "Roundabout"], ["uncontrolled", ICONS.uncontrolled, "Uncontrolled", "Uncontrolled (give way)"]];
   let controlItems = [];
   let controlBtn = null, controlPop = null;
   const controlGroup = () => {
-    if (!rail) return ctlDefs.map(([k, i, l, t]) => mkBtn(k, i, l, t, () => commit(E.setControl(scenario(), k)), "ime-ctl"));
+    if (!rail) return ctlDefs.map(([k, i, l, t]) => mkBtn(k, i, l, t, () => switchControl(k), "ime-ctl"));
     controlBtn = h("button", { type: "button", class: "ime-btn ime-control-btn", title: "Control type", "data-tip": "Control", "aria-label": "Control type", "aria-haspopup": "menu", "aria-expanded": "false",
       onclick: (e) => { e.preventDefault(); toggleControl(); } }, icon(ICONS.signal), h("span", { class: "ime-caret", text: "▾" }));
     btns.control = controlBtn;
     controlPop = h("div", { class: "ime-pop", role: "menu", hidden: true });
     controlItems = ctlDefs.map(([k, i, l, t]) => {
-      const b = h("button", { type: "button", class: "ime-pop-item", role: "menuitemradio", title: t, onclick: () => { commit(E.setControl(scenario(), k)); toggleControl(false); } }, icon(i, 18), h("span", { text: l }));
+      const b = h("button", { type: "button", class: "ime-pop-item", role: "menuitemradio", title: t, onclick: () => { switchControl(k); toggleControl(false); } }, icon(i, 18), h("span", { text: l }));
       btns[k] = b; return b;
     });
     controlPop.append(...controlItems);
@@ -1051,8 +1061,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     medianRow.append(ui.medianCustom);
     ui.freeLeft = h("input", { type: "checkbox", role: "switch", "data-field": "free_left", "aria-label": "Free left (turn without waiting for the signal)", onchange: () => commit(E.setFreeLeft(scenario(), selected, ui.freeLeft.checked)) });
     ui.kerbLeft = h("input", { type: "checkbox", role: "switch", "data-field": "kerb_lane_left_only", "aria-label": "Kerbside lane: left turns only", onchange: () => { if (!commit(E.setKerbLeftOnly(scenario(), selected, ui.kerbLeft.checked), arm() && arm().bus_lane ? "Switch the bus lane off first: the kerbside lane cannot be both." : "The kerbside lane needs at least 2 entry lanes.")) syncCard(); } });
+    ui.zebra = h("input", { type: "checkbox", role: "switch", "data-field": "zebra", "aria-label": "Zebra crossing", onchange: () => commit(E.setZebra(scenario(), selected, ui.zebra.checked)) });   // v0.12
     buildBusSection();
     ui.lane = createLaneChangeUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.11 lane changes
+    ui.flare = createFlareUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.12 flares + corner
     ui.length = h("input", { type: "number", min: 40, max: 400, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
       onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); } });
     ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
@@ -1104,7 +1116,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         h("span", { class: "ime-lbl", text: "Free left (turn without waiting for the signal)" }), ui.freeLeft),
       ui.kerbRow = h("label", { class: "ime-row ime-switch ime-kerb-row", title: "The kerbside entry lane carries only left turns; through and right traffic use the other lanes" },
         h("span", { class: "ime-lbl", text: "Kerbside lane: left turns only" }), ui.kerbLeft),
+      ui.zebraRow = h("label", { class: "ime-row ime-switch ime-zebra-row", title: "Draw the zebra crossing at this road's mouth (drawing only: pedestrians are not modelled yet)" },
+        h("span", { class: "ime-lbl", text: "Zebra crossing" }), ui.zebra),
       ui.busCard,
+      ui.flare.el,
       ui.lane.el,
       ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
@@ -1298,8 +1313,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     for (const b of ui.way) b.setAttribute("aria-pressed", String(b.dataset.val === way));
     ui.freeLeft.checked = !!a.free_left; ui.freeLeft.disabled = nIn === 0 || scenario().control.type === "roundabout";
     ui.kerbRow.hidden = nIn < 2; ui.kerbLeft.checked = !!a.kerb_lane_left_only;
+    ui.zebra.checked = a.zebra !== false;
     syncBusSection(a);
     ui.lane.sync(a);
+    ui.flare.sync(a);
     if (document.activeElement !== ui.length) ui.length.value = String(+(+a.length_m).toFixed(2));
     const vols = scenario().movements.filter((mv) => mv.from_approach === a.id);
     const est = vols.length && vols.every((mv) => mv.volume_source === "estimated");
