@@ -264,6 +264,10 @@ def drive_common(pg, au, mobile):
     # signal plan view
     if pg.is_visible("#view-plan-btn"):
         pg.click("#view-plan-btn")
+        pg.wait_for_selector(".sp-grid, .sp-note", timeout=5000)
+        if pg.is_visible('[data-fk="make-signal"]'):  # the active junction isn't signalised (depends on the demo)
+            au.check("signal-plan-note")
+            pg.click('[data-fk="make-signal"]')
         pg.wait_for_selector(".sp-grid", timeout=5000)
         au.check("signal-plan")
         pg.click("#view-map-btn")
