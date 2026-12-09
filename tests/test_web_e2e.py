@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 import zlib
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1591,8 +1592,15 @@ def demo_page(browser, base_url, viewport=None):
     pg.goto(base_url + "/")
     pg.wait_for_function("window.__imvt && window.__imvt.state.networks.baseline && window.__imvt.ws.cores.baseline", timeout=15000)
     # the demo arrives by fetch after init: wait until it is fully installed so later edits can't race it
-    pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 4", timeout=15000)
+    pg.wait_for_function(
+        "window.__imvt.ws.cores.baseline && window.__imvt.ws.cores.baseline.kind === 'net'"
+        f" && window.__imvt.state.networks.baseline.junctions.length === {DEMO_SHAPE[0]}", timeout=15000)
     return pg
+
+
+_DEMO = json.loads((Path(__file__).resolve().parent.parent / "imvt" / "web" / "demo" / "demo-network.json").read_text())
+DEMO_SHAPE = [len(_DEMO["baseline"]["junctions"]), len(_DEMO["baseline"]["links"])]
+DEMO_JS = f"window.__imvt.state.networks.baseline.junctions.length === {DEMO_SHAPE[0]}"
 
 
 def net_shape(pg):
@@ -1602,7 +1610,7 @@ def net_shape(pg):
 def test_first_visit_loads_demo_network_and_plays(browser, base_url):
     pg = demo_page(browser, base_url)
     try:
-        assert net_shape(pg) == [4, 3]
+        assert net_shape(pg) == DEMO_SHAPE
         assert pg.evaluate("window.__imvt.ws.cores.baseline.kind") == "net"
         pg.wait_for_function("window.__imvt.ws.cores.baseline.playing === true", timeout=5000)
         assert pg.get_attribute("#play-btn", "aria-label") == "Pause simulation"
@@ -1633,8 +1641,8 @@ def test_load_demo_data_button_restores_the_demo(browser, base_url):
         pg.wait_for_selector("#fresh-dlg[open]")
         assert pg.inner_text("#fresh-title") == "Load demo data?"
         pg.click("#fresh-nosave")
-        pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 4", timeout=8000)
-        assert net_shape(pg) == [4, 3]
+        pg.wait_for_function(DEMO_JS, timeout=8000)
+        assert net_shape(pg) == DEMO_SHAPE
         pg.wait_for_function("window.__imvt.ws.cores.baseline.playing === true", timeout=5000)
         assert "Demo network" in toast_text(pg)
         # cancelling the dialog keeps the current work
