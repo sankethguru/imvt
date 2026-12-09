@@ -16,6 +16,13 @@ services:
       # Overpass servers, comma-separated, tried in order (default: overpass-api.de, then overpass.kumi.systems)
       # IMVT_OVERPASS_URL: "https://overpass-api.de/api/interpreter,https://overpass.kumi.systems/api/interpreter"
       IMVT_CACHE_DIR: "/data/cache"
+      # Map sources (all optional; defaults are OpenStreetMap tiles and Esri World Imagery). Attribution may contain HTML links.
+      # The OSMF tile server is for light use only (https://operations.osmfoundation.org/policies/tiles/); use your own provider if busy.
+      # IMVT_TILE_URL: "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+      # IMVT_TILE_ATTRIBUTION: "&copy; OpenStreetMap contributors"
+      # IMVT_IMAGERY: "off"                       # hide the satellite layer
+      # IMVT_IMAGERY_URL: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+      # IMVT_IMAGERY_ATTRIBUTION: "Powered by Esri | Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
     volumes:
       # Cached OpenStreetMap responses (7-day TTL, 200 MB cap)
       - imvt-cache:/data/cache

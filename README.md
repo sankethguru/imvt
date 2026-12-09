@@ -200,6 +200,8 @@ and every push to `main` redeploys. Differences from Docker or a Linux install:
 - **No SUMO**: Vercel can't install it, so the engine menu shows "SUMO (not installed)". The analytic engine, the
   map editor and the live simulation in the browser all work.
 - **Short-lived cache**: fetched junctions are cached in `/tmp` only while an instance stays warm.
+- **Visitor counts**: the page includes Vercel Web Analytics automatically (see [Privacy](#privacy)). Turn it on once
+  under the project's **Analytics** tab in the Vercel dashboard; counts are kept per project across deployments.
 - **Time limit**: Vercel's default function limit (300 s with Fluid compute, on every plan) comfortably covers map
   lookups (at most about 45 s across retries).
 
@@ -212,7 +214,14 @@ and every push to `main` redeploys. Differences from Docker or a Linux install:
 | `IMVT_OVERPASS_URL` | `https://overpass-api.de/api/interpreter,https://overpass.kumi.systems/api/interpreter` | Overpass API endpoints for OpenStreetMap queries: one URL or a comma-separated list, tried in order (see [Reliable map import](#reliable-map-import)) |
 | `IMVT_CACHE_DIR` | `~/.cache/imvt` (`/data/cache` in Docker) | Directory for cached Overpass responses (7-day expiry, 200 MB cap, least recently used removed first). `off` disables the cache |
 | `IMVT_CORS_ORIGINS` | none | Comma-separated origins allowed to call the API from a browser |
+| `IMVT_TILE_URL` | OpenStreetMap standard tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`) | Tile URL template for the street map. The OSMF server is for light use only ([policy](https://operations.osmfoundation.org/policies/tiles/)); use another provider for a busy site |
+| `IMVT_TILE_ATTRIBUTION` | "© OpenStreetMap contributors · Report a map problem" | Credit shown on the street map (HTML links allowed). Set it to your provider's required credit when you change `IMVT_TILE_URL` |
+| `IMVT_IMAGERY` | on | Set to `off` to hide the satellite layer |
+| `IMVT_IMAGERY_ATTRIBUTION` | "Powered by Esri \| Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community" | Credit shown on the satellite layer (HTML links allowed) |
+| `IMVT_ANALYTICS` | on, on Vercel only | Set to `off` to leave out the Vercel Web Analytics script even on Vercel |
 | `IMVT_IMAGERY_URL` | Esri World Imagery tile URL (`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`) | Leaflet tile URL template using `{z}`, `{x}` and `{y}` placeholders for the satellite background. Set to `off` to hide the satellite layer; reported by `/api/health` as `imagery_url` |
+
+The map settings reach the page through `GET /api/config`; if it is unreachable the page uses the defaults above.
 
 ### Reliable map import
 
@@ -287,9 +296,16 @@ pip install playwright && playwright install chromium
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the test gate, the pre-push hook, the pull request flow and how releases are cut.
 
+## Privacy
+
+The public demo on Vercel counts page views with Vercel Web Analytics (cookieless, no personal data). The script is
+only added when the app runs on Vercel (`VERCEL` is set) and `IMVT_ANALYTICS` is not `off`; Docker and Linux
+installs include no analytics.
+
 ## Licence
 
-IMVT is released under the [MIT licence](LICENSE). Copyright (c) 2026 Sanketh Reddy and IMVT contributors.
+IMVT is released under the [MIT licence](LICENSE). Third-party software, data and imagery terms are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Copyright (c) 2026 Sanketh Reddy and IMVT contributors.
 
 ## Data attribution
 

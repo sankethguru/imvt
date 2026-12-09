@@ -54,6 +54,7 @@ function post(path, body) {
 }
 
 export const health = () => request("/api/health");
+export const config = () => request("/api/config");
 export const locate = (text) => post("/api/locate", { text });
 export const junction = (lat, lon, radius_m = 120) =>
   request(`/api/junction?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=${encodeURIComponent(radius_m)}`);

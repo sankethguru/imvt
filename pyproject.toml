@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,6 +21,9 @@ dev = ["pytest>=8", "ruff>=0.4", "python-multipart"]
 
 [project.scripts]
 imvt = "imvt.cli:main"
+
+[tool.setuptools]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 
 [tool.setuptools.dynamic]
 version = { attr = "imvt.__version__" }

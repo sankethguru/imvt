@@ -19,7 +19,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -191,12 +191,43 @@ class JunctionOption(BaseModel):
 
 def imagery_url_from_env() -> str | None:
     """Satellite tile URL from IMVT_IMAGERY_URL. Unset or empty gives the Esri default; ``off`` gives None."""
+    if os.environ.get("IMVT_IMAGERY", "").strip().lower() == "off":
+        return None
     raw = os.environ.get("IMVT_IMAGERY_URL", "").strip()
     if not raw:
         return DEFAULT_IMAGERY_URL
     if raw.lower() == "off":
         return None
     return raw
+
+
+def map_config_from_env() -> dict[str, Any]:
+    """Map sources for the page. A null/absent value means "use the built-in default" (the page falls back too)."""
+    env = os.environ
+
+    def get(name: str) -> str | None:
+        return (env.get(name) or "").strip() or None
+
+    return {
+        "tile_url": get("IMVT_TILE_URL"),
+        "tile_attribution": get("IMVT_TILE_ATTRIBUTION"),
+        "imagery_url": get("IMVT_IMAGERY_URL"),
+        "imagery_attribution": get("IMVT_IMAGERY_ATTRIBUTION"),
+        "imagery": "off" if imagery_url_from_env() is None else "on",
+    }
+
+
+def analytics_enabled() -> bool:
+    """Vercel Web Analytics snippet: only on Vercel (it sets VERCEL), and never with IMVT_ANALYTICS=off."""
+    if not os.environ.get("VERCEL"):
+        return False
+    return os.environ.get("IMVT_ANALYTICS", "").strip().lower() != "off"
+
+
+VERCEL_ANALYTICS_SNIPPET = (
+    "<script>window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };</script>"
+    '<script defer src="/_vercel/insights/script.js"></script>'
+)
 
 
 class JunctionCache:
@@ -309,8 +340,15 @@ def create_app() -> FastAPI:
     def index() -> Any:
         index_path = WEB_DIR / "index.html"
         if index_path.is_file():
-            return FileResponse(index_path, media_type="text/html")
+            html = index_path.read_text(encoding="utf-8")
+            if analytics_enabled() and "</head>" in html:
+                html = html.replace("</head>", VERCEL_ANALYTICS_SNIPPET + "\n</head>", 1)
+            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
         return HTMLResponse(_PLACEHOLDER_HTML)
+
+    @app.get("/api/config")
+    def config() -> JSONResponse:
+        return JSONResponse(map_config_from_env(), headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

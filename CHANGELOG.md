@@ -7,6 +7,19 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-09
+
+### Added
+- **Visitor counts on the public demo** via Vercel Web Analytics (cookieless page-view counting; only when the app runs
+  on Vercel, and it can be switched off with `IMVT_ANALYTICS=off`).
+- The map and satellite sources can be changed at deploy time (`IMVT_TILE_URL`, `IMVT_IMAGERY_URL` and their
+  attributions, or `IMVT_IMAGERY=off`) without a new release.
+- **THIRD_PARTY_NOTICES.md** lists the libraries, map data and services IMVT uses, with their licences.
+
+### Changed
+- Map credits: the satellite layer now shows "Powered by Esri" with its imagery sources, and the map shows a
+  "Report a map problem" link for OpenStreetMap.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added

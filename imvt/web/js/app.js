@@ -278,7 +278,7 @@ const ws = {
   editors: { baseline: null, proposed: null },    // map editors (Agent E's map-editor.js), when available
   cores: { baseline: null, proposed: null },      // sim cores for Option A / B on one shared clock (always running)
   strips: {}, bases: {}, upload: {}, overlay: {},
-  pinMarker: null, linkLock: false, lastUi: 0, imageryUrl: null,
+  pinMarker: null, linkLock: false, lastUi: 0, imageryUrl: null, mapConfig: null,
 };
 const mods = { mapEditor: null, edit: null };
 const advancedOpen = () => $("advanced").open;
@@ -297,10 +297,12 @@ async function loadOptionalModules() {
 function addBaseLayers(map, pane) {
   const factory = mods.mapEditor && mods.mapEditor.createBaseLayers;
   let bases = null;
-  if (factory) { try { bases = factory(L, { imageryUrl: ws.imageryUrl }); } catch (e) { console.warn("base layers unavailable", e); } }
+  if (factory) { try { bases = factory(L, { imageryUrl: ws.imageryUrl, config: ws.mapConfig }); } catch (e) { console.warn("base layers unavailable", e); } }
   if (!bases) {
-    bases = { OpenStreetMap: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 21, maxNativeZoom: 19, attribution: "&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors" }) };
+    const cfg = ws.mapConfig || {};
+    bases = { OpenStreetMap: L.tileLayer(cfg.tile_url || "https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 21, maxNativeZoom: 19,
+      attribution: cfg.tile_attribution || "&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors &middot; <a href=\"https://www.openstreetmap.org/fixthemap\">Report a map problem</a>" }) };
   }
   bases.OpenStreetMap.addTo(map);
   ws.bases[pane] = bases;
@@ -2635,7 +2637,8 @@ async function init() {
   const hadSaved = load();
   wire(); wireSimBar();
   buildStrip("baseline"); buildStrip("proposed");
-  const [hz] = await Promise.all([api.health().catch(() => null), loadOptionalModules()]);
+  const [hz, mapCfg] = await Promise.all([api.health().catch(() => null), api.config().catch(() => null), loadOptionalModules()]);
+  ws.mapConfig = mapCfg;
   if (hz) {
     if (hz.version) { $("version").textContent = `v${hz.version}`; initWhatsNew({ version: hz.version, toast }); }
     ws.imageryUrl = hz.imagery_url ?? null;

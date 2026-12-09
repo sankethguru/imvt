@@ -15,23 +15,27 @@ import { createLaneChangeUi } from "./lane-changes-ui.js";
 import { createFlareUi } from "./flares-ui.js";   // v0.12 flares + corner radius
 import * as FL from "./flares.js";
 
-const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-export const ESRI_ATTRIBUTION = "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community";
-export const OSM_ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+export const OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+export const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+export const ESRI_ATTRIBUTION = 'Powered by <a href="https://www.esri.com" target="_blank" rel="noopener">Esri</a> | Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community';
+export const OSM_ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors'
+  + ' · <a class="map-problem" href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">Report a map problem</a>';
 
 /**
  * Base layers for a Leaflet layer control. imageryUrl: undefined/"" -> Esri World Imagery; "off" -> no satellite; else a custom URL template.
+ * config (from /api/config, all optional): { tile_url, tile_attribution, imagery_url, imagery_attribution, imagery }.
  * Returns { OpenStreetMap, Satellite? }.
  */
-export function createBaseLayers(L, { imageryUrl } = {}) {
+export function createBaseLayers(L, { imageryUrl, config } = {}) {
+  const cfg = config || {};
   const out = {
-    OpenStreetMap: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 21, maxNativeZoom: 19, attribution: OSM_ATTRIBUTION }),
+    OpenStreetMap: L.tileLayer(cfg.tile_url || OSM_TILE_URL, { maxZoom: 21, maxNativeZoom: 19, attribution: cfg.tile_attribution || OSM_ATTRIBUTION }),
   };
-  const raw = (imageryUrl || "").trim();
-  if (raw.toLowerCase() === "off") return out;
-  const custom = raw && raw.toLowerCase() !== "default";
+  const raw = (imageryUrl ?? cfg.imagery_url ?? "").trim();
+  if (raw.toLowerCase() === "off" || String(cfg.imagery || "").toLowerCase() === "off") return out;
+  const custom = raw && raw.toLowerCase() !== "default" && raw !== ESRI_URL;
   out.Satellite = L.tileLayer(custom ? raw : ESRI_URL, {
-    maxZoom: 21, maxNativeZoom: 19, attribution: custom ? "Imagery © provider" : ESRI_ATTRIBUTION,
+    maxZoom: 21, maxNativeZoom: 19, attribution: custom ? (cfg.imagery_attribution || "Imagery © provider") : (cfg.imagery_attribution || ESRI_ATTRIBUTION),
   });
   return out;
 }

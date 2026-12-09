@@ -11,7 +11,7 @@ ARG PYTHON_IMAGE=python:3.12-slim
 # ---- build: produce a wheel from the source tree --------------------------------
 FROM ${PYTHON_IMAGE} AS build
 WORKDIR /src
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY imvt ./imvt
 RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
@@ -50,6 +50,7 @@ LABEL org.opencontainers.image.title="IMVT" \
 RUN groupadd --system imvt \
  && useradd --system --gid imvt --home-dir /home/imvt --create-home --shell /usr/sbin/nologin imvt
 
+COPY --from=build /src/LICENSE /src/THIRD_PARTY_NOTICES.md /usr/share/doc/imvt/
 COPY --from=build /wheels /tmp/wheels
 RUN pip install --no-cache-dir --root-user-action=ignore /tmp/wheels/*.whl \
  && rm -rf /tmp/wheels
