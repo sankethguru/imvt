@@ -848,7 +848,11 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   /* ---------- toast + hint ---------- */
   const toastEl = h("div", { class: "ime-toast", role: "status", hidden: true });
   const hint = h("div", { class: "ime-hint", hidden: true });
-  container.append(toastEl, hint);
+  container.append(toastEl);
+  // the road hint lives in Leaflet's bottom-left corner so it stacks above the Option badge and the attribution
+  // instead of sitting at a fixed offset that can collide with them when they wrap (fonts and screens differ)
+  const hintCorner = map._controlCorners && map._controlCorners.bottomleft;
+  (hintCorner || container).append(hint);
   L.DomEvent.disableClickPropagation(toastEl);   // a tap on Undo must not reach the map (that would deselect the road)
   /** A message over the map. opts: { kind: "info", undo: fn } - an info toast with an Undo button stays 7 s. */
   function toast(msg, opts = {}) {
