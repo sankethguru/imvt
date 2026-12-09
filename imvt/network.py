@@ -113,6 +113,7 @@ class _ArmModel:
     shares: dict[str, float]  # turn -> share of the arm's arrivals (sums to 1, or empty = nothing can leave)
     dests: dict[str, list[tuple[str, float]]]  # turn -> [(exit arm, share)]
     default_inflow: float  # sum of the junction's current movement volumes on this arm
+    dropped: dict[str, float] = field(default_factory=dict)  # v0.13 turn -> intended share with no destination
 
 
 @dataclass
@@ -148,11 +149,13 @@ class _Model:
                 moves = {m.turn: m for m in sc.movements if m.from_approach == a.id and m.allowed}
                 dests = {t: geometry.destinations(sc, a.id, t) for t in moves}  # type: ignore[arg-type]
                 dests = {t: d for t, d in dests.items() if d}
-                shares = self._shares(network.turns.get(f"{j.id}:{a.id}"), {t: moves[t].volume_vph for t in dests})
+                pct = network.turns.get(f"{j.id}:{a.id}")
+                shares = self._shares(pct, {t: moves[t].volume_vph for t in dests})
                 self.arms[(j.id, a.id)] = _ArmModel(
                     shares=shares,
                     dests=dests,
                     default_inflow=sum(moves[t].volume_vph for t in dests),
+                    dropped=self._dropped(pct, {t: m.volume_vph for t, m in moves.items()}, set(dests)),
                 )
         self.inflow: dict[ArmKey, float] = {}
         for key, am in self.arms.items():
@@ -160,6 +163,17 @@ class _Model:
                 continue
             given = network.inflows.get(f"{key[0]}:{key[1]}")
             self.inflow[key] = float(given) if given is not None else am.default_inflow
+
+    @staticmethod
+    def _dropped(pct: dict[str, float] | None, volumes: dict[str, float], usable: set[str]) -> dict[str, float]:
+        """Turns that the file gives demand (a percentage, else a volume) but that have no destination road, with the
+        share of the arm's intended traffic they stand for."""
+        by_pct = {t: float(pct.get(t, 0.0)) for t in volumes} if pct else {}
+        w = by_pct if sum(by_pct.values()) > 0 else dict(volumes)
+        total = sum(w.values())
+        if total <= 0:
+            return {}
+        return {t: v / total for t, v in w.items() if v > 0 and t not in usable}
 
     @staticmethod
     def _shares(pct: dict[str, float] | None, volumes: dict[str, float]) -> dict[str, float]:
@@ -339,7 +353,7 @@ def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "an
 
         solved, flow = solve(network)
         res = sumo.evaluate_network(solved)
-        res.warnings = [*flow.warnings, *res.warnings]
+        res.warnings = [*flow.warnings, *dropped_demand_warnings(network, flow), *res.warnings]
         return res
     if engine != "analytic":
         raise ValueError(f"unknown engine {engine!r}")
@@ -404,6 +418,20 @@ def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "an
     )
 
 
+def dropped_demand_warnings(network: Network, flow: FlowSolution, model: _Model | None = None) -> list[str]:
+    """v0.13: one warning per turn that has demand (turn percentage > 0, else a movement volume) but no destination."""
+    model = model or _Model(network)
+    out: list[str] = []
+    for (jid, arm), am in model.arms.items():
+        for turn, frac in am.dropped.items():
+            vph = flow.arrivals.get((jid, arm), 0.0) * frac
+            if vph < 0.5:
+                continue
+            msg = analytic.dropped_demand_message(_scenario(network, jid), arm, turn, vph, approx=True)
+            out.append(f"{jid}: {msg} The turn is left out and its traffic is spread over the other turns.")
+    return out
+
+
 def _assemble(
     network: Network,
     solved: Network,
@@ -418,6 +446,7 @@ def _assemble(
     cw_notes: list[str],
 ) -> NetworkResults:
     warnings: list[str] = list(flow.warnings)
+    warnings.extend(dropped_demand_warnings(network, flow))
     notes: list[str] = list(cw_notes)
     links: list[LinkResult] = []
     for link in network.links:

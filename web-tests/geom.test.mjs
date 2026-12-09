@@ -147,7 +147,7 @@ test("roundabout paths circulate clockwise and conflicts are yield points", () =
   for (let s = m.stopS; s < m.exitS; s += 1) {
     const p = pointAt(m.path, s), q = pointAt(m.path, s + 0.5);
     const r = Math.hypot(p.x, p.y);
-    if (Math.abs(r - (g.roundabout.rInner + g.roundabout.rOuter) / 2) > 0.3) continue;
+    if (!g.roundabout.radii.some((rk) => Math.abs(r - rk) <= 0.3)) continue;   // v0.13: on one of the ring lanes' circles
     const cr = p.x * (q.y - p.y) - p.y * (q.x - p.x);
     if (cr < 0) cw++; else ccw++;
   }

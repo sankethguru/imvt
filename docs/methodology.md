@@ -99,15 +99,54 @@ movements; lost time `L = sum(2 + all_red)`; `Y = sum y_i`; `C0 = (1.5 L + 5)/(1
 to y_i with a 7 s minimum green per phase. Pedestrian crossing time is **not** considered.
 
 ## Roundabout (HCM 6th ed.)
-- Entry lanes `n = min(approach.lanes, circulating_lanes, 2)`.
+- Entry lanes `n = min(approach.lanes, circulating_lanes, 4)` (v0.13; was capped at 2).
 - Circulating flow at an entry = PCU of at-grade movements that pass in front of it (clockwise
   circulation, via `geometry.passes_in_front_of`).
 - n = 1: `c = 1380 exp(-1.02e-3 v_c)`; n = 2: `c = 1420 exp(-0.85e-3 v_c) + 1350 exp(-0.92e-3 v_c)`.
   Approach capacity is split between movements in proportion to volume.
 - Delay `d = 3600/c + 900T[(x-1) + sqrt((x-1)^2 + (3600/c) x/(450T))] + 5 min(x,1)`.
   LOS (s/veh): A <= 10, B <= 15, C <= 25, D <= 35, E <= 50, else F; x > 1 is F.
-- Inscribed diameter is accepted but **not used** by the capacity model (HCM 6 gives only
-  entry/circulating lanes). Flare, pedestrians and exit blocking are ignored.
+- Flare, pedestrians and exit blocking are ignored.
+
+### Multilane roundabouts (v0.13)
+HCM 6 publishes entry curves only for 1 and 2 entry lanes against 1 and 2 circulating lanes. The model extends them
+with three judgement factors, all in `analytic.py` (`roundabout_entry_capacity`) and all neutral for the cases HCM 6 covers:
+
+- **3rd and 4th entry lane.** Each extra lane follows the HCM 6 two-lane *left-lane* curve
+  `1350 exp(-0.92e-3 v_c)` times a lane-utilisation factor: 0.90 for the third lane, 0.80 for the fourth
+  (`RB_EXTRA_LANE_UTIL`). The inner lanes of a wide entry are used less evenly (they feed the longer movements and
+  are fed by fewer vehicles), so they are given less than a full lane. Capacity rises monotonically with every lane
+  added, and each added lane adds less than the one before.
+- **3rd and 4th circulating lane.** The two-lane curves are written for the total flow `v_c` of two circulating lanes.
+  With `n_c >= 3` lanes the flow is spread over more lanes, so the flow an entry lane sees is
+  `v_c x min(1, 2 / n_c x 1.15)`. The 1.15 (`RB_CIRC_IMBALANCE`) is an imbalance factor: the lane next to the
+  entry carries more than the average, so it is never "all of `v_c` against one lane" and never an even split either.
+  For `n_c` = 3 this is 0.77 `v_c`, for 4 it is 0.58 `v_c`; for 1 or 2 circulating lanes the factor is 1.
+- **Inscribed diameter.** A large diameter lets the ring be driven faster and the entry angle is easier, so
+  capacity gets a mild credit `1 + 0.08 (D - 50) / (110 - 50)`, clamped between `D = 50 m` (no credit; none is
+  taken off below it either) and `D = 110 m` (+8 %, the maximum; `RB_DIAMETER_*`). It applies only to the multilane
+  extension (3 or more entry or circulating lanes). Within the HCM 6 range (1-2 entry lanes, 1-2 circulating
+  lanes) the diameter is still **not used**, so those numbers are exactly the v0.12 ones. The credit is kept small
+  and capped because no field data here supports more.
+
+Entry lanes are still limited by the circulating lanes (`min(...)`): a 4-lane entry onto a 2-lane ring uses 2 lanes.
+
+### Roundabout in SUMO (v0.13)
+SUMO builds a real ring: one ring node per road at radius `D/2 - n_c w/2` (`w` = mean lane width), joined clockwise
+by `n_c`-lane arc edges, and a `<roundabout edges="...">` element so netconvert gives ring traffic priority (entries
+yield). Arms end at their ring node; a rotary flyover keeps its deck edge. Entry lanes are spread over the ring lanes;
+the outer `min(exit lanes, ring lanes)` ring lanes leave the ring, so an exit diverges without crossing ring traffic.
+Ring speed is `sqrt(3 R)` capped at the road speed. SUMO's own gap acceptance is more conservative than HCM's: a
+heavily loaded ring saturates earlier in SUMO than in the analytic model, and vehicles that must change several
+lanes before their exit make it worse. Treat the SUMO ring as a check on the layout, not a capacity calibration.
+
+### Dropped demand (v0.13)
+A movement that has volume (or, in a network, a turn percentage above zero) but no destination, because the road it
+would turn onto has no outgoing lanes or no road leaves in that direction, is left out of the results. Both engines
+say so in `warnings`, for example "454 veh/h turning left from road W have nowhere to go — road E has no outgoing lanes.
+Give road E outgoing lanes or set that turn to 0." In a network the solver spreads the dropped share over the junction's
+other turns (the warning says so) and gives the volume as "about N veh/h". The map shows an amber "!" on the junction
+chip and an amber note under its results.
 
 ## Uncontrolled (crude)
 Conflicting flow = 0.5 x sum of PCU of all other approaches' at-grade movements; per-lane

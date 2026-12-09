@@ -7,6 +7,29 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+### Added
+- **Warnings when traffic has nowhere to go**: if a turn has traffic but no road leaves in that direction (or the
+  road has no outgoing lanes), the junction chip shows an amber "!" and the results explain it with the fix. Before,
+  that traffic was silently left out.
+- The numbers now handle **roundabouts with 3–4 entry and circulating lanes**, with a small, conservative credit for
+  large rings (1–2 lane results are unchanged).
+
+### Changed
+- **Roundabouts behave realistically in the animation**: every ring lane is a real lane; vehicles pick a ring lane on
+  entry (following the textbook rule as strictly as the lane-discipline slider says), move outward before their exit,
+  and give way only to the lanes they cross. Circulating traffic keeps priority and the ring runs at a speed suited to
+  its size. On a large 4-lane ring at 1.5× demand, no vehicle stalls on the ring any more and every entry flows.
+- **SUMO models a real ring** at roundabouts instead of a plain junction.
+
+### Fixed
+- Minor roundabout entries could get no traffic through at all, because the ring was driven as a single lane.
+- Vehicles that had been given a gap stopped in the roundabout mouth, and ring traffic crawled at the speed of the entry
+  corner.
+- Vehicles jumped backwards and bunched up where a link road meets the next junction's road, when the two roads
+  overlap slightly; they now cross the joint smoothly.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added

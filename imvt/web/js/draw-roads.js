@@ -207,7 +207,7 @@ export function drawMarkings(c, geometry, cl) {
   const rb = geometry.roundabout;
   if (rb) {
     c.strokeStyle = cl.lane; c.lineWidth = 0.18; c.setLineDash([2, 3]);
-    const nl = Math.max(1, Math.round((rb.rOuter - rb.rInner) / 3.5));
+    const nl = rb.lanes || Math.max(1, Math.round((rb.rOuter - rb.rInner) / 3.5));   // v0.13: lane boundaries between the ring lanes' circles (radii r_k = rOuter - (k + 0.5) laneW)
     for (let i = 1; i < nl; i++) { c.beginPath(); c.arc(0, 0, rb.rInner + ((rb.rOuter - rb.rInner) * i) / nl, 0, Math.PI * 2); c.stroke(); }
     c.setLineDash([]);
     c.fillStyle = cl.island; c.strokeStyle = cl.islandEdge; c.lineWidth = 0.5;

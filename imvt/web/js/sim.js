@@ -122,6 +122,12 @@ const LC_RATE = 1.3;       // m/s lateral speed of a lane change (lane-based mod
 const ACT_D = 75;          // m before the stop line from which a vehicle counts for other movements' conflict checks
 const PENDING_MAX = 4000;  // virtual entry queue per movement ("waiting to enter"); beyond it arrivals are dropped
 const RANK = { through: 3, left: 3, right: 2, u_turn: 1 };
+const RING_LAP_TRIG = 28;      // m before its exit at which a strict vehicle still in an inner ring lane goes round once more
+const RING_GAP_AHEAD = 1.2;    // s: an entrant must be clear of the conflict point this long before a circulating vehicle arrives (as the v0.12 crossing rule)
+const RING_GAP_BEHIND = 1.5;   // s: ... or arrive this long after the circulating vehicle's tail has passed
+const TWO_PI = Math.PI * 2;
+const wrapPi = (a) => { a %= TWO_PI; return a >= Math.PI ? a - TWO_PI : a < -Math.PI ? a + TWO_PI : a; };
+const modTwo = (a) => { a %= TWO_PI; return a < 0 ? a + TWO_PI : a; };
 
 /* ------------------------------ path preparation ------------------------------ */
 function resample(path) {
@@ -333,23 +339,41 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const grp = { vol: volByKey.get(gm.key) || 0, rng: mulberry32((seed * 2654435761 + hashStr(gm.key)) >>> 0), acc: 0, nextE: 0, subs: [], cum: [], from: gm.from, turn: gm.turn, salt: (hashStr(gm.key) ^ Math.imul(seed | 0, 40503)) | 0, n: 0, fixed: null, noBus: busOverride.has(gm.from), noSpawn: !!(inbound && inbound[gm.from]) };
     grp.nextE = -Math.log(1 - grp.rng());
     const shareSum = paths.reduce((a, p) => a + (p.path && p.path.length >= 2 ? p.share ?? 1 : 0), 0) || 1;
-    for (const gp of paths) {
-    if (!gp.path || gp.path.length < 2) continue;
+    // v0.13: a roundabout path has one variant per ring lane (and a "go round once more" variant of each); only the textbook lane's variant is spawned
+    // into, a vehicle moves to the lane it chooses when it is granted entry (and between lanes on the ring)
+    const jobs = [];
+    for (const gp0 of paths) {
+      if (!gp0.path || gp0.path.length < 2) continue;
+      if (!gp0.ring || !gp0.ring.lanes.length) { jobs.push({ gp: gp0, spawn: true, rg: null }); continue; }
+      const grpR = { ms: [], laps: [] };
+      for (const L of gp0.ring.lanes) {
+        jobs.push({ gp: { ...gp0, path: L.path, stopS: L.stopS, exitS: L.exitS, turnR: L.turnR, ring: null }, L, spawn: L.lane === gp0.ring.primary, rg: grpR, lap: false });
+        if (L.lap) jobs.push({ gp: { ...gp0, path: L.lap.path, stopS: L.lap.stopS, exitS: L.lap.exitS, turnR: L.turnR, ring: null }, L, LL: L.lap, spawn: false, rg: grpR, lap: true });
+      }
+    }
+    for (const job of jobs) {
+    const gp = job.gp;
     const g = { ...gm, to: gp.to, path: gp.path, stopS: gp.stopS, exitS: gp.exitS };
     g.exitLane = gp.exitLane ?? gm.exitLane;
     const rs = resample(g.path);
     const arm = armById.get(g.from), toArm = armById.get(g.to);
     const m = {
       idx: movs.length, key: g.key, pathKey: `${g.key}>${g.to}`, from: g.from, to: g.to, turn: g.turn, gradeSep: !!g.gradeSeparated, freeLeft: !!g.freeLeft,
-      share: (gp.share ?? 1) / shareSum, grp,
+      share: job.spawn ? (gp.share ?? 1) / shareSum : 0, grp,
       px: rs.px, py: rs.py, ph: rs.ph, N: rs.N, L: rs.L,
       stopS: Math.min(rs.L, Math.max(0, g.stopS ?? 0)), exitS: Math.min(rs.L, Math.max(0, g.exitS ?? rs.L)),
       rank: ctrl.type === "roundabout" ? 0 : g.freeLeft ? 0.5 : (RANK[g.turn] ?? 1),   // a free left (no signal) gives way to every conflicting movement
-      vol: grp.vol * ((gp.share ?? 1) / shareSum),
+      vol: job.spawn ? grp.vol * ((gp.share ?? 1) / shareSum) : 0,
       pending: [], pendHead: 0, phases: [], sig: "none", zones: [], lanes: [],
       exitKey: null, vlim: null, byVeh: [], active: [],
     };
-    grp.subs.push(m);
+    if (job.spawn) grp.subs.push(m);
+    if (job.rg) {   // ring-lane variant: the ring part of the path runs [sA, sB], at angle phiA + (s - sA) / r
+      const Lr = job.lap ? job.LL : job.L, sA = job.lap ? 0 : Lr.sCin;
+      m.rg = { k: job.L.lane, r: job.L.r, sA, sB: Math.min(m.L, Lr.sCout), phiA: Lr.phiIn, isLap: job.lap, group: job.rg, rIn: job.L.turnRIn, rOut: job.L.turnROut };
+      (job.lap ? job.rg.laps : job.rg.ms)[job.L.lane] = m;
+      m.variant = true; m.spawnable = job.spawn;
+    }
     // speed profile: the road's speed limit on each stretch (entry road before the stop line, exit road after the box), the turning cap inside the
     // box and the curvature limit (the backward pass below gives anticipatory braking)
     const vc = new Float64Array(m.N);
@@ -358,11 +382,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     // v0.12 corner radius: where the path follows a kerb curve (a left turn with an explicit radius, every movement through a roundabout's entry and exit
     // curves) the speed in the box is v = sqrt(a_lat * R) of that curve; the speed limit still caps it (lim below)
     if (gp.turnR != null && g.turn !== "u_turn") boxCap = Math.max(2.5, Math.sqrt(A_LAT_CORNER * gp.turnR));
+    const rgm = m.rg;
+    // v0.13: on the ring the cap is sqrt(a_lat * r_lane) (limited by the approach speed limit); the kerb radius caps only the entry and exit curves
+    const capIn = rgm ? Math.max(2.5, Math.sqrt(A_LAT_CORNER * (rgm.rIn || 8))) : 0, capOut = rgm ? Math.max(2.5, Math.sqrt(A_LAT_CORNER * (rgm.rOut || 8))) : 0;
+    const capRing = rgm ? Math.max(2.5, Math.sqrt(A_LAT_CORNER * rgm.r)) : 0;
     for (let i = 0; i < m.N; i++) {
       const a = Math.max(0, i - 2), b = Math.min(m.N - 1, i + 2);
       const dth = Math.abs(angDelta(m.ph[b], m.ph[a]));
       const kappa = dth / Math.max(1, b - a);
-      const lim = i < m.stopS ? limF : i > m.exitS ? limT : Math.min(limF, limT, boxCap);
+      if (rgm && i >= rgm.sA && i <= rgm.sB) { vc[i] = Math.min(limF, limT, capRing); continue; }   // on the ring lane
+      let lim = i < m.stopS ? limF : i > m.exitS ? limT : Math.min(limF, limT, boxCap);
+      if (rgm && i >= m.stopS && i <= m.exitS) lim = Math.min(limF, limT, i < rgm.sA ? capIn : capOut);
       vc[i] = Math.min(lim, Math.sqrt(A_LAT / Math.max(kappa, 1e-4)));
     }
     for (const o of OBJS) { // speed breakers: cap over +/-10 m of the hump (anticipatory braking comes from the backward pass)
@@ -435,7 +465,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         return { ...d, need: sg.size === 1 ? [...sg][0] : 0 };
       });
     }
-    if (OBJS.length && !m.gradeSep) {
+    if (OBJS.length && !m.gradeSep && !(m.rg && m.rg.isLap)) {
       OBJS.forEach((o, oi) => {
         const entry = sideOf(o) === "entry";
         if (o.type === "bus_stop" && (entry ? o.road === m.from : o.road === m.to)) {
@@ -468,7 +498,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     }
     {
       const aiP = armInfo.get(m.from), arm0 = armById.get(m.from);
-      if (aiP && aiP.plan && !m.gradeSep) {
+      if (aiP && aiP.plan && !m.gradeSep && !(m.rg && m.rg.isLap)) {
         const pl = aiP.plan, w0 = arm0.entry[0].width;
         for (const r of pl.runs) {
           if (aiP.cl[r.id] == null) continue;
@@ -495,7 +525,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let prev = -1e9; // projectLocal (not geom's): it extends past the stop line, where u must keep growing
       for (let i = 0; i < n; i++) { prev = Math.max(prev + 0.05, projectLocal(ai0.ref, m.px[i], m.py[i]).s); m.uAt[i] = prev; }
     }
-    movs.push(m); if (!movByKey.has(m.key)) movByKey.set(m.key, m);
+    movs.push(m); if (!movByKey.has(m.key) && job.spawn) movByKey.set(m.key, m);
     if (!movsByKey.has(m.key)) movsByKey.set(m.key, []);
     movsByKey.get(m.key).push(m);
     }
@@ -515,6 +545,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   /* ---- conflict zones from path proximity inside the box ---- */
   const CELL = 2.0, ZR = 1.8;
   function buildZones() {
+    if (ctrl.type === "roundabout") return;   // v0.13: a roundabout gives way by ring lane (ringEntryClear), not by crossing zones
     const grids = movs.map((m) => {
       const g = new Map();
       for (let i = Math.ceil(m.stopS); i <= Math.floor(m.exitS) && i < m.N; i++) {
@@ -690,7 +721,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       id: arr.id != null ? arr.id : newId(), type: arr.type, movement: m.key, s: T.length, v: 0, lateral: 0, x: 0, y: 0, angle: 0, svf: arr.svf, cap: (TYPE_CAP_KMH[arr.type] ?? 40) / 3.6, act: false, gapL: 0, cPref: undefined, reassigned: false,
       length: T.length, width: T.width, stopped: false,
       gradeSeparated: m.gradeSep, lane: laneInfo.lane, from: m.from, to: m.to, variant: Math.floor(arr.u3 * 4),
-      m, li: laneInfo, dyn: d, v0: arr.svf * desiredMS(arr.type, m.vlim[0]), maxJit, jit, jitT: jit, small,
+      m, m0: m, rbU: hash2((arr.salt | 0) + (arr.n || 0) * 7919, 97), laps: 0, rbSlow: 0, rLc: -1, li: laneInfo, dyn: d, v0: arr.svf * desiredMS(arr.type, m.vlim[0]), maxJit, jit, jitT: jit, small,
       xKey: laneInfo.exitKey, eKey: laneInfo.key, granted: false, stopLine: false, region: 0, tpos: 0, idx: 0, tArr: arr.t, t0: time,
       stoppedT: 0, jam: false, acc: 0, tmp: null,
       c: 0, cT: 0, u: 0, lo: 0, hi: 0, idx2: 0, creep: false, nextDec: time + (arr.u3 * 0.5), chaosCap: 1e9, denyT: 0, blockedT: 0, stuckT: 0,
@@ -714,11 +745,22 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     return x.d * t * t * (3 - 2 * t);
   }
   const tmpPt = { x: 0, y: 0, angle: 0 };
+  /** Lateral offset of v's lane from its path at path position s (entry lane -> exit lane). A ring-lane variant follows its lane's centre-line round the ring:
+   *  the entry lane's offset fades out over the entry curve and the exit lane's offset comes in over the exit curve. */
+  function laneOff(v, s) {
+    const m = v.m, rg = m.rg;
+    if (rg) {
+      const wi = s <= m.stopS ? 1 : rg.sA > m.stopS ? 1 - Math.min(1, (s - m.stopS) / (rg.sA - m.stopS)) : 0;
+      const wo = s >= m.exitS ? 1 : s > rg.sB && m.exitS > rg.sB ? (s - rg.sB) / (m.exitS - rg.sB) : 0;
+      return v.li.off * wi + v.li.exitOff * wo;
+    }
+    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (s - m.stopS) / (m.exitS - m.stopS))) : (s >= m.exitS ? 1 : 0);
+    return v.li.off * (1 - w) + v.li.exitOff * w;
+  }
   function place(v) {
     const m = v.m;
     sampleAt(m, v.s - v.length / 2, tmpPt);
-    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
+    const off = laneOff(v, v.s) + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
     v.lateral = off;
     v.x = tmpPt.x - Math.sin(tmpPt.angle) * off;
     v.y = tmpPt.y + Math.cos(tmpPt.angle) * off;
@@ -953,10 +995,8 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     if (k === v.li.lane) return;
     const li = v.m.laneAt(k);
     if (!li) return;
-    const m = v.m;
-    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : 1;
-    const offNow = v.li.off * (1 - w) + v.li.exitOff * w + v.jit; // keep the vehicle exactly where it is
-    v.li = li; v.lane = k; v.jit = offNow - (li.off * (1 - w) + li.exitOff * w); v.jitT = v.jit;
+    const offNow = laneOff(v, v.s) + v.jit; // keep the vehicle exactly where it is
+    const old = v.li; v.li = li; v.lane = k; v.jit = offNow - laneOff(v, v.s); v.jitT = v.jit; void old;
   }
 
   /* ---- bookkeeping lists ---- */
@@ -1010,6 +1050,203 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     for (const l of bayLists.values()) l.sort(cmp);
     for (const l of entryLists.values()) { l.sort(cmp); for (let i = 0; i < l.length; i++) l[i].idx = i; }
     for (const l of exitLists.values()) { l.sort(cmp); for (let i = 0; i < l.length; i++) l[i].idx = i; }
+    if (isRb) buildRingLists();
+  }
+
+  /* ---- v0.13 roundabout: ring lanes ---- */
+  const isRb = ctrl.type === "roundabout";
+  const ringMeanR = geometry.roundabout ? (geometry.roundabout.rInner + geometry.roundabout.rOuter) / 2 : 0;
+  const ringL = Array.from({ length: 8 }, () => []);   // per ring lane (0 = outermost): the vehicles on that lane's circle, ascending by angle
+  const exitArms = Math.max(2, geometry.arms.filter((a) => a.nExit > 0).length);
+  function buildRingLists() {
+    for (const l of ringL) l.length = 0;
+    for (const v of vehicles) {
+      const rg = v.m.rg;
+      v.onRing = false;
+      if (!rg || v.gradeSeparated) continue;
+      if (v.s < rg.sA || v.s - v.length >= rg.sB) continue;   // on the entry curve / entry road, or fully on the exit curve
+      v.onRing = true;
+      v.rphi = modTwo(rg.phiA + (v.s - rg.sA) / rg.r);
+      (ringL[rg.k] || (ringL[rg.k] = [])).push(v);
+      if (v.rLc >= 0 && v.rLc !== rg.k && v.lcOff !== 0 && Math.abs(v.lcOff) > 1.2) {   // mid lane change: a ghost keeps the lane it is leaving occupied
+        const gh = Object.create(v); gh.rphi = v.rphi; gh.isGhost = true;
+        (ringL[v.rLc] || (ringL[v.rLc] = [])).push(gh);
+      }
+    }
+    for (const l of ringL) if (l.length > 1) l.sort((a, b) => a.rphi - b.rphi);
+  }
+  /** Nearest vehicle ahead of v in the ring lane list (by angle); sets Lgap/Lv/Lo from the gap between v's front and its tail. */
+  function ringAhead(list, v, r, base) {
+    if (!list) return;
+    let best = 1e9, bo = null;
+    for (const o of list) {
+      if (o === v || (o.isGhost && Object.getPrototypeOf(o) === v)) continue;
+      let d = modTwo(o.rphi - v.rphi);
+      if (d < 1e-6) d = TWO_PI;
+      const arc = d * r;
+      if (arc < best) { best = arc; bo = o; }
+    }
+    if (!bo) return;
+    const g = best - bo.length + (base || 0);
+    if (g < Lgap && g < 90) { Lgap = g; Lv = bo.v; Lo = bo; }
+  }
+  /** Leader of a roundabout vehicle in the box: the ring lane's vehicle ahead (ring), the entry curve's vehicle ahead and the ring lane ahead of the join point (entry),
+   *  the vehicle ahead on the same exit curve (exit). Circulating traffic never brakes for entrants: an entrant is in a lane's list only once it is on the ring. */
+  function rbLeader(v) {
+    const m = v.m, rg = m.rg;
+    if (v.region !== 1) return;
+    if (v.onRing) {
+      ringAhead(ringL[rg.k], v, rg.r, 0);
+      if (v.s >= rg.sB - 6) exitCurveLeader(v);
+      return;
+    }
+    if (v.s < rg.sA) {
+      const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+      gridEach(gBox, v.x, v.y, 30, (o) => {   // entry curve: vehicles of my own arm ahead of me
+        if (o === v || o.from !== v.from || o.onRing || o.gradeSeparated || o.m.rg == null || o.s >= o.m.rg.sA) return;
+        const dx = o.x - v.x, dy = o.y - v.y, along = dx * ch + dy * sh;
+        if (along <= 0 || along > 30) return;
+        if (Math.abs(-dx * sh + dy * ch) > (v.width + o.width) / 2 + 0.3 || Math.cos(angDelta(o.angle, v.angle)) < 0.7) return;
+        const g = along - (v.length + o.length) / 2;
+        if (g > -0.3 && g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+      });
+      const l = ringL[rg.k];   // and whoever is in my ring lane just beyond the join point
+      if (l) for (const o of l) {
+        const d = modTwo(o.rphi - rg.phiA);
+        if (d > 1.0) continue;
+        const g = rg.sA - v.s + d * rg.r - o.length;
+        if (g < Lgap && g < 60) { Lgap = g; Lv = o.v; Lo = o; }
+      }
+      return;
+    }
+    exitCurveLeader(v);
+  }
+  function exitCurveLeader(v) {
+    const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
+    gridEach(gBox, v.x, v.y, 30, (o) => {
+      if (o === v || o.gradeSeparated || o.m.to !== v.m.to || !o.m.rg || o.s < o.m.rg.sB - 6) return;
+      const dx = o.x - v.x, dy = o.y - v.y, along = dx * ch + dy * sh;
+      if (along <= 0.2 || along > 30) return;
+      if (Math.abs(-dx * sh + dy * ch) > (v.width + o.width) / 2 + 0.3 || Math.cos(angDelta(o.angle, v.angle)) < 0.7) return;
+      const g = along - (v.length + o.length) / 2;
+      if (g > -0.3 && g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
+    });
+  }
+  /** Move v onto path variant m2 at path position s2 (the same physical place on the ring). */
+  function switchVariant(v, m2, s2) {
+    const li = m2.laneAt(v.li.lane) || m2.lanes[0];
+    v.m = m2; v.s = s2; v.li = li; v.lane = li.lane;
+    place(v);
+  }
+  /** Seconds of margin by which v (about to enter the ring on variant mk) could go now: the smallest, over the circulating vehicles in the ring lanes its entry path
+   *  crosses (the target lane and every lane outside it), of the better of "it is clear before the vehicle arrives" and "it arrives after the vehicle has passed". Negative: wait. */
+  function ringSlack(v, mk) {
+    const rgk = mk.rg, GR = rgk.group;
+    const dist = Math.max(0, rgk.sA - v.s);
+    const tIn = timeToCover(dist, v.v, v.dyn.a);
+    const vj = Math.max(3, Math.min(v.v + 1.5, Math.sqrt(A_LAT_CORNER * (rgk.rIn || 8))));
+    const tOut = tIn + (v.length + 1.5) / vj;
+    let slack = 1e9;
+    for (let j = 0; j <= rgk.k; j++) {
+      const l = ringL[j], mj = GR.ms[j];
+      if (!l || !mj) continue;
+      const rj = mj.rg.r;
+      for (const o of l) {
+        const d0 = wrapPi(rgk.phiA - o.rphi), dA = d0 * rj;
+        if (dA + o.length < -1.0) continue;   // its tail is past the conflict point
+        if (d0 > 0 && o.m.rg.sB - o.s < dA - 2) continue;   // it leaves the ring before it gets there
+        const ve = Math.max(o.v, 2.0);
+        const oIn = Math.max(0, dA) / ve, oOut = Math.max(0, dA + o.length) / ve;
+        const sh = (rgk.k - j) * 0.6;   // the entry path crosses the outer lanes a little before it reaches its own lane
+        const sl = Math.max(oIn - (tOut - sh + RING_GAP_AHEAD), tIn - sh - (oOut + RING_GAP_BEHIND));
+        if (sl < slack) slack = sl;
+      }
+    }
+    // entrants of my own arm that are already on their way to the ring: the same ring lane, or an entry path that would cross mine, goes first
+    const mine = armVeh.get(v.from);
+    if (mine) for (const o of mine) {
+      if (o === v || o.region !== 1 || o.onRing || !o.m.rg || o.granted !== true || o.s >= o.m.rg.sA + 0.5) continue;
+      const kO = o.m.rg.k;
+      const crossing = kO === rgk.k || ((o.li.lane - v.li.lane) * (kO - rgk.k) < 0);
+      if (!crossing) continue;
+      const tO = Math.max(0, o.m.rg.sA - o.s) / Math.max(o.v, 2.0);
+      const sl = tIn - (tO + RING_GAP_BEHIND);
+      if (sl < slack) slack = sl;
+    }
+    return slack;
+  }
+  /** Entry to the ring: choose the ring lane (textbook lane for a vehicle that keeps to the rules - probability = lane discipline, decided once per vehicle - else the
+   *  lane with the most room) and go when the lanes its entry path crosses are clear. Moves the vehicle onto that lane's path variant. */
+  function ringEntryClear(v) {
+    const m = v.m, GR = m.rg.group, arm = armById.get(v.from);
+    const nE = arm ? arm.nEntry : 1, nR = GR.ms.length;
+    const tb = textbookLaneOf(m, v, nE, nR);
+    const strict = v.rbU < disc;
+    let bk = -1, bs = -1e9;
+    if (strict) {
+      const mk = GR.ms[tb];
+      if (mk && ringSlack(v, mk) >= 0) bk = tb;
+    } else {
+      for (let k = 0; k < nR; k++) {
+        const mk = GR.ms[k]; if (!mk) continue;
+        const sl = ringSlack(v, mk);
+        if (sl < 0) continue;
+        const score = Math.min(sl, 6) - 0.4 * Math.abs(k - tb);
+        if (score > bs) { bs = score; bk = k; }
+      }
+    }
+    if (bk < 0) return false;
+    if (GR.ms[bk] !== m) switchVariant(v, GR.ms[bk], v.s);
+    return true;
+  }
+  const textbookLaneOf = (m, v, nE, nR) => G.textbookRingLane(m.turn, Math.min(nE - 1, v.li.lane), nE, nR);
+  const ringRelaxed = (v) => v.lcOff === 0 || Math.abs(v.lcOff) < 0.6;
+  /** Ring vehicles: outward lane changes before the exit (one lane at a time, gap acceptance in the target lane, never stopping: no gap means a slight slow-down and
+   *  another try), and - with probability = lane discipline - going round once more instead of cutting across from an inner lane. */
+  function ringStep() {
+    for (const v of vehicles) {
+      const m = v.m, rg = m.rg;
+      if (!rg || !v.onRing || v.gradeSeparated || time < v.nextLc || !ringRelaxed(v)) continue;
+      const k = rg.k, dX = rg.sB - v.s;
+      if (k === 0 || dX < 3) continue;
+      const span = (2 * Math.PI * ringMeanR / exitArms) + 25 * (k - 1);
+      if (dX > span) continue;
+      v.nextLc = time + 0.4;
+      const fam = rg.isLap ? rg.group.laps : rg.group.ms, m2 = fam[k - 1];
+      let ok = false;
+      if (m2) {
+        const r2 = m2.rg, s2 = r2.sA + ((v.s - rg.sA) / rg.r + wrapPi(rg.phiA - r2.phiA)) * r2.r;
+        if (s2 - v.length >= r2.sA + 0.5 && s2 <= r2.sB - 3) {
+          ok = true;
+          const l = ringL[k - 1];
+          if (l) for (const o of l) {
+            const dArc = wrapPi(o.rphi - v.rphi) * r2.r;
+            if (Math.abs(dArc) > 70) continue;
+            // (as laneGapOk; within 45 m of the exit the vehicle squeezes in with the forced-merge margins)
+            const forced = dX < 45;
+            const needA = forced ? 1.0 : 2.0 + v.dyn.s0 * 0.5 + 0.5 * Math.max(0, v.v - o.v);
+            const needB = forced ? 0.8 + 0.3 * o.v : o.dyn.s0 + 1.0 + 0.9 * o.v + 0.8 * Math.max(0, o.v - v.v);
+            if (dArc >= 0) { if (dArc - o.length < needA) { ok = false; break; } }
+            else if (-dArc - v.length < needB) { ok = false; break; }
+          }
+          if (ok) {
+            const dl = rg.r - r2.r;   // outward (r2 > r): negative, the vehicle glides across at the lane-change rate
+            v.rLc = k; v.lcOff += dl; v.nextLc = time + 1.5;
+            switchVariant(v, m2, s2);
+            continue;
+          }
+        }
+      }
+      if (dX <= RING_LAP_TRIG) {
+        const strict = v.rbU < disc;
+        const lm = rg.group.laps[k];
+        if (strict && v.laps < 1 && lm && !rg.isLap) {   // not in the outer lane at the exit: round once more
+          const r2 = lm.rg, ds = wrapPi(rg.phiA + (v.s - rg.sA) / rg.r - r2.phiA), s2 = ds * r2.r;
+          if (s2 - v.length >= 0.5) { v.laps++; v.nextLc = time + 1.0; switchVariant(v, lm, s2); continue; }
+        }
+      }
+      if (!ok) v.rbSlow = time + 1.0;
+    }
   }
 
   /* ---- leader search ---- */
@@ -1042,8 +1279,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   function predict(v, s2, out) {
     const m = v.m;
     sampleAt(m, s2 - v.length / 2, tmpPt);
-    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (s2 - m.stopS) / (m.exitS - m.stopS))) : (s2 >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
+    const off = laneOff(v, s2) + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
     out.x = tmpPt.x - Math.sin(tmpPt.angle) * off; out.y = tmpPt.y + Math.cos(tmpPt.angle) * off; out.a = tmpPt.angle;
   }
   const PO = { x: 0, y: 0, a: 0 };
@@ -1053,6 +1289,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
     eachNear(v, (o) => {
       if (o === v || o.gradeSeparated || o.m === v.m || (o.region === 0 && v.region === 0)) return;
+      if (v.m.rg && !rbMergePair(v, o)) return;   // v0.13 roundabout: only entry-curve and exit-curve merges of vehicles that share the same road are sorted out here
       const dx = o.x - v.x, dy = o.y - v.y;
       if (Math.abs(dx) > 14 || Math.abs(dy) > 14) return;
       let hx = ch + Math.cos(o.angle), hy = sh + Math.sin(o.angle);
@@ -1072,6 +1309,13 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         }
       }
     });
+  }
+  /** Two roundabout vehicles that merge on a common road: both on the entry curves of one arm, or both on the exit curves into one arm (never a ring-lane pair). */
+  function rbMergePair(v, o) {
+    const a = v.m.rg, b = o.m.rg;
+    if (!b || v.onRing || o.onRing || o.region === 2) return false;
+    if (v.from === o.from && v.s < a.sA + 1 && o.s < b.sA + 1) return true;
+    return v.m.to === o.m.to && v.s >= a.sB - 2 && o.s >= b.sB - 2;
   }
   /** Chaos mode, past the stop line: nearest vehicle ahead (own heading) whose rectangle overlaps v's lane-wide strip. */
   function worldLeader(v) {
@@ -1133,7 +1377,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       else scanList(entryLists.get(v.eKey), v, 0);
     } else if (v.region === 2) {
       if (!v.bayed) scanList(exitLists.get(v.xKey), v, 0);
-    } else {
+    } else if (!m.rg || v.s >= m.rg.sB - 4) {
       const list = exitLists.get(v.li.exitKey);
       if (list && list.length) {
         const o = list[list.length - 1];
@@ -1149,9 +1393,12 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         if (g < Lgap) { Lgap = g; Lv = o.v; Lo = o; }
       }
     }
+    if (m.rg) { rbLeader(v); if (v.region === 1 || (v.region === 0 && m.stopS - v.s < 6)) tunnelLeader(v); }   // v0.13: a roundabout vehicle follows its ring lane; no mutual yield between ring and entry vehicles
+    else {
     if (!m.gradeSep && (v.region >= 1 || m.stopS - v.s < 6)) tunnelLeader(v);
     if (disc < 1 && v.region >= 1 && !m.gradeSep) worldLeader(v);
     if (!m.gradeSep && (v.region === 1 || (v.region === 0 && m.stopS - v.s < 3))) swingYield(v);
+    }
     if (v.region === 2 && gates.size && m.L - v.s < 80) { // exit onto a link road: the tail of the queue in the neighbouring junction is my leader
       const gt = gates.get(m.to);
       const ah = gt ? gt.ahead(v) : null;
@@ -1159,10 +1406,12 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     }
     if (m.gradeSep || v.region === 2) return;
     if (v.region === 0 && m.stopS - v.s > (Lo ? 30 : 42)) return;
+    if (m.rg && v.region === 1) return;
     const ch = Math.cos(v.angle), sh = Math.sin(v.angle);
     gridEach(gBox, v.x, v.y, 41, boxLeaderTest);
     function boxLeaderTest(o) {
       if (o === v) return;
+      if (m.rg && (o.from !== v.from || o.onRing || o.gradeSeparated)) return;   // roundabout: only the entry lane's own queue ahead of the stop line
       let g;
       if (o.m === m) {
         if (o.li !== v.li && o.m.exitS > o.m.stopS && Math.abs(o.li.off - v.li.off) > 1.2 && Math.abs(o.li.exitOff - v.li.exitOff) > 1.2) return;
@@ -1291,7 +1540,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const ex = exitLists.get(v.li.exitKey);
       if (ex && ex.length) { const o = ex[ex.length - 1]; if (o.tpos - o.length < 6) continue; }
       if (v.denyT < 5 && !turnSideClear(v)) { v.denyT += dtG; continue; } // (a wait timeout breaks any mutual waiting)
-      if (zonesClear(v)) { v.granted = true; v.stopLine = false; if (!v.act) { v.act = true; v.m.active.push(v); } }
+      if (v.m.rg ? ringEntryClear(v) : zonesClear(v)) { v.granted = true; v.stopLine = false; if (!v.act) { v.act = true; v.m.active.push(v); } }
     }
   }
 
@@ -1455,9 +1704,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   }
   /** May v take lateral offset nj now? (rect test at the shifted position; a move that separates an existing overlap is fine) */
   function shiftFree(v, nj, nbay = v.bay) {
-    const m = v.m;
-    const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj + v.lcOff + nbay + (v.li.xm ? xmShift(v) : 0);
+    const off = laneOff(v, v.s) + nj + v.lcOff + nbay + (v.li.xm ? xmShift(v) : 0);
     const nx = v.x + Math.sin(v.angle) * (v.lateral - off), ny = v.y - Math.cos(v.angle) * (v.lateral - off);
     let free = true;
     eachNear(v, (o) => {
@@ -1498,6 +1745,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       const m = v.m;
       findLeader(v);
       let gap = Lgap, lv = Lv;
+      v.leadId = Lo ? (Lo.isGhost ? Object.getPrototypeOf(Lo).id : Lo.id) : 0;   // (read by the tests)
       if (disc >= 1 && v.small && Lo && Lgap < 8 && v.v < 5 && v.region !== 1) filterShift(v);
       if (v.stopLine && v.region === 0) {
         const g = m.stopS - v.s + (v.creep ? 2.0 : 0);
@@ -1516,7 +1764,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
         }
       }
       const vl = m.vlim[Math.min(m.N - 1, Math.max(0, Math.floor(v.s)))] ;
-      const v0 = v.svf * desiredMS(v.type, vl);
+      const v0 = v.svf * desiredMS(v.type, vl) * (v.rbSlow > time ? 0.8 : 1);
       v.acc = idm(v, Math.max(0.5, v0), gap, v.v - lv);
       v.gapL = gap;
       if (m.caps) for (const cp of m.caps) { // speed breaker: brake in time to be at the cap at the start of the zone, and keep to it inside
@@ -1730,6 +1978,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     eachNear(v, (o) => {
       if (hit || o === v || o.gradeSeparated) return;
       if (Math.abs(o.x - v.x) > 14 || Math.abs(o.y - v.y) > 14) return;
+      if (isRb && v.m.rg && o.m.rg && (v.onRing !== o.onRing || (v.onRing && v.m.rg.k !== o.m.rg.k))) return;   // v0.13: ring traffic has priority; an entrant, an exiting vehicle or a lane changer never freezes a ring vehicle
       if (!rectsOverlap(v.x, v.y, v.angle, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, 0.08)) return;
       if (rectsOverlap(ox, oy, oa, v.length, v.width, o.x, o.y, o.angle, o.length, o.width, 0.08)) return; // already touching: let it move on
       hit = true; hitBy = o;
@@ -1742,9 +1991,10 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i];
       const m = v.m, gate = gates.size ? gates.get(m.to) : null;
-      if (gate ? v.s >= m.L : v.s - v.length / 2 >= m.L) {
+      const Lh = gate && gate.dm ? m.L + gate.dm : m.L;   // (a link whose roads overlap: handed over where the neighbour's road starts)
+      if (gate ? v.s >= Lh : v.s - v.length / 2 >= m.L) {
         const a = appr[v.from];
-        const dl = Math.max(0, time - v.tArr - freeTime(m, v));
+        const dl = Math.max(0, time - v.tArr - freeTime(v.m0 || m, v));
         if (gate) {
           if (gate.accept(v, dl)) { // handed over to the neighbouring junction
             transferred++;
@@ -1753,7 +2003,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
             continue;
           }
           held++;
-          v.s = Math.max(v.s - 0.0, m.L - 0.05); v.s = m.L - 0.05; v.v = 0; v.acc = 0; v.stopped = true;
+          v.s = Lh - 0.05; v.v = 0; v.acc = 0; v.stopped = true;
           place(v);
           vehicles[w++] = v;
           continue;
@@ -1772,7 +2022,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   const sim = {
     get time() { return time; },
     vehicles,
-    movements: movs.map((m) => ({ key: m.key, pathKey: m.pathKey, share: m.share, from: m.from, to: m.to, turn: m.turn, zones: m.zones.length })),
+    movements: movs.filter((m) => !m.variant || m.spawnable).map((m) => ({ key: m.key, pathKey: m.pathKey, share: m.share, from: m.from, to: m.to, turn: m.turn, zones: m.zones.length })),
     cycle_s: isSignal ? cycle : null,
     step(dt) {
       if (dt > 0.2) dt = 0.2;
@@ -1784,6 +2034,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       decideGrants();
       if (hasStops) stopsStep(dt);
       laneChanges();
+      if (isRb) ringStep();
       steer(dt);
       accelerate();
       integrate(dt);

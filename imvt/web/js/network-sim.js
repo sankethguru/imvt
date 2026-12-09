@@ -33,9 +33,11 @@
 import { buildGeometry } from "./geom.js";
 import { linkTapersFor } from "./lane-changes.js";
 import { createSim, VEHICLE_TYPES } from "./sim.js";
+import { toXY } from "./geo.js";
 import { solveFlows, partners, armKey, linkLengthM, clone } from "./network-solve.js";
 
 const HIST_BIN = 10;
+const LATSIGN = -1;
 
 function hash2(a, b) {
   let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
@@ -84,10 +86,29 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
     mk(l.a, l.b, "ab"); mk(l.b, l.a, "ba");
   }
 
+  /** Where the two arms of a link really meet (v0.13): the far end of A's exit lane 0 against the far end of B's entry lane 0, in metres along and across A's heading
+   *  (along < 0: the drawn roads overlap, > 0: there is a gap). A vehicle is handed over where B's road physically starts, and keeps its place across the road. */
+  const origin = network.junctions.length ? network.junctions[0].scenario : null;
+  const jointOf = (A, armA, B, armB) => {
+    try {
+      const aA = A.armById.get(armA), aB = B.armById.get(armB), eA = aA && aA.exit[0], eB = aB && aB.entry[0];
+      if (!eA || !eB || !origin || !Number.isFinite(A.scenario.lat) || !Number.isFinite(B.scenario.lat)) return { dm: 0, lat: 0 };
+      const c = eA.centre, pA = c[c.length - 1], qA = c[c.length - 2] || pA, pB = eB.centre[0];
+      const oA = toXY(origin, A.scenario.lat, A.scenario.lon), oB = toXY(origin, B.scenario.lat, B.scenario.lon);
+      let hx = pA[0] - qA[0], hy = pA[1] - qA[1];
+      const hl = Math.hypot(hx, hy) || 1; hx /= hl; hy /= hl;
+      const dx = pB[0] + oB[0] - (pA[0] + oA[0]), dy = pB[1] + oB[1] - (pA[1] + oA[1]);
+      const along = dx * hx + dy * hy, lat = -dx * hy + dy * hx;
+      if (Math.abs(along) > 40 || Math.abs(lat) > 8) return { dm: 0, lat: 0 };   // not the same point (a link drawn over a long way): leave it
+      return { dm: Math.min(0, along), lat };
+    } catch { return { dm: 0, lat: 0 }; }
+  };
+
   // gates: exit onto a link road
   for (const d of dirs) {
     const A = J.get(d.from.junction), B = J.get(d.to.junction);
     const armA = d.from.arm, armB = d.to.arm;
+    const jt = jointOf(A, armA, B, armB);
     const planOf = (v) => {
       if (v.xfer !== undefined) return v.xfer;
       const idx = Number(String(v.li.exitKey).split("|")[1]);
@@ -95,11 +116,12 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
       return (v.xfer = plan ? { plan, laneIdx: Number.isFinite(idx) ? idx : 0 } : null);
     };
     A.sim.setGate(armA, {
+      dm: jt.dm,
       ahead(v) {
         const x = planOf(v);
         if (!x) return null;
         const r = B.sim.inboundLeader(x.plan, v.type);
-        return r ? { gap: (v.m.L - v.s) + r.gap, v: r.v } : null;
+        return r ? { gap: (v.m.L + jt.dm - v.s) + r.gap, v: r.v } : null;
       },
       accept(v, delay) {
         const x = planOf(v);
@@ -108,8 +130,8 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
         const jB = typeof x.plan.li.lane === "number" ? x.plan.li.lane : 0;
         const nv = B.sim.inject(x.plan, {
           id: v.id, type: v.type, svf: v.svf, u1: hash2(v.id, 5), u3: ((v.variant || 0) + 0.5) / 4,
-          carry: (v.carry || 0) + delay, v: v.v, s: Math.max(0, v.s - v.m.L),
-          dev: v.lateral - v.li.exitOff, laneShift: jB * wB - x.laneIdx * wA,
+          carry: (v.carry || 0) + delay, v: v.v, s: Math.max(0, v.s - (v.m.L + jt.dm)),
+          dev: v.lateral - v.li.exitOff, laneShift: jB * wB - x.laneIdx * wA + LATSIGN * jt.lat,
         });
         if (!nv) return false;
         d.xfer.push(time);

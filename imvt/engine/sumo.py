@@ -30,9 +30,14 @@ Modelling notes / simplifications (also surfaced as result warnings):
   (SUMO's default ``speedDev`` 0.1). Flows use ``departLane="best"`` and ``departSpeed="max"`` so high demand
   (15,000 veh/h on six lanes) inserts; vehicles that cannot enter yet wait in SUMO's insertion backlog and the
   wait is counted as delay.
-* Roundabout: a ring is not synthesised; the centre is a ``priority`` node (entering
-  traffic yields to conflicting streams). A warning is emitted. Uncontrolled
-  junctions use ``right_before_left``.
+* Roundabout (v0.13): a real ring. One ring node ``R_<id>`` per road (on the circle of radius
+  ``inscribed_diameter_m / 2 - circulating_lanes x lane width / 2``, at the road's bearing), joined clockwise by
+  ``ring_<id>`` edges with ``circulating_lanes`` lanes (arc shapes), and a ``<roundabout edges="...">`` element so
+  netconvert gives ring traffic priority and entries yield. ``in_<id>`` ends at its ring node and ``out_<id>`` starts
+  there; entry lanes are spread over the ring lanes, ring lanes feed the exit lanes. Routes go round the ring
+  (a U-turn goes all the way round). The junction mouth (where object positions are measured from) is the ring node.
+  A grade-separated (rotary flyover) movement keeps its own deck edge between the far nodes. Fewer than two roads
+  fall back to a ``priority`` node with a warning. Uncontrolled junctions use ``right_before_left``.
 * Grade-separated movements are not simulated; they are reported with the analytic
   engine's fixed capacity/delay.
 * Built objects (``Scenario.objects``): a kerbside bus stop is a ``busStop`` on the kerbside lane and every
@@ -258,6 +263,7 @@ class _Layout:
     stops: dict[tuple[str, str], list[_StopObj]]  # (road, "in"|"out") -> stops ordered along travel
     warnings: list[str]
     notes: list[str]
+    mouth: float = MOUTH_M  # arm distance of the stop line: MOUTH_M, or the ring radius at a roundabout (v0.13)
 
 
 def _path_len(pts: list[tuple[float, float]]) -> float:
@@ -288,6 +294,172 @@ def _slice(pts: list[tuple[float, float]], d0: float, d1: float) -> list[tuple[f
     return out
 
 
+# --- v0.13 roundabout ring ---------------------------------------------------------------
+RING_MIN_RADIUS_M = 6.0
+RING_ARM_CLEARANCE_M = 12.0  # an arm keeps at least this much road outside the ring
+RING_MIN_ARC_M = 14.0  # ring nodes of two roads are at least this far apart along the circle
+RING_A_LAT = 3.0  # ring speed v = sqrt(a_lat R), capped by the road speed limit
+RING_MIN_SPEED_MS = 5.5
+RING_ARC_STEP_DEG = 6.0
+
+
+@dataclass
+class _Ring:
+    radius: float  # centreline radius, m
+    lanes: int
+    order: list[str]  # road ids clockwise (increasing bearing)
+    theta: dict[str, float]  # road id -> ring node angle, radians clockwise from north
+    speed: float  # m/s
+    width: float  # lane width, m
+
+    def node_xy(self, rid: str) -> tuple[float, float]:
+        t = self.theta[rid]
+        return round(self.radius * math.sin(t), 3), round(self.radius * math.cos(t), 3)
+
+    def next_of(self, rid: str) -> str:
+        return self.order[(self.order.index(rid) + 1) % len(self.order)]
+
+    def arc(self, rid: str) -> list[tuple[float, float]]:
+        """Points of the ring edge that leaves ``rid``'s node and ends at the next node (clockwise)."""
+        t0 = self.theta[rid]
+        t1 = self.theta[self.next_of(rid)]
+        sweep = (t1 - t0) % (2 * math.pi) or 2 * math.pi
+        n = max(2, math.ceil(math.degrees(sweep) / RING_ARC_STEP_DEG))
+        pts = [
+            (round(self.radius * math.sin(t0 + sweep * k / n), 3), round(self.radius * math.cos(t0 + sweep * k / n), 3))
+            for k in range(n + 1)
+        ]
+        pts[0], pts[-1] = self.node_xy(rid), self.node_xy(self.next_of(rid))
+        return pts
+
+    def route(self, frm: str, to: str) -> list[str]:
+        """Ring edges (ids without prefix) from ``frm``'s node round to ``to``'s node (a U-turn goes all the way)."""
+        out = [f"ring_{frm}"]
+        cur = self.next_of(frm)
+        while cur != to:
+            out.append(f"ring_{cur}")
+            cur = self.next_of(cur)
+        return out
+
+
+def _ring_for(scenario: Scenario) -> _Ring | None:
+    """The ring of a roundabout scenario, or None (not a roundabout, fewer than two roads, or no room for it)."""
+    ctl = scenario.control
+    if ctl.type != "roundabout":
+        return None
+    arms = [a for a in scenario.approaches if a.lanes > 0 or a.exit_lanes > 0]
+    if len(arms) < 2:
+        return None
+    width = sum(a.lane_width_m for a in arms) / len(arms)
+    radius = ctl.inscribed_diameter_m / 2.0 - ctl.circulating_lanes * width / 2.0
+    radius = min(radius, min(_path_len(_arm_path(a)) for a in arms) - RING_ARM_CLEARANCE_M)
+    if radius < RING_MIN_RADIUS_M:
+        return None
+    theta: dict[str, float] = {}
+    for a in arms:
+        if a.shape:
+            x, y = _point_at(_arm_path(a), radius)
+            theta[a.id] = math.atan2(x, y) % (2 * math.pi)
+        else:
+            theta[a.id] = math.radians(a.bearing_deg) % (2 * math.pi)
+    order = sorted(theta, key=lambda k: (theta[k], k))
+    min_gap = max(math.radians(8.0), RING_MIN_ARC_M / radius)
+    n = len(order)
+    for _ in range(40):
+        moved = False
+        for i in range(n):
+            a_id, b_id = order[i], order[(i + 1) % n]
+            gap = (theta[b_id] - theta[a_id]) % (2 * math.pi) if n > 1 else 2 * math.pi
+            if gap < min_gap - 1e-9:
+                push = (min_gap - gap) / 2
+                theta[a_id] -= push
+                theta[b_id] += push
+                moved = True
+        if not moved:
+            break
+    for k in theta:
+        theta[k] %= 2 * math.pi
+    speed = max(RING_MIN_SPEED_MS, min(min(a.speed_kmh for a in arms) / 3.6, math.sqrt(RING_A_LAT * radius)))
+    return _Ring(radius, ctl.circulating_lanes, order, theta, speed, width)
+
+
+def _mouth_of(scenario: Scenario) -> float:
+    ring = _ring_for(scenario)
+    return ring.radius if ring else MOUTH_M
+
+
+def _spread(n_from: int, n_to: int) -> list[tuple[int, int]]:
+    """Lane pairs that spread ``n_from`` lanes over ``n_to`` lanes, first and last lane to first and last lane."""
+    if n_from == 1:
+        return [(0, j) for j in range(n_to)] if n_to > 0 else []
+    pairs = {(i, round(i * (n_to - 1) / (n_from - 1))) for i in range(n_from)}
+    if n_to > 1:
+        pairs |= {(round(j * (n_from - 1) / (n_to - 1)), j) for j in range(n_to)}
+    return sorted(pairs)
+
+
+def _entry_pairs(n_entry: int, n_ring: int) -> list[tuple[int, int]]:
+    """Entry lane -> ring lane. Lane 0 is the outer (kerbside) lane of every edge here: ``--lefthand`` makes netconvert
+    mirror the frame, so lane 0 is the lane on the outside of a clockwise ring (checked: only lane 0 diverges to an
+    exit without yielding). One entry lane enters the outer ring lane; several are spread over the ring."""
+    if n_entry == 1:
+        return [(0, 0)]
+    return sorted({(i, round(i * (n_ring - 1) / (n_entry - 1))) for i in range(n_entry)})
+
+
+def _ring_edges_xml(
+    ring: _Ring, edges: ET.Element, *, prefix: str = "", origin: tuple[float, float] = (0.0, 0.0)
+) -> None:
+    """The ring edges and the ``<roundabout>`` element of one roundabout."""
+    ox, oy = origin
+    for rid in ring.order:
+        pts = [(ox + x, oy + y) for x, y in ring.arc(rid)]
+        ET.SubElement(
+            edges, "edge", {"from": f"{prefix}R_{rid}", "to": f"{prefix}R_{ring.next_of(rid)}",
+                            "shape": _shape_attr(pts)},
+            id=f"{prefix}ring_{rid}", numLanes=str(ring.lanes), width=str(ring.width),
+            speed=_speed_attr(ring.speed), priority="1",
+        )
+    ET.SubElement(edges, "roundabout", edges=" ".join(f"{prefix}ring_{rid}" for rid in ring.order))
+
+
+def _ring_connections_xml(
+    ring: _Ring, lay: _Layout, cons: ET.Element, scenario: Scenario, *, prefix: str = ""
+) -> None:
+    """Entry -> ring, ring -> ring and ring -> exit lane connections of one roundabout."""
+    pick = {a.id: a for a in scenario.approaches}
+    c = ring.lanes
+    for rid in ring.order:
+        prev = next(k for k in ring.order if ring.next_of(k) == rid)
+        a_in = lay.chains.get((rid, "in"))
+        a_out = lay.chains.get((rid, "out"))
+        if a_in:
+            seg = a_in[-1]
+            n = seg.lanes or pick[rid].lanes
+            for fl, tl in _entry_pairs(n, c):
+                ET.SubElement(cons, "connection", {"from": f"{prefix}{seg.edge}", "to": f"{prefix}ring_{rid}",
+                                                   "fromLane": str(fl), "toLane": str(tl)})
+        for j in range(c):
+            ET.SubElement(cons, "connection", {"from": f"{prefix}ring_{prev}", "to": f"{prefix}ring_{rid}",
+                                               "fromLane": str(j), "toLane": str(j)})
+        if a_out:
+            seg = a_out[0]
+            e = seg.lanes or pick[rid].exit_lanes
+            # the outer min(exit lanes, ring lanes) ring lanes leave the ring, spread over the exit lanes; a vehicle on
+            # a more inner lane changes outward first
+            k = min(c, max(1, e))
+            for fl, tl in _spread(k, e):
+                ET.SubElement(cons, "connection", {"from": f"{prefix}ring_{prev}", "to": f"{prefix}{seg.edge}",
+                                                   "fromLane": str(fl), "toLane": str(tl)})
+
+
+def _ring_node_xml(nodes: ET.Element, ring: _Ring, prefix: str = "", origin: tuple[float, float] = (0.0, 0.0)) -> None:
+    for rid in ring.order:
+        x, y = ring.node_xy(rid)
+        ET.SubElement(nodes, "node", id=f"{prefix}R_{rid}", x=f"{origin[0] + x:.3f}", y=f"{origin[1] + y:.3f}",
+                      type="priority")
+
+
 def _lane_count(a: Approach, side: str) -> int:
     return a.lanes if side == "in" else a.exit_lanes
 
@@ -296,6 +468,7 @@ def _layout(scenario: Scenario) -> _Layout:
     """Split every arm that carries a barricade or speed breaker into edge segments and place bus stops."""
     warnings: list[str] = []
     notes: list[str] = []
+    mouth = _mouth_of(scenario)
     appr = {a.id: a for a in scenario.approaches}
     cuts: dict[str, set[float]] = {}
     for o in scenario.objects:
@@ -325,7 +498,7 @@ def _layout(scenario: Scenario) -> _Layout:
             cuts.setdefault(a.id, set()).update(pts_lc)
     cut_list: dict[str, list[float]] = {}
     for road, pts in cuts.items():
-        limit = _path_len(_arm_path(appr[road])) - MOUTH_M - MIN_SEG_M
+        limit = _path_len(_arm_path(appr[road])) - mouth - MIN_SEG_M
         chosen: list[float] = []
         for x in sorted(pts):
             if x < MIN_SEG_M or x > limit:
@@ -337,7 +510,7 @@ def _layout(scenario: Scenario) -> _Layout:
 
     chains: dict[tuple[str, str], list[_Seg]] = {}
     for a in scenario.approaches:
-        length = _path_len(_arm_path(a)) - MOUTH_M
+        length = _path_len(_arm_path(a)) - mouth
         bounds = [0.0, *cut_list.get(a.id, []), length]
         for side in ("in", "out"):
             n_junction = _lane_count(a, side)
@@ -450,13 +623,19 @@ def _layout(scenario: Scenario) -> _Layout:
     notes += lane_change_notes(scenario)
     notes += divider_notes(scenario, chains)
     notes = analytic.ban_notes(scenario) + notes
-    return _Layout(cut_list, chains, stops, warnings, notes)
+    return _Layout(cut_list, chains, stops, warnings, notes, mouth)
 
 
-def _shape_for(a: Approach, lo: float, hi: float) -> list[tuple[float, float]]:
+def _shape_for(
+    a: Approach, lo: float, hi: float, mouth: float = MOUTH_M, ring: _Ring | None = None
+) -> list[tuple[float, float]]:
     """Centreline points of the arm between mouth distances ``lo`` and ``hi`` (outward)."""
-    # the segment next to the junction starts at the centre node itself
-    return _slice(_arm_path(a), 0.0 if lo <= 0 else lo + MOUTH_M, hi + MOUTH_M)
+    # the segment next to the junction starts at the centre node itself, or at its ring node
+    if ring is not None and lo <= 0 and a.id in ring.theta:
+        pts = _slice(_arm_path(a), mouth, hi + mouth)
+        pts[0] = ring.node_xy(a.id)
+        return pts
+    return _slice(_arm_path(a), 0.0 if lo <= 0 else lo + mouth, hi + mouth)
 
 
 
@@ -600,20 +779,22 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
     # ---- nodes ----
     ntype = {"signal": "traffic_light", "roundabout": "priority", "uncontrolled": "right_before_left"}[ctl.type]
     nodes = ET.Element("nodes")
-    centre = ET.SubElement(nodes, "node", id="C", x="0", y="0", type=ntype)
-    if (rad := _node_radius(scenario)) is not None:   # v0.12 corner radius
-        centre.set("radius", str(rad))
-    if ctl.type == "signal":
-        centre.set("tl", "C")
-    if ctl.type == "roundabout":
-        nodes.insert(0, ET.Comment(
-            f" roundabout (inscribed {ctl.inscribed_diameter_m} m) approximated by a priority node "))
+    ring = _ring_for(scenario)
+    if ring is None:
+        centre = ET.SubElement(nodes, "node", id="C", x="0", y="0", type=ntype)
+        if (rad := _node_radius(scenario)) is not None:   # v0.12 corner radius
+            centre.set("radius", str(rad))
+        if ctl.type == "signal":
+            centre.set("tl", "C")
+    else:
+        _ring_node_xml(nodes, ring)
     lay = _layout(scenario)
+    mouth = lay.mouth
     for a in scenario.approaches:
         x, y = _arm_path(a)[-1]
         ET.SubElement(nodes, "node", id=f"n_{a.id}", x=str(x), y=str(y), type="priority")
         for k, b in enumerate(lay.cuts.get(a.id, []), start=1):
-            px, py = _point_at(_arm_path(a), b + MOUTH_M)
+            px, py = _point_at(_arm_path(a), b + mouth)
             ET.SubElement(nodes, "node", id=f"x_{a.id}_{k}", x=str(px), y=str(py), type="priority")
     nod = outdir / "imvt.nod.xml"
     _write(nodes, nod)
@@ -637,11 +818,11 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
             for g in chain:
                 n = g.lanes or _lane_count(a, side)
                 k = g.k
-                near = "C" if k == 0 else f"x_{a.id}_{k}"
+                near = ("C" if ring is None else f"R_{a.id}") if k == 0 else f"x_{a.id}_{k}"
                 far = node_at(k)
                 attrs = {"from": far, "to": near} if side == "in" else {"from": near, "to": far}
                 if curved:
-                    pts = _shape_for(a, g.lo, g.hi)
+                    pts = _shape_for(a, g.lo, g.hi, mouth, ring)
                     attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
                 speed = _speed_attr(g.speed)
                 el = ET.SubElement(edges, "edge", attrs, id=g.edge, numLanes=str(n + 1 if g.bay else n),
@@ -656,12 +837,16 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
         attrs = {"from": dk.from_node, "to": dk.to_node, "shape": _shape_attr(dk.shape)}
         ET.SubElement(edges, "edge", attrs, id=dk.edge, numLanes=str(dk.lanes), speed=_speed_attr(dk.speed),
                       priority="1")
+    if ring is not None:
+        _ring_edges_xml(ring, edges)
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
     # ---- connections ----
     cons = ET.Element("connections")
-    for lk in links:
+    if ring is not None:
+        _ring_connections_xml(ring, lay, cons, scenario)
+    for lk in ([] if ring is not None else links):
         attrs = {"from": f"in_{lk.from_id}", "to": f"out_{lk.to_id}",
                  "fromLane": str(lk.from_lane), "toLane": str(lk.to_lane)}
         if (spd := _corner_speed_attr(scenario, lk)) is not None:   # v0.12 corner radius
@@ -744,7 +929,7 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                             routes, "flow", {"from": first, "to": last},
                             id=f"m{idx}d{k}_{cls}{suffix}{tag}", type=cls + tag,
                             begin="0", end=str(sim_seconds), vehsPerHour=f"{r:.6f}",
-                            departLane="best", departSpeed="max",
+                            departLane="free" if ring is not None else "best", departSpeed="max",
                         )
                         for so in chosen:
                             dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
@@ -945,6 +1130,7 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
         raise ValueError("scenario has no simulable at-grade movements")
     lay = _layout(scenario)
     warnings.extend(lay.warnings)
+    ring = _ring_for(scenario)
 
     with tempfile.TemporaryDirectory(prefix="imvt-sumo-") as tmp:
         d = Path(tmp)
@@ -957,7 +1143,7 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
               "--lefthand", "true", "--no-warnings", "true"]
         if ctl.type == "signal":
             nc += ["--tllogic-files", files["tll"].name]
-        if not has_u:
+        if not has_u or ring is not None:  # a U-turn at a ring goes round it
             nc += ["--no-turnarounds", "true"]
         _run(nc, NETCONVERT_TIMEOUT_S, d)
         if ctl.type == "signal":
@@ -967,20 +1153,40 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
         sm = [_find_binary("sumo") or "sumo", "-c", files["sumocfg"].name,
               "--lateral-resolution", str(LATERAL_RESOLUTION), "--seed", str(seed),
               "--end", str(sim_seconds), "--tripinfo-output", tripinfo.name,
-              "--stop-output", "stopinfo.xml", "--no-step-log", "true", "--no-warnings", "true"]
+              "--stop-output", "stopinfo.xml", "--statistic-output", "stats.xml",
+              "--no-step-log", "true", "--no-warnings", "true"]
         _run(sm, SUMO_TIMEOUT_S, d)
         trips = _parse_tripinfo(tripinfo)
         by_class = _parse_class_delays(tripinfo)
         stopped = _count_stops(d / "stopinfo.xml")
+        teleports = _read_teleports(d / "stats.xml")
 
-    if ctl.type == "roundabout":
-        warnings.append("roundabout approximated by a priority node in SUMO (no circulating ring)")
+    if ctl.type == "roundabout" and ring is None:
+        warnings.append("roundabout with fewer than two roads (or no room for a ring) simulated as a priority node")
     elif ctl.type == "uncontrolled":
         warnings.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
     warnings.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
+    if teleports:
+        warnings.append(f"{teleports} vehicles were teleported by SUMO after waiting too long (gridlock)")
     res = _assemble(scenario, keep, trips, sim_seconds, warnings, by_class)
     res.notes = _sumo_notes(lay, stopped, sim_seconds)
+    if ring is not None:
+        res.notes.append(_ring_note(ring))
     return res
+
+
+def _read_teleports(stats: Path) -> int:
+    if not stats.exists():
+        return 0
+    tp = ET.parse(stats).getroot().find("teleports")
+    return int(float(tp.get("total", "0"))) if tp is not None else 0
+
+
+def _ring_note(ring: _Ring) -> str:
+    return (
+        f"Roundabout simulated as a real ring in SUMO: {ring.lanes} circulating lane(s) at radius {ring.radius:.0f} m, "
+        f"{ring.speed * 3.6:.0f} km/h; ring traffic has priority and entering vehicles yield"
+    )
 
 
 def _count_stops(path: Path) -> dict[str, int]:
@@ -1373,6 +1579,9 @@ def _path_edges(plan: _NetPlan, path: _Path) -> list[str]:
     for jid, arm, dest, _i in path.steps:
         lay = plan.njs[jid].lay
         edges += [f"{jid}_{g.edge}" for g in lay.chains[(arm, "in")]]
+        ring = _ring_for(plan.njs[jid].sc)
+        if ring is not None:
+            edges += [f"{jid}_{e}" for e in ring.route(arm, dest)]
         edges += [f"{jid}_{g.edge}" for g in lay.chains[(dest, "out")]]
     return edges
 
@@ -1401,11 +1610,15 @@ def build_network_files(
         ox, oy = nj.origin
         ctl = nj.sc.control
         ntype = {"signal": "traffic_light", "roundabout": "priority", "uncontrolled": "right_before_left"}[ctl.type]
-        c = ET.SubElement(nodes, "node", id=f"{jid}_C", x=f"{ox:.3f}", y=f"{oy:.3f}", type=ntype)
-        if (rad := _node_radius(nj.sc)) is not None:   # v0.12 corner radius
-            c.set("radius", str(rad))
-        if ctl.type == "signal":
-            c.set("tl", f"{jid}_C")
+        ring = _ring_for(nj.sc)
+        if ring is None:
+            c = ET.SubElement(nodes, "node", id=f"{jid}_C", x=f"{ox:.3f}", y=f"{oy:.3f}", type=ntype)
+            if (rad := _node_radius(nj.sc)) is not None:   # v0.12 corner radius
+                c.set("radius", str(rad))
+            if ctl.type == "signal":
+                c.set("tl", f"{jid}_C")
+        else:
+            _ring_node_xml(nodes, ring, f"{jid}_", nj.origin)
         for a in nj.sc.approaches:
             path = _arm_path(a)
             if a.id not in nj.linked:
@@ -1413,7 +1626,7 @@ def build_network_files(
                 ET.SubElement(nodes, "node", id=f"{jid}_n_{a.id}", x=f"{ox + x:.3f}", y=f"{oy + y:.3f}",
                               type="priority")
             for k, b in enumerate(nj.lay.cuts.get(a.id, []), start=1):
-                px, py = _point_at(path, b + MOUTH_M)
+                px, py = _point_at(path, b + nj.lay.mouth)
                 ET.SubElement(nodes, "node", id=f"{jid}_x_{a.id}_{k}", x=f"{ox + px:.3f}", y=f"{oy + py:.3f}",
                               type="priority")
     for li in plan.links:
@@ -1428,6 +1641,9 @@ def build_network_files(
     nlanes: dict[str, int] = {}
     for jid, nj in njs.items():
         ox, oy = nj.origin
+        ring = _ring_for(nj.sc)
+        if ring is not None:
+            _ring_edges_xml(ring, edges, prefix=f"{jid}_", origin=nj.origin)
         for a in nj.sc.approaches:
             ncut = len(nj.lay.cuts.get(a.id, []))
             far_node = f"M_{nj.link_id[a.id]}" if a.id in nj.linked else f"{jid}_n_{a.id}"
@@ -1439,11 +1655,11 @@ def build_network_files(
                 for g in chain:
                     n = g.lanes or _lane_count(a, side)
                     k = g.k
-                    near = f"{jid}_C" if k == 0 else f"{jid}_x_{a.id}_{k}"
+                    near = (f"{jid}_C" if ring is None else f"{jid}_R_{a.id}") if k == 0 else f"{jid}_x_{a.id}_{k}"
                     far = far_node if k == ncut else f"{jid}_x_{a.id}_{k + 1}"
                     attrs = {"from": far, "to": near} if side == "in" else {"from": near, "to": far}
                     if curved:
-                        pts = [(ox + x, oy + y) for x, y in _shape_for(a, g.lo, g.hi)]
+                        pts = [(ox + x, oy + y) for x, y in _shape_for(a, g.lo, g.hi, nj.lay.mouth, ring)]
                         attrs["shape"] = _shape_attr(list(reversed(pts)) if side == "in" else pts)
                     speed = _speed_attr(g.speed)
                     ne = n + 1 if g.bay else n
@@ -1468,7 +1684,10 @@ def build_network_files(
                         ET.SubElement(cons, "connection", {"from": f"{jid}_{g_from.edge}", "to": f"{jid}_{g_to.edge}",
                                                            "fromLane": str(fl), "toLane": str(tl_)})
         signal = nj.sc.control.type == "signal"
-        for lk in nj.links:
+        ring = _ring_for(nj.sc)
+        if ring is not None:
+            _ring_connections_xml(ring, nj.lay, cons, nj.sc, prefix=f"{jid}_")
+        for lk in ([] if ring is not None else nj.links):
             attrs = {"from": f"{jid}_in_{lk.from_id}", "to": f"{jid}_out_{lk.to_id}",
                      "fromLane": str(lk.from_lane), "toLane": str(lk.to_lane)}
             if (spd := _corner_speed_attr(nj.sc, lk)) is not None:   # v0.12 corner radius
@@ -1587,7 +1806,8 @@ def build_network_files(
                     begin = round(rng.uniform(0.0, sim_seconds / number), 1)
                     fl = ET.Element("flow", id=f"p{pi}_{cls}{suffix}{tag}", type=cls + tag, route=rid,
                                     begin=str(begin), end=str(sim_seconds), number=str(number),
-                                    departLane="best", departSpeed="max")
+                                    departLane="free" if _ring_for(njs[p.entry[0]].sc) is not None else "best",
+                                    departSpeed="max")
                     for so in chosen:
                         dur = so.obj.dwell_s.get(cls, DEFAULT_DWELL_S.get(cls, 0.0))
                         ET.SubElement(fl, "stop", {"busStop": so.bus_stop_id, "duration": f"{dur:g}"})
@@ -1714,6 +1934,10 @@ def _read_events(
         for (arm, side), chain in nj.lay.chains.items():
             for g in chain:
                 info[f"{jid}_{g.edge}"] = (jid, side, arm)
+        ring = _ring_for(nj.sc)
+        if ring is not None:
+            for rid in ring.order:
+                info[f"{jid}_ring_{rid}"] = (jid, "ring", rid)
     total: dict[str, tuple[float, float]] = {}  # vehicle -> (delay excluding departure delay, departure delay)
     for _ev, el in ET.iterparse(tripinfo, events=("end",)):
         if el.tag == "tripinfo":
@@ -1760,10 +1984,17 @@ def _vehicle_events(
         cur = info.get(e)
         if cur is None or cur[1] != "in" or e != f"{cur[0]}_in_{cur[2]}" or i + 1 >= len(edges):
             continue
-        nxt = info.get(edges[i + 1])
-        if nxt is None or nxt[1] != "out" or nxt[0] != cur[0] or edges[i + 1] != f"{nxt[0]}_out_{nxt[2]}":
+        r = i + 1
+        ring_delay = 0.0
+        while r < len(edges) and (info.get(edges[r]) or ("", ""))[1] == "ring" and info[edges[r]][0] == cur[0]:
+            ring_delay += delays[r]  # time lost on the ring belongs to the junction
+            r += 1
+        if r >= len(edges):
             continue
-        d = 0.0
+        nxt = info.get(edges[r])
+        if nxt is None or nxt[1] != "out" or nxt[0] != cur[0] or edges[r] != f"{nxt[0]}_out_{nxt[2]}":
+            continue
+        d = ring_delay
         j = i
         while j >= 0 and info.get(edges[j]) == cur:
             d += delays[j]
@@ -1825,7 +2056,7 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
               "--lefthand", "true", "--no-warnings", "true"]
         if any(nj.sc.control.type == "signal" for nj in plan.njs.values()):
             nc += ["--tllogic-files", files["tll"].name]
-        if not has_u:
+        if not has_u or any(_ring_for(nj.sc) is not None for nj in plan.njs.values()):
             nc += ["--no-turnarounds", "true"]
         _run(nc, NETCONVERT_TIMEOUT_S, d)
         _remap_tl_states(files["net"], _tl_orders(
@@ -1853,8 +2084,9 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
     for jid, nj in plan.njs.items():
         jw = list(nj.warnings)
         ctl = nj.sc.control
-        if ctl.type == "roundabout":
-            jw.append("roundabout approximated by a priority node in SUMO (no circulating ring)")
+        ring = _ring_for(nj.sc)
+        if ctl.type == "roundabout" and ring is None:
+            jw.append("roundabout with fewer than two roads (or no room for a ring) simulated as a priority node")
         elif ctl.type == "uncontrolled":
             jw.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
         jw.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
@@ -1866,6 +2098,8 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
         res = _assemble(nj.sc, nj.keep, trips.get(jid, {}), sim_seconds, jw, (cls[0], cls[1], cls[2], cls[3]))
         own = {k[len(jid) + 1:]: v for k, v in stopped.items() if k.startswith(f"{jid}_")}
         res.notes = _sumo_notes(nj.lay, own, sim_seconds)
+        if ring is not None:
+            res.notes.append(_ring_note(ring))
         results[jid] = res
 
     scale = 3600.0 / sim_seconds

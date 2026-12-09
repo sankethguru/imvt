@@ -639,10 +639,26 @@ function leftFilletPath(ai, aj, E, X, oe, oxx, kr) {
   return { path: j.path, stopS: j.marks[0], exitS: j.marks[1], turnR: r };
 }
 
+/** v0.13: the radius of every ring lane, outermost first: r_k = rOuter - (k + 0.5) * laneW with laneW = (rOuter - rInner) / lanes. */
+export function ringLaneRadii(rOuter, rInner, lanes) {
+  const n = Math.max(1, lanes | 0), w = (rOuter - rInner) / n;
+  return Array.from({ length: n }, (_, k) => rOuter - (k + 0.5) * w);
+}
+export const RING_LAP_LEAD = 45;   // m of ring before the exit from which a vehicle may go round once more
+
+/** v0.13 textbook ring lane for a vehicle entering from entry lane `entryLane` (0 = kerbside) of an arm with `nEntry` lanes: a left turn (first exit)
+ *  stays on the outermost ring lane; otherwise the kerbside entry lane feeds the outer ring lanes and the lane next to the median the inner ones.
+ *  A single entry lane: through traffic takes the middle ring lane, right turns and U-turns the innermost. */
+export function textbookRingLane(turn, entryLane, nEntry, nRing) {
+  if (nRing <= 1 || turn === "left") return 0;
+  const f = nEntry > 1 ? Math.max(0, Math.min(1, entryLane / (nEntry - 1))) : turn === "through" ? 0.5 : 1;
+  return Math.max(0, Math.min(nRing - 1, Math.round(f * (nRing - 1))));
+}
+
 /** v0.12: entry and exit through the kerb curves. The entry arc is concentric with the +p kerb curve (radius = curve radius + the lane's distance from
  *  the kerb), leaves the lane line no later than the stop line and meets the ring's centre-line tangentially (the two circles touch from outside);
  *  the exit arc is the same on the -p side. */
-function roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc) {
+function roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc, lapLead = null) {
   const D = ai.stopDist, Dj = aj.stopDist;
   const oe = entryOffset(ai, laneIdx), exo = -exitOffset(aj, exitIdx);
   if (!(rc - oe > 1) || !(rc - exo > 1)) return null;
@@ -664,13 +680,19 @@ function roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc) {
   const ring = [];
   const steps = Math.max(2, Math.ceil((delta * rc) / 0.8));
   for (let i = 0; i <= steps; i++) { const phi = phiIn + (delta * i) / steps; ring.push([rc * Math.sin(phi), rc * Math.cos(phi)]); }
+  if (lapLead != null) {   // v0.13 "go round once more": the ring from `lapLead` rad before the exit, one full lap, then the exit curve
+    const lap = [], ph0 = phiOut - lapLead, dl = lapLead + TWO_PI, ns = Math.max(2, Math.ceil((dl * rc) / 0.8));
+    for (let i = 0; i <= ns; i++) { const phi = ph0 + (dl * i) / ns; lap.push([rc * Math.sin(phi), rc * Math.cos(phi)]); }
+    const jl = joinPieces([lap, [...arcOut, T2, X], armLine(aj, Dj, Dj + aj.len, exitOffset(aj, exitIdx))]);
+    return { path: jl.path, stopS: 0, exitS: jl.marks[1], phiIn: ph0, delta: dl, sCin: 0, sCout: jl.marks[0], turnR: Math.min(rIn, rOut), turnRIn: rIn, turnROut: rOut };
+  }
   const j = joinPieces([armLine(ai, D, D + ai.len, oe).reverse(), [E, T1, ...arcIn], ring, [...arcOut, T2, X], armLine(aj, Dj, Dj + aj.len, exitOffset(aj, exitIdx))]);
-  return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1], turnR: Math.min(rIn, rOut) };
+  return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1], sCout: j.marks[2], turnR: Math.min(rIn, rOut), turnRIn: rIn, turnROut: rOut };
 }
 
-function roundaboutPath(ai, aj, laneIdx, exitIdx, rc) {
-  const f = ai.fillets && ai.fillets.plus && aj.fillets && aj.fillets.minus ? roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc) : null;
-  if (f) return f;
+function roundaboutPath(ai, aj, laneIdx, exitIdx, rc, lapLead = null) {
+  const f = ai.fillets && ai.fillets.plus && aj.fillets && aj.fillets.minus ? roundaboutCurvedPath(ai, aj, laneIdx, exitIdx, rc, lapLead) : null;
+  if (f || lapLead != null) return f;
   const D = ai.stopDist;
   const oe = entryOffset(ai, laneIdx);
   const ox = -exitOffset(aj, exitIdx);
@@ -698,7 +720,7 @@ function roundaboutPath(ai, aj, laneIdx, exitIdx, rc) {
   const k2 = Math.max(4, dist(cOut, X) * 0.45);
   const exitCurve = bezier3(cOut, add(cOut, mul(tOut, k2)), sub(X, mul(aj.u, k2)), X);
   const j = joinPieces([armLine(ai, D, D + ai.len, oe).reverse(), entryCurve, arc, exitCurve, armLine(aj, aj.stopDist, aj.stopDist + aj.len, exitOffset(aj, exitIdx))]);
-  return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1] };
+  return { path: j.path, stopS: j.marks[0], exitS: j.marks[3], phiIn, delta, sCin: j.marks[1], sCout: j.marks[2] };
 }
 
 /* ---------- conflicts ---------- */
@@ -777,19 +799,25 @@ function computeConflicts(moves) {
   return out;
 }
 
-function roundaboutConflicts(moves, rc) {
+function roundaboutConflicts(moves) {
+  // v0.13: an entering movement (target ring lane kA) gives way only to circulating traffic in ring lanes 0..kA that passes its entry point
+  // (a movement may circulate in any of its lane variants)
   const out = [];
   const live = moves.filter((m) => m.allowed && !m.gradeSeparated && m.rb);
   for (const A of live) {
     for (const B of live) {
       if (A === B || A.from === B.from) continue;
-      // does B circulate past A's entry point?
-      const rel = mod(A.rb.phiIn - B.rb.phiIn, TWO_PI);
-      if (rel < 0.03 || rel > B.rb.delta - 0.03) continue;
-      const sB = B.rb.sCin + rel * rc;
-      const sA = A.rb.sCin;
-      const pt = pointAt(A.path, sA);
-      out.push({ a: A.key, b: B.key, sA, sB, x: pt.x, y: pt.y, kind: "yield" });
+      const variants = B.ring ? B.ring.lanes.filter((L) => L.lane <= A.rb.lane) : B.rb.lane <= A.rb.lane ? [{ phiIn: B.rb.phiIn, delta: B.rb.delta, sCin: B.rb.sCin, r: B.rb.r }] : [];
+      for (const L of variants) {
+        // does B circulate past A's entry point?
+        const rel = mod(A.rb.phiIn - L.phiIn, TWO_PI);
+        if (rel < 0.03 || rel > L.delta - 0.03) continue;
+        const sB = L.sCin + rel * L.r;
+        const sA = A.rb.sCin;
+        const pt = pointAt(A.path, sA);
+        out.push({ a: A.key, b: B.key, sA, sB, x: pt.x, y: pt.y, kind: "yield" });
+        break;
+      }
     }
   }
   return out;
@@ -879,7 +907,8 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
   }
 
   const rInner = roundabout ? Math.max(2, rOuter - (control.circulating_lanes || 1) * 3.5) : 0;
-  const rc = (rInner + rOuter) / 2;
+  const ringLanes = roundabout ? Math.max(1, Math.round(control.circulating_lanes || 1)) : 0;
+  const ringR = roundabout ? ringLaneRadii(rOuter, rInner, ringLanes) : [];   // v0.13: every ring lane has its own radius (0 = outermost)
   const movements = [];
   for (const [id, list] of byArm) {
     const ai = armById.get(id);
@@ -906,8 +935,16 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
         const exitLane = Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
         let built;
         // v0.11: a grade-separated (flyover / underpass) movement at a roundabout bypasses the ring: it takes the plain crossing path over/under it
-        if (roundabout && !gradeSeparated) built = roundaboutPath(ai, aj, entryLane, exitLane, rc);
-        else {
+        let ringVariants = null;
+        if (roundabout && !gradeSeparated) {
+          ringVariants = ringR.map((r, k) => {
+            const b = roundaboutPath(ai, aj, entryLane, exitLane, r);
+            if (!b) return null;
+            const lap = roundaboutPath(ai, aj, entryLane, exitLane, r, Math.min(1.5, RING_LAP_LEAD / r));   // every lane has a lap variant (used by the inner lanes, and by a lapping vehicle moving outward)
+            return { lane: k, r, ...b, length: pathLength(b.path), lap: lap ? { ...lap, length: pathLength(lap.path) } : null };
+          });
+          built = ringVariants[textbookRingLane(m.turn, entryLane, ai.nEntry, ringR.length)] || ringVariants.find(Boolean);
+        } else {
         // a flyover rides over the median zone: its path runs down the inner (median-side) lanes, the outer lanes stay at grade beside the deck
         const fly = gradeSeparated && gradeSep === "flyover" && ai.oneWay === "both";
         const nT = fly ? Math.max(1, Math.ceil(ai.nEntry / 2)) : 0;
@@ -918,8 +955,9 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
       }
         paths.push({
           to, share, exitLane, path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
-          rb: roundabout && built.phiIn != null ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin } : null,
+          rb: roundabout && built.phiIn != null ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin, r: built.r ?? ringR[0], lane: built.lane ?? 0 } : null,
           turnR: built.turnR ?? null,
+          ring: ringVariants ? { lanes: ringVariants.filter(Boolean), primary: built.lane } : null,
         });
         if (isFree && allowed && paths.length === 1) ai.freeLeft = { lane: lanes.length ? lanes[0] : 0 };
       }
@@ -943,10 +981,10 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
   const pathMoves = [];
   for (const mv of movements) {
     for (const q of mv.paths) {
-      pathMoves.push({ key: `${mv.key}>${q.to}`, mv: mv.key, from: mv.from, to: q.to, allowed: mv.allowed, gradeSeparated: mv.gradeSeparated, exitLane: q.exitLane, path: q.path, stopS: q.stopS, exitS: q.exitS, rb: q.rb });
+      pathMoves.push({ key: `${mv.key}>${q.to}`, mv: mv.key, from: mv.from, to: q.to, allowed: mv.allowed, gradeSeparated: mv.gradeSeparated, exitLane: q.exitLane, path: q.path, stopS: q.stopS, exitS: q.exitS, rb: q.rb, ring: q.ring });
     }
   }
-  const conflicts = (roundabout ? roundaboutConflicts(pathMoves, rc) : computeConflicts(pathMoves))
+  const conflicts = (roundabout ? roundaboutConflicts(pathMoves) : computeConflicts(pathMoves))
     .map((c) => ({ ...c, pa: c.a, pb: c.b, a: pathMoves.find((p) => p.key === c.a).mv, b: pathMoves.find((p) => p.key === c.b).mv }));
   for (const mv of movements) { delete mv.rb; for (const q of mv.paths) delete q.rb; }
 
@@ -974,7 +1012,7 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
     movements,
     conflicts,
     junction: { polygon, corners },
-    roundabout: roundabout ? { cx: 0, cy: 0, rInner, rOuter } : null,
+    roundabout: roundabout ? { cx: 0, cy: 0, rInner, rOuter, lanes: ringLanes, laneW: (rOuter - rInner) / ringLanes, radii: ringR } : null,
     bounds: { minX, minY, maxX, maxY },
   };
 }

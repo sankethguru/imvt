@@ -86,7 +86,18 @@ MERGE_V_SCALE = 1800.0
 # HCM 6 (2016) ch.22 roundabout entry capacity, PCU/h: c = A exp(-B v_c).
 RB_ONE_LANE = (1380.0, 1.02e-3)
 RB_TWO_LANE = ((1420.0, 0.85e-3), (1350.0, 0.92e-3))
-RB_MAX_ENTRY_LANES = 2
+RB_MAX_ENTRY_LANES = 4  # v0.13: 3-4 entry lanes (was 2); 1-2 lane results are unchanged
+# v0.13 multilane extension (see docs/methodology.md "Multilane roundabouts"). Entry lanes 3 and 4 follow the HCM 6
+# two-lane *left-lane* curve times a lane-utilisation factor (inner lanes of a wide entry are used less evenly).
+RB_EXTRA_LANE_UTIL = (0.90, 0.80)  # third lane, fourth lane
+# With 3-4 circulating lanes the HCM 2-lane curves (v_c = total of two lanes) see the circulating flow spread over
+# the lanes: effective v_c = v_c x min(1, 2 / n_c x RB_CIRC_IMBALANCE); the factor > 1 keeps the heavier lane in view.
+RB_CIRC_IMBALANCE = 1.15
+# Larger inscribed diameter: a mild capacity credit, only for the multilane extension (3+ entry or circulating
+# lanes): +RB_DIAMETER_CREDIT_MAX x (D - D_REF) / (D_FULL - D_REF), clamped to [0, RB_DIAMETER_CREDIT_MAX].
+RB_DIAMETER_REF_M = 50.0
+RB_DIAMETER_FULL_M = 110.0
+RB_DIAMETER_CREDIT_MAX = 0.08
 # Crude uncontrolled model: per-lane capacity 1200 exp(-1.1e-3 v_c), v_c = 0.5 x other approaches.
 UNC_BASE = 1200.0
 UNC_B = 1.1e-3
@@ -129,6 +140,73 @@ def _los(delay: float, x: float, table: tuple[float, ...]) -> str:
         if delay <= limit:
             return letter
     return "F"
+
+
+def roundabout_entry_capacity(
+    entry_lanes: int, circ_lanes: int, v_c_pcu: float, diameter_m: float = 40.0
+) -> tuple[float, int]:
+    """Entry capacity (PCU/h) of one roundabout entry and the number of entry lanes used.
+
+    ``v_c_pcu`` is the total circulating flow in front of the entry. The lanes used are
+    ``min(entry_lanes, circ_lanes, RB_MAX_ENTRY_LANES)``. One and two lanes with at most two circulating lanes give
+    the HCM 6 figures exactly (and no diameter credit). See docs/methodology.md.
+    """
+    n = min(entry_lanes, circ_lanes, RB_MAX_ENTRY_LANES)
+    if n <= 0:
+        return 0.0, 0
+    multilane = n >= 3 or circ_lanes >= 3
+    v_eff = v_c_pcu * min(1.0, 2.0 / circ_lanes * RB_CIRC_IMBALANCE) if circ_lanes >= 3 else v_c_pcu
+    if n == 1:
+        cap = RB_ONE_LANE[0] * math.exp(-RB_ONE_LANE[1] * v_eff)
+    else:
+        cap = sum(a * math.exp(-b * v_eff) for a, b in RB_TWO_LANE)
+        a3, b3 = RB_TWO_LANE[1]
+        for util in RB_EXTRA_LANE_UTIL[: n - 2]:
+            cap += util * a3 * math.exp(-b3 * v_eff)
+    if multilane:
+        frac = (diameter_m - RB_DIAMETER_REF_M) / (RB_DIAMETER_FULL_M - RB_DIAMETER_REF_M)
+        cap *= 1.0 + RB_DIAMETER_CREDIT_MAX * max(0.0, min(1.0, frac))
+    return cap, n
+
+
+_TURN_WORDS = {
+    "left": "turning left",
+    "right": "turning right",
+    "through": "going straight on",
+    "u_turn": "making a U-turn",
+}
+_NEAR_GAP_DEG = 120.0  # a road with no outgoing lanes this close to the turn's direction is blamed
+
+
+def dropped_demand_reason(scenario: Scenario, from_id: str, turn: str) -> str:
+    """Why a movement has no destination: the nearest road in the turn's direction has no outgoing lanes, or no road
+    leaves that way."""
+    origin = next(a for a in scenario.approaches if a.id == from_id)
+    if turn == "u_turn":
+        return f"road {from_id} has no outgoing lanes"
+    target = (origin.bearing_deg + geometry._TURN_OFFSET[turn]) % 360.0  # type: ignore[index]
+    shut = [
+        (geometry.angular_difference(a.bearing_deg, target), a.id)
+        for a in scenario.approaches
+        if a.id != from_id and a.exit_lanes == 0
+    ]
+    if shut:
+        gap, rid = min(shut)
+        if gap <= _NEAR_GAP_DEG:
+            return f"road {rid} has no outgoing lanes"
+    return "no road leaves in that direction"
+
+
+def dropped_demand_message(scenario: Scenario, from_id: str, turn: str, vph: float, *, approx: bool = False) -> str:
+    """The user-facing warning for ``vph`` veh/h that a movement cannot place anywhere."""
+    reason = dropped_demand_reason(scenario, from_id, turn)
+    fix = (
+        f"Give {reason.split(' has no')[0]} outgoing lanes or set that turn to 0."
+        if reason.startswith("road ") and " has no outgoing lanes" in reason
+        else "Add a road in that direction or set that turn to 0."
+    )
+    n = f"{'about ' if approx else ''}{vph:.0f}"
+    return f"{n} veh/h {_TURN_WORDS.get(turn, turn)} from road {from_id} have nowhere to go — {reason}. {fix}"
 
 
 def _unsig_delay(x: float, c: float, t_h: float) -> float:
@@ -191,7 +269,8 @@ def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
                 continue
         dest = dests[0][0] if dests else None
         if dest is None:
-            warnings.append(f"movement {m.from_approach}:{m.turn} has no destination arm; skipped")
+            if m.volume_vph > 0:
+                warnings.append(dropped_demand_message(scenario, m.from_approach, m.turn, m.volume_vph))
             continue
         a = appr[m.from_approach]
         if geometry.is_grade_separated(scenario, m):
@@ -886,13 +965,7 @@ def evaluate(
                 if geometry.passes_in_front_of(scenario, o.from_id, to_id, e)
             )
             at_grade_lanes = _rotary_at_grade_lanes(mv.approach, movs)
-            n = min(at_grade_lanes, circ_lanes, RB_MAX_ENTRY_LANES)
-            if n <= 0:
-                cap = 0.0
-            elif n == 1:
-                cap = RB_ONE_LANE[0] * math.exp(-RB_ONE_LANE[1] * v_c)
-            else:
-                cap = sum(a * math.exp(-b * v_c) for a, b in RB_TWO_LANE)
+            cap, n = roundabout_entry_capacity(at_grade_lanes, circ_lanes, v_c, ctl.inscribed_diameter_m)
             cap *= mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=n, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)

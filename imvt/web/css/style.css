@@ -895,3 +895,11 @@ button.sp-cell { cursor: pointer; }
 .map-wrap:has(.net-place-pop) .toast[data-key="nettool"] { display: none; }   /* the popup has its own Cancel; the toast must not cover its title */
 .ws-maps:not([data-split="0"]) .leaflet-control-attribution { margin-bottom: 64px; }   /* split view: the half-width simbar would sit on the attribution */
 .map-wrap:has(.leaflet-popup) .ime-hint { display: none; }   /* an open popup replaces the road hint */
+
+/* v0.13 warnings */
+.jchip-warn { flex: none; align-self: center; min-width: 20px; height: 20px; margin: 0 4px 0 -6px; padding: 0 5px; border: 0; border-radius: 999px; background: var(--warn-bg); color: var(--warn); box-shadow: inset 0 0 0 2px var(--amber); font: 800 12px/20px system-ui, sans-serif; text-align: center; cursor: pointer; }
+.jchip-warn.static { cursor: default; margin: 0 0 0 4px; }
+.rj-wrap { display: inline-flex; align-items: center; }
+.dropped-note { background: var(--warn-bg); color: var(--warn); border-left: 4px solid var(--amber); border-radius: 6px; padding: .45rem .75rem; margin: .5rem 0; font-size: .9rem; }
+.dropped-note ul { margin: .25rem 0 0; padding-left: 1.1rem; }
+.dropped-note li { margin: .15rem 0; }

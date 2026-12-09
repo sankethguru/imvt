@@ -606,6 +606,60 @@ function refreshNetworkChrome() {
   refreshControlExtra();
 }
 
+/* ---------- v0.13 warnings: demand that has nowhere to go ---------- */
+const DROPPED_MARK = "have nowhere to go";
+/** Dropped-demand warnings of one result, by junction id ("J2: ..." in network results; a single junction's own id otherwise). */
+function droppedByJunction(res, single, soleId) {
+  const out = {};
+  for (const w of (res && res.warnings) || []) {
+    if (!w.includes(DROPPED_MARK)) continue;
+    const m = /^(J\d+): (.*)$/s.exec(w);
+    const id = m ? m[1] : soleId;
+    (out[id] = out[id] || []).push(m ? m[2] : w);
+  }
+  return out;
+}
+/** { jid: [{ option: "A"|"B"|"", text }] } for the current results (empty when none or none dropped). */
+function droppedDemand() {
+  const cmp = state.comparison, c = state.compared;
+  if (!cmp || !c) return {};
+  const net = cmp.network;
+  const out = {};
+  [["A", cmp.baseline, c.baseline], ["B", cmp.proposed, c.proposed]].forEach(([opt, res, n]) => {
+    if (!res || !n) return;
+    const per = droppedByJunction(res, !net, n.junctions[0].id);
+    for (const [id, list] of Object.entries(per)) for (const text of list) (out[id] = out[id] || []).push({ option: cmp.proposed ? opt : "", text });
+  });
+  return out;
+}
+/** The amber "!" on a junction chip: warnings of the design being edited (the chip row shows that design). */
+function chipWarnBadge(jid) {
+  const mine = (droppedDemand()[jid] || []).filter((w) => !w.option || w.option === (netKey() === "proposed" ? "B" : "A"));
+  if (!mine.length) return null;
+  const label = `${jid}: ${mine.length} warning${mine.length === 1 ? "" : "s"}, demand has nowhere to go. Open the results for details.`;
+  return h("button", { type: "button", className: "jchip-warn", "data-warn-jid": jid, "aria-label": label, title: mine[0].text, text: "!",
+    onclick: (e) => { e.stopPropagation(); if (state.comparison && state.comparison.network) { resultJ = jid; renderResults(resultTab); } $("results").scrollIntoView({ behavior: "auto", block: "start" }); } });
+}
+/** The amber note above a junction's results: one line per warning, in plain words. */
+function droppedNote(jid) {
+  const list = droppedDemand()[jid] || [];
+  if (!list.length) return null;
+  return h("div", { className: "dropped-note", role: "note", "data-warn-jid": jid },
+    h("strong", { text: list.length === 1 ? "Some demand has nowhere to go" : `${list.length} movements have demand with nowhere to go` }),
+    h("ul", {}, list.map((w) => h("li", { text: (w.option ? `Option ${w.option}: ` : "") + w.text }))));
+}
+/** Toast once per import (or fresh start) the first time the results show dropped demand. */
+function announceDroppedDemand() {
+  if (state.warnToasted) return;
+  const d = droppedDemand();
+  const per = { A: new Set(), B: new Set(), "": new Set() };
+  for (const [id, list] of Object.entries(d)) for (const w of list) per[w.option].add(id);
+  const parts = ["A", "B", ""].filter((k) => per[k].size).map((k) => `${k ? `Option ${k}: ` : ""}${[...per[k]].join(", ")}`);
+  if (!parts.length) return;
+  state.warnToasted = true;
+  toast(`Demand with nowhere to go \u2014 ${parts.join(" \u00b7 ")}. See the amber note under the results.`, { kind: "info", key: "dropped" });
+}
+
 /* ---------- junction picker ---------- */
 let chipMenu = null;
 function closeChipMenu() { if (chipMenu) { chipMenu.remove(); chipMenu = null; } }
@@ -622,6 +676,7 @@ function renderPicker() {
     const on = act && act.id === j.id;
     return h("div", { className: `jchip${on ? " on" : ""}` },
       h("button", { type: "button", role: "tab", className: "jchip-main", "data-jid": j.id, "aria-selected": on ? "true" : "false", title: junctionLabel(j) + (on ? " (editing)" : ""), text: j.id, onclick: () => setActiveJunction(j.id) }),
+      chipWarnBadge(j.id),
       multi ? h("button", { type: "button", className: "jchip-menu", "aria-label": `${j.id} menu`, "aria-haspopup": "menu", title: `${j.id} menu`, text: "⋯", onclick: (e) => { e.stopPropagation(); openChipMenu(j.id, e.currentTarget); } }) : null);
   });
   const mode = ws.tools ? ws.tools.getMode() : null;
@@ -2018,6 +2073,7 @@ async function onCompare() {
     resultJ = defaultResultJunction();
     renderResults();
     toast("Comparison complete.", { kind: "ok", key: "status" });
+    announceDroppedDemand();
     $("results").scrollIntoView({ behavior: "auto", block: "start" });
   });
   updateButtons();
@@ -2042,6 +2098,7 @@ async function onEvaluate() {
     resultJ = defaultResultJunction();
     renderResults();
     toast("Numbers ready.", { kind: "ok", key: "status" });
+    announceDroppedDemand();
     $("results").scrollIntoView({ behavior: "auto", block: "start" });
   });
   updateButtons();
@@ -2082,8 +2139,9 @@ function renderResults(keepTab = null) {
   const box = $("results");
   const cmp = state.comparison;
   box.replaceChildren();
-  if (!cmp) { box.hidden = true; return; }
+  if (!cmp) { box.hidden = true; renderPicker(); return; }
   box.hidden = false;
+  renderPicker();  // v0.13: the chips carry the dropped-demand badge
   const b = cmp.baseline, p = cmp.proposed;
   const netRes = !!cmp.network;
   if (netRes && !(state.compared && state.compared.baseline.junctions.some((j) => j.id === resultJ))) resultJ = defaultResultJunction();
@@ -2119,6 +2177,8 @@ function renderResults(keepTab = null) {
   const summary = h("div", { className: "rpanel", role: "tabpanel", id: "rpanel-summary", "aria-labelledby": "rtab-summary" });
   const where = netRes ? ` at ${resultJ}` : "";
   if (netRes) box.append(resultJunctionPicker());
+  const dropNote = droppedNote(netRes ? resultJ : (state.compared ? state.compared.baseline.junctions[0].id : "J1"));
+  if (dropNote) summary.append(dropNote);
   if (bj) {
     summary.append(h("h3", { text: `Average delay per approach${where} (s)` }), delayChart(bj, pj));
     summary.append(h("h3", { text: `Per-movement results${where}` }), movementTable(bj, pj));
@@ -2176,8 +2236,10 @@ function resultJunctionPicker() {
   const ids = state.compared.baseline.junctions.map((j) => j.id);
   return h("div", { className: "rj-picker", role: "group", "aria-label": "Junction shown in Summary, Flow diagram and Junction" },
     h("span", { className: "rj-lbl", text: "Junction" }),
-    ...ids.map((id) => h("button", { type: "button", className: `jchip-main rj${id === resultJ ? " on" : ""}`, "data-rj": id, "aria-pressed": id === resultJ ? "true" : "false", text: id,
-      onclick: () => { resultJ = id; renderResults(resultTab); } })));
+    ...ids.map((id) => h("span", { className: "rj-wrap" },
+      h("button", { type: "button", className: `jchip-main rj${id === resultJ ? " on" : ""}`, "data-rj": id, "aria-pressed": id === resultJ ? "true" : "false", text: id,
+        onclick: () => { resultJ = id; renderResults(resultTab); } }),
+      (droppedDemand()[id] || []).length ? h("span", { className: "jchip-warn static", role: "img", "aria-label": `${id} has demand with nowhere to go`, text: "!" }) : null)));
 }
 async function buildLinksPanel(panel) {
   const cmp = state.comparison, b = cmp.baseline, p = cmp.proposed;
@@ -2351,7 +2413,7 @@ async function onImportFile(ev) {
 async function installNetworks(obj, { confirm = true, dialog = {}, toastText = null, play = false } = {}) {
   const run = () => {
     state.networks = { baseline: obj.baseline, proposed: obj.proposed };
-    state.comparison = null; state.stale = false; state.compared = null;
+    state.comparison = null; state.stale = false; state.compared = null; state.warnToasted = false;
     state.compare = !!obj.proposed; state.split = false;  // both designs in the file: open in compare mode
     $("numbers").classList.remove("is-stale");
     state.active = "baseline";

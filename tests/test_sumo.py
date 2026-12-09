@@ -213,7 +213,11 @@ def test_uncontrolled_and_roundabout_nodes(tmp_path):
     assert root(f["tll"]).find("tlLogic") is None
     assert all(c.get("tl") is None for c in root(f["con"]).findall("connection"))
     f = sumo.build_files(make("roundabout"), tmp_path / "r")
-    assert root(f["nod"]).find("node[@id='C']").get("type") == "priority"
+    # v0.13: a real ring (no centre node): one ring node per road and a <roundabout> element
+    assert root(f["nod"]).find("node[@id='C']") is None
+    ring_nodes = {n.get("id") for n in root(f["nod"]).findall("node") if n.get("id", "").startswith("R_")}
+    assert ring_nodes == {"R_N", "R_E", "R_S", "R_W"}
+    assert root(f["edg"]).find("roundabout") is not None
 
 
 def test_sumocfg_has_seed_and_resolution(tmp_path):
