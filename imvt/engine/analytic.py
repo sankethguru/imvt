@@ -9,7 +9,7 @@ import math
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from imvt.engine import geometry, signal_conflicts
+from imvt.engine import geometry, lane_changes, signal_conflicts
 from imvt.models import (
     DEFAULT_PCU_FACTORS,
     DEFAULT_VEHICLE_MIX,
@@ -137,6 +137,7 @@ class _Mov:
     pf: float = 1.0  # HCM progression factor applied to the uniform delay (coordinated through movements)
     bus_c: float | None = None  # compliance of this approach's bus lane (None = no active bus lane)
     bus_pcu: float = 0.0  # PCU/h of buses; with an active bus lane ``v_pcu`` is the non-bus flow only
+    lc_ratio: float = 1.0  # v0.11 lane changes: share of the demand that a narrower section upstream lets through
 
 
 def _build(scenario: Scenario) -> tuple[list[_Mov], list[str]]:
@@ -202,6 +203,7 @@ def bus_stretch(a: Approach) -> tuple[float, float]:
     bl = a.bus_lane
     assert bl is not None
     far = a.length_m if bl.start_m is None else min(bl.start_m, a.length_m)
+    far = min(far, lane_changes.bus_lane_limit_m(a))  # v0.11: the bus lane only exists where two or more lanes do
     return far, min(bl.end_m, far)
 
 
@@ -759,12 +761,14 @@ def evaluate(
     *,
     progression: Collection[tuple[str, str]] | None = None,
     cap_scale: dict[tuple[str, str], float] | None = None,
+    inflow_cap: dict[str, float] | None = None,
 ) -> Results:
     """Evaluate one junction.
 
     The keyword arguments are used by the network layer (``imvt/network.py``); leave them out for a single junction.
     ``progression``: (from_approach, turn) movements whose arrivals are platooned by an upstream signal (arrival
     type 4, signal control only). ``cap_scale``: (from_approach, turn) -> factor on that movement's capacity.
+    ``inflow_cap``: approach id -> PCU/h that the link feeding that approach can carry (narrower than the approach).
     """
     ctl = scenario.control
     t_h = scenario.analysis_period_h
@@ -772,6 +776,7 @@ def evaluate(
     notes = ban_notes(scenario) + _apply_objects(scenario, movs, warnings)
     for mv in movs:
         mv.cap_scale = max(0.0, (cap_scale or {}).get((mv.from_id, mv.turn), 1.0))
+    notes += _apply_lane_changes(scenario, movs, inflow_cap)
     totals = _approach_totals(movs)
     table = LOS_SIGNAL if ctl.type == "signal" else LOS_UNSIG
     timing: SignalTiming | None = None
@@ -830,6 +835,10 @@ def evaluate(
             mv.delay = d1 + d2
     elif ctl.type == "roundabout":
         circ_lanes = ctl.circulating_lanes
+        # v0.11 rotary flyover: a grade-separated movement bypasses the ring. It is not in `main`, so it is left out of
+        # the entry flow and of every other entry's circulating flow (v_c below sums `main` only); a flyover road's
+        # deck takes the inner half of its lanes.
+        notes += _rotary_flyover_notes(scenario, movs)
         for mv in main:
             e = mv.from_id
             v_c = sum(
@@ -839,7 +848,8 @@ def evaluate(
                 for to_id, share in o.dests
                 if geometry.passes_in_front_of(scenario, o.from_id, to_id, e)
             )
-            n = min(mv.approach.lanes, circ_lanes, RB_MAX_ENTRY_LANES)
+            at_grade_lanes = _rotary_at_grade_lanes(mv.approach, movs)
+            n = min(at_grade_lanes, circ_lanes, RB_MAX_ENTRY_LANES)
             if n <= 0:
                 cap = 0.0
             elif n == 1:
@@ -907,8 +917,8 @@ def evaluate(
                 to_approach=mv.to_id,
                 split=_split_report(mv),
                 volume_vph=mv.v_veh,
-                volume_pcu=mv.v_pcu + mv.bus_pcu,
-                capacity_pcu=_finite(mv.c, 1e9),
+                volume_pcu=(mv.v_pcu + mv.bus_pcu) / mv.lc_ratio if mv.lc_ratio < 1.0 else mv.v_pcu + mv.bus_pcu,
+                capacity_pcu=_finite(min(mv.c, mv.v_pcu + mv.bus_pcu) if mv.lc_ratio < 1.0 else mv.c, 1e9),
                 v_c=vc,
                 delay_s=mv.delay,
                 queue_m=mv.queue,
@@ -950,7 +960,7 @@ def evaluate(
     thr = 0.0
     for m in movs:
         if m.v_pcu > 0:
-            thr += m.v_veh * min(1.0, m.c / m.v_pcu)
+            thr += m.v_veh * m.lc_ratio * min(1.0, m.c / m.v_pcu)
     worst = max((m.x for m in movs), default=0.0)
     return Results(
         scenario_name=scenario.name,
@@ -975,6 +985,27 @@ def _split_report(mv: _Mov) -> dict[str, float] | None:
     return {t: s for t, s in mv.dests} if len(mv.dests) > 1 else None
 
 
+# --- v0.11 roundabout: rotary flyover (grade_sep set by hand on a roundabout road) ---
+def _rotary_at_grade_lanes(a: Approach, movs: list[_Mov]) -> int:
+    """Entry lanes left at grade: a flyover road's deck carries ceil(lanes / 2) of them (as on the map, in the sim)."""
+    if a.grade_sep == "flyover" and a.exit_lanes > 0 and any(m.from_id == a.id and m.kind == "gs" for m in movs):
+        return max(1, a.lanes - math.ceil(a.lanes / 2))
+    return a.lanes
+
+
+def _rotary_flyover_notes(scenario: Scenario, movs: list[_Mov]) -> list[str]:
+    out: list[str] = []
+    for mv in movs:
+        if mv.kind != "gs":
+            continue
+        kind = "underpass" if mv.approach.grade_sep == "underpass" else "flyover"
+        out.append(
+            f"Rotary {kind}: {mv.from_id}:{mv.turn} ({mv.v_veh:.0f} veh/h) bypasses the ring and is left out of "
+            "the entry and circulating flows"
+        )
+    return out
+
+
 def _finish_unsignalized(main: list[_Mov], totals: dict[str, float], t_h: float) -> None:
     """Shared tail for roundabout / uncontrolled: split approach capacity ∝ volume, compute delay."""
     counts: dict[str, int] = {}
@@ -993,3 +1024,87 @@ def _finish_unsignalized(main: list[_Mov], totals: dict[str, float], t_h: float)
             continue
         mv.x = total / cap
         mv.delay = _unsig_delay(mv.x, cap, t_h)
+
+
+# --- v0.11 lane changes --------------------------------------------------------------------------------------------
+def _overflow_delay_s(x: float, cap_pcu_h: float, t_h: float) -> float:
+    """HCM-style overflow delay of a section (s/veh) when ``x`` = demand / capacity; used for a lane drop upstream."""
+    if cap_pcu_h <= 0:
+        return DELAY_CAP_S
+    return 900.0 * t_h * ((x - 1) + math.sqrt((x - 1) ** 2 + 8 * K_INCR * I_UPSTREAM * x / (cap_pcu_h * t_h)))
+
+
+def _lc_label(a: Approach) -> str:
+    return a.name if a.name else f"Road {a.id}"
+
+
+def _apply_lane_changes(scenario: Scenario, movs: list[_Mov], inflow_cap: dict[str, float] | None) -> list[str]:
+    """Lane changes along a road: the flow that arrives at the junction is capped by the narrowest section upstream
+    (lanes x 1800 PCU/h x lane-width factor). What the section cannot carry queues upstream: it adds overflow delay and
+    the junction sees only the capped flow. A narrower section on the outgoing side limits the movements that discharge
+    into it. Only sections narrower than the road is at the junction count (a wider stretch is no bottleneck)."""
+    notes: list[str] = []
+    t_h = scenario.analysis_period_h
+
+    def pretty(x: float) -> str:
+        return f"{round(x / 50.0) * 50:,.0f}"
+
+    # incoming side
+    for a in scenario.approaches:
+        if a.exit_only:
+            continue
+        ms = [m for m in movs if m.from_id == a.id]
+        if not ms:
+            continue
+        cap = math.inf
+        why = ""
+        nar = lane_changes.narrowest(a, "in")
+        if nar is not None and nar[0] < a.lanes:
+            cap = lane_changes.section_capacity_pcu_h(nar[0], a.lane_width_m)
+            why = f"{_lc_label(a)}: lanes drop to {nar[0]} at {nar[1]:.0f} m"
+        link_cap = (inflow_cap or {}).get(a.id)
+        if link_cap is not None and link_cap < cap:
+            cap = link_cap
+            why = f"{_lc_label(a)}: the link feeding it is narrower"
+        if not math.isfinite(cap):
+            continue
+        demand = sum(m.v_pcu + m.bus_pcu for m in ms)
+        note = f"{why} — that section carries at most ~{pretty(cap)} PCU/h"
+        if demand > cap + 1e-9:
+            r = cap / demand
+            for m in ms:
+                m.v_pcu *= r
+                m.bus_pcu *= r
+                m.lc_ratio = r
+            d = _overflow_delay_s(demand / cap, cap, t_h)
+            for m in ms:
+                m.extra_delay += d
+            note += f"; demand {pretty(demand)} PCU/h is more, the excess queues upstream (about +{d:.0f} s each)"
+        elif demand > 0:
+            d = _overflow_delay_s(demand / cap, cap, t_h)
+            for m in ms:
+                m.extra_delay += d
+        notes.append(note)
+
+    # outgoing side
+    for a in scenario.approaches:
+        if a.exit_lanes == 0:
+            continue
+        nar = lane_changes.narrowest(a, "out")
+        if nar is None or nar[0] >= a.exit_lanes:
+            continue
+        cap = lane_changes.section_capacity_pcu_h(nar[0], a.lane_width_m)
+        ms = [m for m in movs if m.to_id == a.id and m.kind != "gs"]
+        demand = sum(m.v_pcu + m.bus_pcu for m in ms)
+        plural = "lane" if nar[0] == 1 else "lanes"
+        note = (
+            f"{_lc_label(a)}: outgoing lanes drop to {nar[0]} {plural} at {nar[1]:.0f} m — "
+            f"that section carries at most ~{pretty(cap)} PCU/h"
+        )
+        if demand > cap + 1e-9:
+            r = cap / demand
+            for m in ms:
+                m.cap_scale = min(m.cap_scale, r)
+            note += f"; the {pretty(demand)} PCU/h that leaves here is more, so discharge from the junction is limited"
+        notes.append(note)
+    return notes

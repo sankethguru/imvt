@@ -20,6 +20,7 @@ const mod = (x, m) => ((x % m) + m) % m;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 import { destination, destinations, offsetOf, gradeSepOf, isOver } from "./destinations.js";
+import { attachProfiles } from "./lane-changes.js";   // v0.11 lane changes (module cycle is fine: used at call time only)
 export { destination, destinations };
 
 /** A movement bypasses the junction if it is flagged, or it is the through movement of a flyover road (same rule as the engines). */
@@ -446,7 +447,9 @@ function buildArms(scenario, roundabout) {
   for (const a of arms) {
     a.stopDist = roundabout ? rOuter + 5 : Math.min(60, a.stopDist);
     const D = a.stopDist;
-    a._ax = roundabout ? null : buildAxis(a, D);
+    // v0.11: a roundabout road keeps its bend points and length like any other road: straight from the ring's edge (bearing = direction of the
+    // first segment from the centre) to the stop line, then along its shape. Joining-point offsets are ignored (roads meet the ring radially).
+    a._ax = buildAxis(a, D);
     if (a._ax) a.len = a._ax.S[a._ax.S.length - 1] - D;
     const far = D + a.len;
     for (let i = 0; i < a.nEntry; i++) {
@@ -723,11 +726,12 @@ export function underpassParts(mv) {
 export const inTunnel = (mv, s) => !!(mv && mv.tunnel && s > mv.tunnel[0] && s < mv.tunnel[1]);
 
 /* ---------- main ---------- */
-export function buildGeometry(scenario) {
+export function buildGeometry(scenario, opts = {}) {   // opts.links = link tapers of this junction (lane-changes.js linkTapersFor)
   const control = scenario.control || { type: "signal" };
   const roundabout = control.type === "roundabout";
   const rOuter = roundabout ? Math.max(5, (control.inscribed_diameter_m || 40) / 2) : 0;
   const arms = buildArms(scenario, roundabout);
+  attachProfiles(arms, scenario, opts && opts.links);   // v0.11 lane changes: a.profile, a.kerbPlusMax / kerbMinusMax, clipped bus lane
   const armById = new Map(arms.map((a) => [a.id, a]));
 
   // lane assignment per arm
@@ -782,7 +786,8 @@ export function buildGeometry(scenario) {
         if (!aj || aj.nExit < 1) continue;
         const exitLane = Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
         let built;
-        if (roundabout) built = roundaboutPath(ai, aj, entryLane, exitLane, rc);
+        // v0.11: a grade-separated (flyover / underpass) movement at a roundabout bypasses the ring: it takes the plain crossing path over/under it
+        if (roundabout && !gradeSeparated) built = roundaboutPath(ai, aj, entryLane, exitLane, rc);
         else {
         // a flyover rides over the median zone: its path runs down the inner (median-side) lanes, the outer lanes stay at grade beside the deck
         const fly = gradeSeparated && gradeSep === "flyover" && ai.oneWay === "both";
@@ -794,7 +799,7 @@ export function buildGeometry(scenario) {
       }
         paths.push({
           to, share, exitLane, path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
-          rb: roundabout ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin } : null,
+          rb: roundabout && built.phiIn != null ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin } : null,
         });
         if (isFree && allowed && paths.length === 1) ai.freeLeft = { lane: lanes.length ? lanes[0] : 0 };
       }
@@ -830,8 +835,8 @@ export function buildGeometry(scenario) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   const grow = (pt) => { minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]); minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]); };
   for (const a of arms) {
-    grow(pointOnArm(a, a.stopDist + a.len, a.kerbPlus));
-    grow(pointOnArm(a, a.stopDist + a.len, -a.kerbMinus));
+    grow(pointOnArm(a, a.stopDist + a.len, Math.max(a.kerbPlus, a.kerbPlusMax || 0)));
+    grow(pointOnArm(a, a.stopDist + a.len, -Math.max(a.kerbMinus, a.kerbMinusMax || 0)));
     if (a._ax) for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) for (const q of armLine(a, a.stopDist, a.stopDist + a.len, sg * k)) grow(q);
   }
   for (const pt of polygon) grow(pt);
@@ -841,6 +846,7 @@ export function buildGeometry(scenario) {
     id: a.id, role: a.role, serviceOf: a.serviceOf, flyover: a.flyover, gradeSep: a.gradeSep, oneWay: a.oneWay, kerbPlus: a.kerbPlus, kerbMinus: a.kerbMinus, off: a.off, bearing: a.bearing, name: a.name, curved: !!a._ax, axis: a._ax ? a._ax.pts : null, _ax: a._ax, entry: a.entry, exit: a.exit,
     kerbOffset: a.kerbOffset, mouth: a.mouth, freeLeft: a.freeLeft, leftOnly: a.leftOnly, busLane: a.leftOnly ? null : a.busLane, speedKmh: a.speedKmh,
     stopDist: a.stopDist, length: a.len, mh: a.mh, medianW: a.medianW, median: a.median, laneWidth: a.laneWidth, u: a.u, p: a.p,
+    profile: a.profile, kerbPlusMax: a.kerbPlusMax, kerbMinusMax: a.kerbMinusMax,
     nEntry: a.nEntry, nExit: a.nExit, kerbClear: Math.max(a.kerbClear, a.stopDist), kerbClearLeft: Math.max(a.kerbClearLeft, a.stopDist),
   }));
   return {

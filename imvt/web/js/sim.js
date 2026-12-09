@@ -49,6 +49,7 @@
 //      idGen          { next(), release() } shared vehicle ids; onExit(v, delay) is called for vehicles leaving the network.
 
 import * as G from "./geom.js";
+import { entryPlan, exitMerges } from "./lane-changes.js";
 import { BAY_DEPTH, BAY_TAPER, STOP_LEN_BAY, SPEED_BREAKER_ZONE, BARRICADE_TAPER, laneOffset, kerbOffset } from "./objects.js";
 
 /** Opacity of drawn lane markings for a lane discipline value: full at >= 0.5, fading to 25% at 0 (nobody follows them). */
@@ -235,6 +236,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
 
   /* carriageway coordinate of each approach: c = signed lateral offset (left of travel +) from entry lane 0's centre line */
   const armInfo = new Map();
+  let lanePlanArms = 0;
   for (const a of geometry.arms) {
     const ref = a.entry && a.entry[0] && a.entry[0].centre;
     if (!ref || ref.length < 2) continue;
@@ -242,7 +244,22 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     let cLo = Infinity, cHi = -Infinity;
     a.entry.forEach((e, k) => { cLo = Math.min(cLo, cl[k] - e.width / 2); cHi = Math.max(cHi, cl[k] + e.width / 2); });
     const kerbSide = cl.length > 1 ? Math.sign(cl[0] - cl[cl.length - 1]) || 1 : 1; // lane 0 is the kerbside lane
-    armInfo.set(a.id, { ref, cl, cLo, cHi, kerbSide, leftOnlyBand: a.leftOnly && a.entry.length > 1 ? [cl[0] - a.entry[0].width / 2, cl[0] + a.entry[0].width / 2] : null });
+    const ai0 = { ref, cl, cLo, cHi, kerbSide, leftOnlyBand: a.leftOnly && a.entry.length > 1 ? [cl[0] - a.entry[0].width / 2, cl[0] + a.entry[0].width / 2] : null, plan: null, ord: null, pos: null, nBase: a.entry.length };
+    /* v0.11 lane changes: lanes that exist only beyond a change (ids >= the count at the junction) and the runs where a lane is missing */
+    const pin = a.profile && a.profile.in;
+    if (pin && !pin.trivial && a.entry.length) {
+      const plan = entryPlan(pin, a.length), n0 = a.entry.length, w0 = a.entry[0].width;
+      const dir = a.u && a.p ? Math.sign(a.p.x * a.u.y - a.p.y * a.u.x) || 1 : kerbSide;   // +1 when the kerb is on the left of travel
+      if (n0 > 1 && kerbSide !== dir) ai0.kerbSide = kerbSide; else ai0.kerbSide = dir;
+      for (const id of plan.extras) { cl[id] = cl[0] + ai0.kerbSide * (id - n0 + 1) * w0; cLo = Math.min(cLo, cl[id] - w0 / 2); cHi = Math.max(cHi, cl[id] + w0 / 2); }
+      ai0.cLo = cLo; ai0.cHi = cHi;
+      const ord = []; // kerb side first
+      for (let k = plan.count - 1; k >= n0; k--) ord.push(k);
+      for (let k = 0; k < n0; k++) ord.push(k);
+      ai0.ord = ord; ai0.pos = []; ord.forEach((k, i) => { ai0.pos[k] = i; });
+      if (plan.runs.length || plan.extras.length) { ai0.plan = plan; lanePlanArms++; }
+    }
+    armInfo.set(a.id, ai0);
   }
 
   /* ---- built objects (scenario.objects) ---- */
@@ -270,7 +287,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     busByArm.set(arm.id, { far: bl.start == null ? 1e9 : bl.start, near: bl.end, comply: bl.compliance, band: [ai.cl[0] - arm.entry[0].width / 2, ai.cl[0] + arm.entry[0].width / 2] });
   }
   const hasBus = busByArm.size > 0;
-  const hasClosures = hasClosures0, needLC = hasClosures0 || hasStops || hasBus;
+  const hasClosures = hasClosures0 || lanePlanArms > 0, needLC = hasClosures || hasStops || hasBus;
   const busOverride = new Map(); // road -> buses per hour (entry-side stop with an explicit buses_per_hour)
   for (const o of stopObjs) if (sideOf(o) === "entry" && o.buses_per_hour != null && !busOverride.has(o.road)) busOverride.set(o.road, Math.max(0, o.buses_per_hour));
   const barricadeBand = (arm, ai, o) => { // carriageway coordinates [lo, hi] of the closed lanes (union)
@@ -279,6 +296,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     return [lo, hi];
   };
 
+  const exitMergeMap = new Map(); // arm id -> { exit lane index: { a, b, to } } (lane changes on the outgoing side)
+  for (const arm of geometry.arms) {
+    const pout = arm.profile && arm.profile.out;
+    if (pout && !pout.trivial && arm.exit && arm.exit.length > 1) { const mg = exitMerges(pout, arm.length); if (Object.keys(mg).length) exitMergeMap.set(arm.id, mg); }
+  }
   const movs = [];
   const movByKey = new Map();     // first (largest-share) path of each movement
   const movsByKey = new Map();    // every path (destination) of each movement
@@ -340,13 +362,19 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let off = 0, width = arm?.entry?.[0]?.width || 3.5;
       {
         const e = arm?.entry?.[L];
-        if (!e) return null;
-        width = e.width;
-        off = (e.centre[0][0] - p0.x) * n0[0] + (e.centre[0][1] - p0.y) * n0[1];
+        if (!e) { // a lane that exists only beyond a lane change: placed on the grid next to the lane at the junction
+          const ex = armInfo.get(m.from), e0 = arm?.entry?.[0];
+          if (!ex || !e0 || ex.cl[L] == null) return null;
+          width = e0.width;
+          off = (e0.centre[0][0] - p0.x) * n0[0] + (e0.centre[0][1] - p0.y) * n0[1] + (ex.cl[L] - ex.cl[0]);
+        } else {
+          width = e.width;
+          off = (e.centre[0][0] - p0.x) * n0[0] + (e.centre[0][1] - p0.y) * n0[1];
+        }
         if (Math.abs(off) < 0.05) off = 0;
       }
       // exit lane: keep the lateral offset where possible
-      let exitOff = 0, exitLane = g.exitLane ?? 0;
+      let exitOff = 0, exitLane = g.exitLane ?? 0, xm = null;
       const exits = toArm?.exit || [];
       if (exits.length) {
         let best = Infinity;
@@ -361,7 +389,14 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       }
       const ai = armInfo.get(m.from);
       const cLane = ai ? (ai.cl[L] ?? 0) : 0;
-      return ({ lane: L, c: cLane, key: m.gradeSep ? `${m.from}|gs${L}` : `${m.from}|${L}`, off, exitOff, exitKey: `${m.to}|${exitLane}`, width });
+      let exitKey = `${m.to}|${exitLane}`;
+      const xmg = toArm && exitMergeMap.get(toArm.id);   // exit lane that ends further out: its traffic queues in the surviving lane and glides over
+      if (xmg && xmg[exitLane] && exits[xmg[exitLane].to] && !m.gradeSep) {
+        const g2 = xmg[exitLane], lat = (ex) => { const ep = lastPt(ex.centre); return (ep[0] - pe.x) * ne[0] + (ep[1] - pe.y) * ne[1]; };
+        xm = { a: g2.a, b: g2.b, d: lat(exits[g2.to]) - lat(exits[exitLane]) };
+        exitKey = `${m.to}|${g2.to}`;
+      }
+      return ({ lane: L, c: cLane, key: m.gradeSep ? `${m.from}|gs${L}` : `${m.from}|${L}`, off, exitOff, exitKey, width, xm });
     };
     const laneCache = new Map();
     m.laneAt = (L) => { let li = laneCache.get(L); if (!li) { li = mkLane(L); laneCache.set(L, li); } return li; };
@@ -395,6 +430,26 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
           const ai = armInfo.get(m.from), want = m.lanes[0].lane;
           let bk = -1;
           if (ai) for (let k = 0; k < ai.cl.length; k++) if (!closedNow(k) && (bk < 0 || Math.abs(k - want) < Math.abs(bk - want))) bk = k;
+          const li = bk >= 0 ? m.laneAt(bk) : null;
+          sl = li ? [li] : m.lanes;
+        }
+        m.spawnLanes = sl;
+      }
+    }
+    {
+      const aiP = armInfo.get(m.from), arm0 = armById.get(m.from);
+      if (aiP && aiP.plan && !m.gradeSep) {
+        const pl = aiP.plan, w0 = arm0.entry[0].width;
+        for (const r of pl.runs) {
+          if (aiP.cl[r.id] == null) continue;
+          m.closures.push({ id: `lc${r.id}`, lc: true, lanes: new Set([r.id]), sNear: r.near ? m.stopS : m.stopS - r.a, sFar: r.far ? -1e9 : m.stopS - r.b, mz: r.mz, bLo: aiP.cl[r.id] - w0 / 2, bHi: aiP.cl[r.id] + w0 / 2 });
+        }
+        const closedNow = (k) => m.closures.some((cl) => cl.lanes.has(k) && cl.sFar - 20 <= 6);
+        const all = m.lanes.concat(pl.extras.map((k) => m.laneAt(k)).filter(Boolean));
+        let sl = all.filter((li) => !closedNow(li.lane));
+        if (!sl.length) {
+          let bk = -1; const want = m.lanes[0].lane;
+          for (let k = 0; k < aiP.cl.length; k++) if (!closedNow(k) && (bk < 0 || Math.abs(k - want) < Math.abs(bk - want))) bk = k;
           const li = bk >= 0 ? m.laneAt(bk) : null;
           sl = li ? [li] : m.lanes;
         }
@@ -621,12 +676,19 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const i = s | 0;
     return a[i] + (a[i + 1] - a[i]) * (s - i);
   }
+  /** Lateral glide of a vehicle whose outgoing lane ends: from its own lane to the surviving one (smoothstep over the merge stretch). */
+  function xmShift(v) {
+    const x = v.li.xm, d = v.s - v.m.exitS;
+    if (d <= x.a) return 0;
+    const t = d >= x.b ? 1 : (d - x.a) / Math.max(1, x.b - x.a);
+    return x.d * t * t * (3 - 2 * t);
+  }
   const tmpPt = { x: 0, y: 0, angle: 0 };
   function place(v) {
     const m = v.m;
     sampleAt(m, v.s - v.length / 2, tmpPt);
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
     v.lateral = off;
     v.x = tmpPt.x - Math.sin(tmpPt.angle) * off;
     v.y = tmpPt.y + Math.cos(tmpPt.angle) * off;
@@ -911,7 +973,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const m = v.m;
     sampleAt(m, s2 - v.length / 2, tmpPt);
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (s2 - m.stopS) / (m.exitS - m.stopS))) : (s2 >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + v.jit + v.lcOff + v.bay + (v.li.xm ? xmShift(v) : 0);
     out.x = tmpPt.x - Math.sin(tmpPt.angle) * off; out.y = tmpPt.y + Math.cos(tmpPt.angle) * off; out.a = tmpPt.angle;
   }
   const PO = { x: 0, y: 0, a: 0 };
@@ -1313,7 +1375,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
   function shiftFree(v, nj, nbay = v.bay) {
     const m = v.m;
     const w = m.exitS > m.stopS ? Math.max(0, Math.min(1, (v.s - m.stopS) / (m.exitS - m.stopS))) : (v.s >= m.exitS ? 1 : 0);
-    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj + v.lcOff + nbay;
+    const off = v.li.off * (1 - w) + v.li.exitOff * w + nj + v.lcOff + nbay + (v.li.xm ? xmShift(v) : 0);
     const nx = v.x + Math.sin(v.angle) * (v.lateral - off), ny = v.y - Math.cos(v.angle) * (v.lateral - off);
     let free = true;
     eachNear(v, (o) => {
@@ -1470,6 +1532,36 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     v.li = li; v.lane = k; v.eKey = li.key; v.idx = 0; // (lists are rebuilt next step)
     return true;
   }
+  /** v0.11 lane changes: move into a lane of the movement's own set once it exists (lane discipline), and spread into a lane that has opened
+   *  (an added lane) when the lane ahead is queued and the neighbour has the longer gap. Returns a target lane id or -1. */
+  function laneSpreadTarget(v, m, ai) {
+    const cur = v.li.lane, pc = ai.pos[cur];
+    const open = (k) => !m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k));
+    const own = m.lanes.some((li) => li.lane === cur);
+    const gapIn = (k) => { // free distance ahead in lane k
+      const list = entryLists.get(`${v.from}|${k}`);
+      let g = 1e9;
+      if (list) for (const o of list) if (o !== v && o.tpos >= v.tpos) g = Math.min(g, o.tpos - o.length - v.tpos);
+      return Math.min(g, m.stopS - v.s);
+    };
+    if (!own) { // wrong lane for the turn: head for the nearest lane of the movement that is open
+      let bk = -1;
+      for (const li of m.lanes) if (open(li.lane) && (bk < 0 || Math.abs(ai.pos[li.lane] - pc) < Math.abs(ai.pos[bk] - pc))) bk = li.lane;
+      if (bk >= 0) return ai.ord[pc + Math.sign(ai.pos[bk] - pc)];
+      return -1;
+    }
+    if (v.v > 3.5 || m.stopS - v.s < 6) return -1;
+    const mine = gapIn(cur);
+    if (mine > 22) return -1;
+    let best = -1, bg = mine + 14;
+    for (const dp of [-1, 1]) {
+      const k = ai.ord[pc + dp];
+      if (k == null || !open(k) || !m.lanes.some((li) => li.lane === k)) continue;
+      const g = gapIn(k);
+      if (g > bg) { bg = g; best = k; }
+    }
+    return best;
+  }
   function laneChanges() {
     if (disc < 1 || !needLC) return;
     for (const v of vehicles) {
@@ -1479,15 +1571,16 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       let target = -1, forced = false;
       if (m.closures.length) {
         for (const cl of m.closures) {
-          if (v.s >= cl.sNear || v.s < cl.sFar - MERGE_ZONE || !cl.lanes.has(v.li.lane)) continue;
+          if (v.s >= cl.sNear || v.s < cl.sFar - (cl.mz || MERGE_ZONE) || !cl.lanes.has(v.li.lane)) continue;
           // nearest lane that no pending closure of this movement closes
-          const cur = v.li.lane, n = ai.cl.length;
+          const cur = v.li.lane, n = ai.cl.length, ps = ai.pos;
+          const pz = (k) => (ps ? ps[k] : k);   // position across the road, kerb side first (lanes beyond a lane change are not in id order)
           let bk = -1;
           for (let k = 0; k < n; k++) {
             if (m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) continue;
-            if (bk < 0 || Math.abs(k - cur) < Math.abs(bk - cur) || (Math.abs(k - cur) === Math.abs(bk - cur) && k > bk)) bk = k;
+            if (bk < 0 || Math.abs(pz(k) - pz(cur)) < Math.abs(pz(bk) - pz(cur)) || (Math.abs(pz(k) - pz(cur)) === Math.abs(pz(bk) - pz(cur)) && pz(k) > pz(bk))) bk = k;
           }
-          if (bk >= 0 && bk !== cur) target = cur + Math.sign(bk - cur);
+          if (bk >= 0 && bk !== cur) target = ai.ord ? ai.ord[pz(cur) + Math.sign(pz(bk) - pz(cur))] : cur + Math.sign(bk - cur);
           forced = v.s > cl.sFar - FORCE_ZONE;
           break;
         }
@@ -1495,10 +1588,11 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       if (target < 0 && dwellCount > 0 && m.turn !== "left" && !(v.rec && v.rec.state === 0 && v.rec.so.entry)) {
         const o = aheadInLane(v);
         if (o && (o.dwell || (o.rec && o.rec.state === 0 && o.v < 0.5)) && o.tpos - o.length - v.tpos < 28) {
-          const k = v.li.lane + 1;
-          if (typeof v.li.lane === "number" && k < ai.cl.length && m.laneAt(k) && !m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) target = k;
+          const k = ai.ord ? ai.ord[ai.pos[v.li.lane] + 1] : v.li.lane + 1;
+          if (typeof v.li.lane === "number" && k != null && k < ai.cl.length && m.laneAt(k) && !m.closures.some((c2) => v.s < c2.sNear && c2.lanes.has(k))) target = k;
         }
       }
+      if (target < 0 && ai.plan && !v.bl) target = laneSpreadTarget(v, m, ai);
       if (target < 0 && v.wantKerb && v.li.lane > 0 && m.stopS - v.s < v.bl.near) target = v.li.lane - 1;   // setback: the left-turner crosses into the bus lane
       if (target < 0) continue;
       v.nextLc = time + 0.4;

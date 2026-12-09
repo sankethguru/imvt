@@ -1755,3 +1755,165 @@ def blank_junction(arms: int = 4) -> Scenario:
         for aid, b in zip(_unique_ids(bearings), bearings, strict=True)
     ]
     return default_scenario(approaches, name="Baseline", junction_name=f"Blank {arms}-arm junction")
+
+
+# --------------------------------------------------------------------------- v0.11 roundabout
+
+
+FIT_ROUNDABOUT_RADIUS_M = 150.0  # a ring whose circle is this close to the point counts as "near"
+FIT_ROUNDABOUT_FETCH_M = 260  # fetch radius: the point + the search radius + the ring's own size
+RING_LANE_WIDTH_M = 3.5  # IMVT's circulating lane width (geom.js: rInner = rOuter - lanes * 3.5)
+_RING_JUNCTIONS = ("roundabout", "circular")
+
+
+def _fit_circle(pts: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    """Least-squares circle through ``pts`` (algebraic / Kasa fit): ``(cx, cy, radius, rms_residual)`` or None."""
+    n = len(pts)
+    if n < 3:
+        return None
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    suu = suv = svv = suuu = svvv = suvv = svuu = 0.0
+    for x, y in pts:
+        u, v = x - mx, y - my
+        suu += u * u
+        suv += u * v
+        svv += v * v
+        suuu += u**3
+        svvv += v**3
+        suvv += u * v * v
+        svuu += v * u * u
+    det = suu * svv - suv * suv
+    if abs(det) < 1e-9:
+        return None
+    rhs_u = 0.5 * (suuu + suvv)
+    rhs_v = 0.5 * (svvv + svuu)
+    uc = (rhs_u * svv - rhs_v * suv) / det
+    vc = (suu * rhs_v - suv * rhs_u) / det
+    r = math.sqrt(max(0.0, uc * uc + vc * vc + (suu + svv) / n))
+    cx, cy = mx + uc, my + vc
+    rms = math.sqrt(sum((math.hypot(x - cx, y - cy) - r) ** 2 for x, y in pts) / n)
+    return cx, cy, r, rms
+
+
+def _ring_groups(rings: list[tuple[int, list[int], dict]]) -> list[list[tuple[int, list[int], dict]]]:
+    """Group roundabout ways that share nodes (a ring split into several ways is one ring)."""
+    parent = list(range(len(rings)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[int, int] = {}
+    for i, (_, nodes, _) in enumerate(rings):
+        for n in nodes:
+            if n in owner:
+                parent[find(i)] = find(owner[n])
+            else:
+                owner[n] = i
+    groups: dict[int, list[tuple[int, list[int], dict]]] = {}
+    for i, r in enumerate(rings):
+        groups.setdefault(find(i), []).append(r)
+    return list(groups.values())
+
+
+def _segment_min_distance(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Distance from the origin to the segment ab."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, -(a[0] * dx + a[1] * dy) / l2))
+    return math.hypot(a[0] + dx * t, a[1] + dy * t)
+
+
+def _is_over_way(tags: dict) -> bool:
+    """A bridge (``bridge`` not no) or a way on ``layer`` >= 1: a flyover candidate."""
+    if str(tags.get("bridge", "no")).strip().lower() not in ("", "no", "false", "0"):
+        return True
+    return _signed_layer(tags) >= 1
+
+
+def fit_roundabout(osm: dict, lat: float, lon: float, radius_m: float = FIT_ROUNDABOUT_RADIUS_M) -> dict:
+    """Fit a circle to the nearest ``junction=roundabout|circular`` ring within ``radius_m`` of the point.
+
+    The ring's nodes (a ring split over several ways is joined through shared nodes) are fitted by least squares.
+    OpenStreetMap draws the ring along the middle of the circulating carriageway, while IMVT's
+    ``inscribed_diameter_m`` is the outer edge of the circulating carriageway, so half the carriageway width is
+    added: ``diameter = 2 * (fitted radius + lanes * 3.5 / 2)`` with ``lanes`` from the ways' ``lanes`` tag
+    (default 1, at most 4), clamped to the model's 10-200 m. A ring tagged ``junction=circular`` is treated alike.
+
+    Returns ``{"found": False}`` when there is no ring, else ``found``, ``lat``, ``lon`` (centre), ``diameter_m``
+    (outer edge, clamped), ``fitted_radius_m`` (OSM line), ``lanes`` (the tag, default 1), ``rms_m`` (fit
+    residual), ``ways`` (way ids), and ``bridge_detected`` + ``bridge_ways``: highway ways that are bridges or on
+    ``layer`` >= 1 and cross or overlap the ring area (never applied automatically; the UI only warns).
+    """
+    net = _parse_network(osm)
+    elements = osm.get("elements", []) if isinstance(osm, dict) else []
+    coords = net.coords if net.coords else {}
+    if not coords:
+        for el in elements:
+            if el.get("type") == "node" and "lat" in el and "lon" in el:
+                coords[el["id"]] = (float(el["lat"]), float(el["lon"]))
+    rings: list[tuple[int, list[int], dict]] = []
+    others: list[tuple[int, list[int], dict]] = []
+    for el in elements:
+        if el.get("type") != "way":
+            continue
+        tags = el.get("tags") or {}
+        ids = [n for n in el.get("nodes", []) if n in coords]
+        if len(ids) < 2:
+            continue
+        if str(tags.get("junction", "")).lower() in _RING_JUNCTIONS and tags.get("highway"):
+            rings.append((el.get("id", 0), ids, tags))
+        elif tags.get("highway") in DRIVABLE:
+            others.append((el.get("id", 0), ids, tags))
+    best: dict | None = None
+    for group in _ring_groups(rings):
+        node_ids = list(dict.fromkeys(n for _, ids, _ in group for n in ids))
+        pts = [_local_xy(*coords[n], lat, lon) for n in node_ids]
+        fit = _fit_circle(pts)
+        if fit is None:
+            continue
+        cx, cy, r, rms = fit
+        if r < 2.0 or r > 150.0 or rms > max(1.0, 0.2 * r):
+            continue  # not a circle (a long curved road tagged by mistake)
+        near = math.hypot(cx, cy)
+        near = max(0.0, near - r) if near > r else 0.0  # distance from the point to the ring's area
+        if near > radius_m:
+            continue
+        if best is None or near < best["near"]:
+            best = {"near": near, "group": group, "fit": fit}
+    if best is None:
+        return {"found": False}
+    cx, cy, r, rms = best["fit"]
+    group = best["group"]
+    lanes = 1
+    for _, _, tags in group:
+        m = re.search(r"\d+", str(tags.get("lanes", "")))
+        if m:
+            lanes = max(lanes, min(4, int(m.group())))
+    r_outer = r + lanes * RING_LANE_WIDTH_M / 2
+    diameter = min(200.0, max(10.0, 2 * r_outer))
+    ring_ids = {i for i, _, _ in group}
+    bridges: list[int] = []
+    for wid, ids, tags in others:
+        if wid in ring_ids or not _is_over_way(tags):
+            continue
+        pts = [(x - cx, y - cy) for x, y in (_local_xy(*coords[n], lat, lon) for n in ids)]
+        if any(_segment_min_distance(pts[i], pts[i + 1]) < r_outer for i in range(len(pts) - 1)):
+            bridges.append(wid)
+    clat = lat + cy / _M_PER_DEG_LAT
+    clon = lon + cx / (_M_PER_DEG_LAT * math.cos(math.radians(lat)))
+    return {
+        "found": True,
+        "lat": round(clat, 7),
+        "lon": round(clon, 7),
+        "diameter_m": round(diameter, 1),
+        "fitted_radius_m": round(r, 2),
+        "lanes": lanes,
+        "rms_m": round(rms, 2),
+        "ways": sorted(ring_ids),
+        "bridge_detected": bool(bridges),
+        "bridge_ways": sorted(bridges),
+    }

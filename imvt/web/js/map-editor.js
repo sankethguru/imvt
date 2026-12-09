@@ -9,6 +9,9 @@ import { fitRoadToMap, fitRoadsToMap, fitMessage } from "./fit-road.js";
 import * as E from "./scenario-edit.js";
 import { cloneScenario, compassLabel } from "./logic.js";
 import { createBuildTool } from "./build.js";
+import * as RB from "./roundabout.js";
+import * as LCH from "./lane-changes.js";   // v0.11 lane changes
+import { createLaneChangeUi } from "./lane-changes-ui.js";
 
 const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 export const ESRI_ATTRIBUTION = "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community";
@@ -104,6 +107,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const markers = new Map();
   const joinMarkers = new Map();
   const busMarkers = new Map();   // "road:start" | "road:end" -> the draggable ends of the selected road's bus lane
+  const laneMarkers = new Map();  // v0.11: "road:index" -> the draggable lane change diamonds of the selected road
   let centreMarker = null, ringMarker = null, ringCircle = null;
   let ghost = null;
   let build = null;            // Build palette (build.js), created below
@@ -140,7 +144,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const lat = (x) => (x.off[0] - main.off[0]) * main.p[0] + (x.off[1] - main.off[1]) * main.p[1];
     return [...grp].sort((x, y) => lat(x) - lat(y)).indexOf(a);
   }
-  const roadPoly = (a, s0, s1, grow = 0) => [...armLine(a, s0, s1, -(a.kerbMinus + grow)), ...armLine(a, s0, s1, a.kerbPlus + grow).reverse()];
+  const roadPoly = (a, s0, s1, grow = 0) => (a.profile && a.profile.any ? LCH.roadOutline(a, s0, s1, grow) : [...armLine(a, s0, s1, -(a.kerbMinus + grow)), ...armLine(a, s0, s1, a.kerbPlus + grow).reverse()]);
+  const kerbLn = (a, sg, s0, s1) => (a.profile && a.profile.any ? LCH.kerbLine(a, sg, s0, s1) : sideLine(a, s0, s1, sg * (sg > 0 ? a.kerbPlus : a.kerbMinus)));
 
   /* ---------- history / commit ---------- */
   function after() { render(); syncCard(); updateToolbar(); if (opts.onChange) opts.onChange(scenario()); }
@@ -175,7 +180,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (!s || !s.approaches || !visible) { clearHandles(); geom = null; if (build) build.refresh(); return; }
     if (selected && !s.approaches.some((a) => a.id === selected)) { selected = null; if (opts.onSelect) opts.onSelect(null, null); hideCard(); updateHint(); }
     const o = origin();
-    geom = buildGeometry(s);
+    geom = buildGeometry(s, { links: opts.linkTapers ? opts.linkTapers() : null });   // v0.11: link roads taper between differing lane counts
     const rb = geom.roundabout;
     const fill = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, stroke: false, fillColor: "#3b4650", fillOpacity: 0.42 };
     gRoads.addLayer(L.polygon(geom.junction.polygon.map((p) => ll(o, p)), fill));
@@ -193,8 +198,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         }
       }
       const edge = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1.6, opacity: 0.85 };
-      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, a.kerbPlus).map((p) => ll(o, p)), edge));
-      gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 6, far, -a.kerbMinus).map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(kerbLn(a, 1, a.stopDist + 6, far).map((p) => ll(o, p)), edge));
+      gRoads.addLayer(L.polyline(kerbLn(a, -1, a.stopDist + 6, far).map((p) => ll(o, p)), edge));
       const mh = a.mh;
       if (a.oneWay !== "both") {
         // one-way road: one carriageway centred on the road line, no centre line; chevrons show the direction of travel
@@ -211,7 +216,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 1, far, -mh).map((p) => ll(o, p)), c));
       }
       const dash = { renderer: roadRenderer, pane: "imvt-roads", interactive: false, color: "#ffffff", weight: 1, opacity: 0.7, dashArray: "6 8" };
-      for (const off of [...laneSeparators(a, "entry"), ...laneSeparators(a, "exit")]) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, off).map((p) => ll(o, p)), dash));
+      if (a.profile && a.profile.any) {   // v0.11: separators end where their lane ends
+        for (const w of ["entry", "exit"]) for (const r of LCH.separatorRuns(a, w, a.stopDist + 2, far)) gRoads.addLayer(L.polyline(r.pts.map((p) => ll(o, p)), dash));
+      } else for (const off of [...laneSeparators(a, "entry"), ...laneSeparators(a, "exit")]) gRoads.addLayer(L.polyline(sideLine(a, a.stopDist + 2, far, off).map((p) => ll(o, p)), dash));
       const sp = busLaneSpan(a);   // bus lane (v0.10): the kerbside entry lane painted red between its ends, solid white inner line
       if (sp && sp.far - sp.near >= 1) {
         const o0 = entryOffset(a, 0), hw = a.laneWidth / 2, inner = a.nEntry > 1 ? Math.sign(entryOffset(a, 1) - o0) : -1;
@@ -255,21 +262,24 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     }
     if (rb) gRoads.addLayer(L.circle(ll(o, [0, 0]), { renderer: roadRenderer, pane: "imvt-roads", interactive: false, radius: rb.rInner, color: "#d7eccf", weight: 1.2, fillColor: "#7fb87a", fillOpacity: 0.95 }));
     placeHandles();
+    syncRbPanel();
     if (build) build.refresh();
   }
 
   /* ---------- handles ---------- */
-  function clearHandles() { gHandles.clearLayers(); gBp.clearLayers(); bpKey = ""; markers.clear(); joinMarkers.clear(); busMarkers.clear(); centreMarker = null; ringMarker = null; ringCircle = null; handleKey = ""; hideMenu(); }
+  function clearHandles() { gHandles.clearLayers(); gBp.clearLayers(); bpKey = ""; markers.clear(); joinMarkers.clear(); busMarkers.clear(); laneMarkers.clear(); centreMarker = null; ringMarker = null; ringCircle = null; rbSizeMarker = null; handleKey = ""; hideMenu(); }
 
   const RING_PX = 66;
+  let rbSizeMarker = null;
+  const rbp = { el: null, dia: null, lanes: null, lanesVal: null, fit: null, warn: null, busy: false, warning: "" };   // v0.11 roundabout section of the Control menu
   const arrowSvg = svgHtml(["M7 12h10", "M9 8l-4 4 4 4", "M15 8l4 4-4 4"], 18);
   const joinIcon = (sel) => L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-join${sel ? " sel" : ""}" title="Joining point: drag to offset where this road meets the junction (arrow keys nudge 1 m, Shift 5 m)"><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] });
 
   function placeHandles() {
     if (!geom) return clearHandles();
     const o = origin();
-    const showJoin = (a) => tool === "move" || tool === "rotate" || (tool === "select" && a.id === selected);
-    const key = `${tool}|${selected}|${geom.arms.map((a) => a.id).join(",")}|${centreMode}|${selected && tool === "select" && geom.arms.some((a) => a.id === selected && a.busLane) ? "bus" : ""}`;
+    const showJoin = (a) => !geom.roundabout && (tool === "move" || tool === "rotate" || (tool === "select" && a.id === selected));
+    const key = `${tool}|${selected}|${geom.arms.map((a) => a.id).join(",")}|${centreMode}|${selected && tool === "select" && geom.arms.some((a) => a.id === selected && a.busLane) ? "bus" : ""}|${geom.roundabout && tool === "select" ? "rb" : ""}|${selected && tool === "select" ? laneChangeKey() : ""}`;
     if (key !== handleKey && !gesture) {
       clearHandles();
       handleKey = key;
@@ -283,6 +293,18 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         if (isSel) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
         markers.set(a.id, m);
         gHandles.addLayer(m);
+      }
+      for (const a of geom.arms) {   // v0.11 lane changes of the selected road: white diamonds ringed in blue
+        if (tool !== "select" || a.id !== selected) continue;
+        const lcs = (scenario().approaches.find((x) => x.id === a.id) || {}).lane_changes || [];
+        lcs.forEach((c, idx) => {
+          const label = `${c.direction === "in" ? "Incoming" : "Outgoing"} lane change, ${c.s_m} metres from the junction`;
+          const m = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 940,
+            icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="lc-handle" data-dir="${c.direction}" data-idx="${idx}" tabindex="0" role="slider" aria-label="${label}" aria-valuemin="5" aria-valuemax="400" title="Drag along the road to move this lane change. Arrow keys nudge 1 m when focused."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
+          wireLaneHandle(m, a.id, idx);
+          laneMarkers.set(`${a.id}:${idx}`, m);
+          gHandles.addLayer(m);
+        });
       }
       for (const a of geom.arms) {   // bus lane ends of the selected road: white dots ringed in blue
         if (tool !== "select" || a.id !== selected || !a.busLane) continue;
@@ -300,6 +322,12 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         wireJoin(m, a.id);
         joinMarkers.set(a.id, m);
         gHandles.addLayer(m);
+      }
+      if (geom.roundabout && tool === "select") {   // v0.11: resize handle on the east side of the ring's outer edge
+        rbSizeMarker = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 980,
+          icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="rb-handle" tabindex="0" role="slider" aria-label="Roundabout diameter in metres" aria-valuemin="10" aria-valuemax="200" title="Drag to resize the roundabout (1 m steps). Arrow keys change it 1 m, Shift 5 m when focused."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
+        wireRbSize(rbSizeMarker);
+        gHandles.addLayer(rbSizeMarker);
       }
       if (tool === "move" || tool === "rotate") {
         ringCircle = L.circleMarker([0, 0], { radius: RING_PX, interactive: false, color: "#2f6fed", weight: 2, dashArray: "6 6", fill: false, pane: "imvt-sel", renderer: selRenderer });
@@ -324,10 +352,16 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         const el = bm.getElement && bm.getElement(), hd = el && el.querySelector(".bus-handle");
         if (hd) { const v = Math.round(which === "start" ? sp.far : sp.near); hd.setAttribute("aria-valuenow", String(v)); hd.setAttribute("aria-valuemin", "0"); hd.setAttribute("aria-valuemax", String(Math.round(sp.total))); hd.setAttribute("aria-valuetext", `${v} m ${which === "start" ? "from" : "before"} the junction`); }
       }
+      if (a.id === selected) placeLaneHandles(a, o);
       const m = markers.get(a.id);
       if (m && !(gesture && gesture.id === a.id)) m.setLatLng(ll(o, onArm(a, a.stopDist + a.length - (a.id === selected ? 0 : groupRank(a) * 10), 0)));
       const j = joinMarkers.get(a.id);
       if (j && !(gesture && gesture.kind === "join" && gesture.id === a.id)) j.setLatLng(ll(o, onArm(a, a.stopDist, 0)));
+    }
+    if (rbSizeMarker && geom.roundabout && !(gesture && gesture.kind === "ringsize")) {
+      rbSizeMarker.setLatLng(ll(o, [geom.roundabout.rOuter, 0]));
+      const hd = rbSizeMarker.getElement && rbSizeMarker.getElement() && rbSizeMarker.getElement().querySelector(".rb-handle");
+      if (hd) { const d = Math.round(geom.roundabout.rOuter * 2); hd.setAttribute("aria-valuenow", String(d)); hd.setAttribute("aria-valuetext", `${d} m across`); }
     }
     if (centreMarker && !(gesture && gesture.kind === "centre")) centreMarker.setLatLng(ll(o, [0, 0]));
     if (ringCircle) ringCircle.setLatLng(ll(o, [0, 0]));
@@ -562,6 +596,70 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     });
   }
 
+  /* ---------- v0.11 lane changes: diamonds on the selected road ---------- */
+  const laneChangeKey = () => { const d = scenario().approaches.find((x) => x.id === selected); return d && d.lane_changes && d.lane_changes.length ? `lc${d.lane_changes.length}` : ""; };
+  /** On the road's centre line at distance s, nudged into the entry (+) or exit (-) half so the two directions never sit on top of each other. */
+  const laneHandleAt = (a, c) => onArm(a, a.stopDist + c.s_m, (c.direction === "in" ? 1 : -1) * (a.oneWay === "both" ? a.mh + a.laneWidth * 0.5 : 0));
+  function placeLaneHandles(a, o) {
+    const lcs = (scenario().approaches.find((x) => x.id === a.id) || {}).lane_changes || [];
+    lcs.forEach((c, idx) => {
+      const m = laneMarkers.get(`${a.id}:${idx}`);
+      if (!m || (gesture && gesture.kind === "lc")) return;   // during a drag only the dragged diamond moves
+      m.setLatLng(ll(o, laneHandleAt(a, c)));
+      const hd = m.getElement && m.getElement() && m.getElement().querySelector(".lc-handle");
+      if (hd) { hd.setAttribute("aria-valuenow", String(Math.round(c.s_m))); hd.setAttribute("aria-valuetext", `${Math.round(c.s_m)} m from the junction, ${c.lanes} lane${c.lanes === 1 ? "" : "s"} beyond`); hd.dataset.idx = String(idx); }
+    });
+  }
+  function wireLaneHandle(marker, id, idx) {
+    const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -22], className: "ime-tip" });
+    const say = () => { const c = gesture && ((scenario().approaches.find((x) => x.id === id) || {}).lane_changes || [])[gesture.cur]; if (c) tip.setContent(`${c.direction === "in" ? "Incoming" : "Outgoing"}: ${c.lanes} lane${c.lanes === 1 ? "" : "s"} beyond ${+c.s_m.toFixed(1)} m`); };
+    marker.on("dragstart", () => {
+      const before = cloneScenario(scenario()), c0 = (before.approaches.find((x) => x.id === id).lane_changes || [])[idx];
+      gesture = { kind: "lc", id, idx0: idx, cur: idx, dir: c0 ? c0.direction : "in", marker, before };
+      marker.bindTooltip(tip).openTooltip(); say();
+    });
+    marker.on("drag", () => {
+      if (!gesture || gesture.kind !== "lc") return;
+      const a = geom && geom.arms.find((q) => q.id === id);
+      if (!a) return;
+      const pos = marker.getLatLng(), [x, y] = toXY(origin(), pos.lat, pos.lng);
+      const s = Math.round(projectOnPolyline(armLine(a, a.stopDist, a.stopDist + a.length, 0), x, y).s);   // metres from the stop line, snapped to 1 m
+      const next = E.updateLaneChange(gesture.before, id, gesture.idx0, { s_m: s });
+      if (next !== gesture.before) {
+        live(next);
+        const sNow = Math.max(5, Math.min(E.laneChangeMax(next.approaches.find((q) => q.id === id)), s));
+        const k = (next.approaches.find((q) => q.id === id).lane_changes || []).findIndex((c) => c.direction === gesture.dir && Math.abs(c.s_m - sNow) < 1e-6);
+        if (k >= 0) gesture.cur = k;
+      }
+      const g2 = geom && geom.arms.find((q) => q.id === id), c = g2 && ((scenario().approaches.find((q) => q.id === id) || {}).lane_changes || [])[gesture.cur];
+      if (g2 && c) marker.setLatLng(ll(origin(), laneHandleAt(g2, c)));
+      say();
+    });
+    marker.on("dragend", () => {
+      const g = gesture; gesture = null;
+      marker.unbindTooltip();
+      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { lastMerge = { key: "", t: 0 }; history.push(g.before); }
+      handleKey = ""; after();
+    });
+    marker.on("add", () => {
+      const hd = marker.getElement() && marker.getElement().querySelector(".lc-handle");
+      if (!hd) return;
+      hd.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 5 : 1;
+        const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? step : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -step : 0;
+        if (!d) return;
+        e.preventDefault(); e.stopPropagation();
+        const i = Number(hd.dataset.idx), sc = scenario(), c = ((sc.approaches.find((q) => q.id === id) || {}).lane_changes || [])[i];
+        if (!c) return;
+        const key = `lc:${id}:${c.direction}:${i}`;
+        commitMerge(E.updateLaneChange(sc, id, i, { s_m: c.s_m + d }), key);
+        const ni = ((scenario().approaches.find((q) => q.id === id) || {}).lane_changes || []).findIndex((q) => q.direction === c.direction && Math.abs(q.s_m - (c.s_m + d)) < 1e-6);
+        const el = laneMarkers.get(`${id}:${ni < 0 ? i : ni}`)?.getElement()?.querySelector(".lc-handle");
+        if (el) el.focus();
+      });
+    });
+  }
+
   /** The two ends of a bus lane: drag along the road (1 m steps); with the handle focused the arrow keys nudge it 1 m (Shift 5 m). Returns the new scenario or the same one. */
   function busSpanTo(cur, id, which, dist) {
     return E.setBusLaneSpan(cur, id, which === "start" ? { start_m: dist, keep: "end" } : { end_m: dist, keep: "start" });
@@ -603,6 +701,42 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       });
     });
   }
+
+  /* ---------- v0.11 roundabout: resize handle ---------- */
+  function wireRbSize(marker) {
+    const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -22], className: "ime-tip" });
+    const say = () => { const d = RB.diameterOf(scenario()); tip.setContent(`${d} m across`); };
+    const place = () => { if (geom && geom.roundabout) marker.setLatLng(ll(origin(), [geom.roundabout.rOuter, 0])); };
+    marker.on("dragstart", () => { gesture = { kind: "ringsize", before: cloneScenario(scenario()) }; marker.bindTooltip(tip).openTooltip(); say(); });
+    marker.on("drag", () => {
+      if (!gesture || gesture.kind !== "ringsize") return;
+      const pos = marker.getLatLng(), [x, y] = toXY(origin(), pos.lat, pos.lng);
+      live(RB.setRoundaboutDiameter(gesture.before, 2 * Math.hypot(x, y)));
+      gesture.moved = true;
+      place(); say();
+    });
+    marker.on("dragend", () => {
+      const g = gesture; gesture = null;
+      marker.unbindTooltip();
+      if (g && JSON.stringify(g.before) !== JSON.stringify(scenario())) { lastMerge = { key: "", t: 0 }; history.push(g.before); }
+      handleKey = ""; after();
+    });
+    marker.on("add", () => {
+      const hd = marker.getElement() && marker.getElement().querySelector(".rb-handle");
+      if (!hd) return;
+      hd.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 5 : 1;
+        const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? step : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -step : 0;
+        if (!d) return;
+        e.preventDefault(); e.stopPropagation();
+        setRbDiameter(RB.diameterOf(scenario()) + d, "rbsize");
+        const el = rbSizeMarker && rbSizeMarker.getElement() && rbSizeMarker.getElement().querySelector(".rb-handle");
+        if (el) el.focus();
+      });
+    });
+  }
+  /** Set the diameter from a field or the keyboard: one undo step per run of changes. */
+  function setRbDiameter(d, key = "rbdia") { return commitMerge(RB.setRoundaboutDiameter(scenario(), d), key); }
 
   function wireCentre(marker) {
     const tip = L.tooltip({ permanent: true, direction: "top", offset: [0, -26], className: "ime-tip" });
@@ -717,7 +851,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     toastEl.classList.toggle("ime-toast-act", !!opts.undo);
     if (opts.undo) toastEl.append(h("button", { type: "button", class: "ime-toast-undo", text: "Undo", onclick: () => { toastEl.hidden = true; opts.undo(); } }));
     toastEl.hidden = false;
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, opts.undo ? 7000 : 3200);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, opts.ms || (opts.undo ? 7000 : 3200));
   }
 
   /* ---------- toolbar ---------- */
@@ -744,10 +878,68 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       btns[k] = b; return b;
     });
     controlPop.append(...controlItems);
-    controlPop.append(buildSnapSection(), buildFitAll());
+    controlPop.append(buildRoundaboutSection(), buildSnapSection(), buildFitAll());
     if (opts.controlExtra) controlPop.append(opts.controlExtra);   // host content in the Control popover (signal offset, green wave)
     return [h("span", { class: "ime-pop-wrap" }, controlBtn, controlPop)];
   };
+  /** v0.11: roundabout size fields + "Fit roundabout to map" (shown only while the junction is a roundabout). */
+  function buildRoundaboutSection() {
+    rbp.dia = h("input", { type: "number", min: 10, max: 200, step: 1, class: "ime-num rb-dia", "data-field": "inscribed_diameter_m", "aria-label": "Roundabout diameter in metres",
+      onchange: () => { const v = Number(rbp.dia.value); if (Number.isFinite(v)) setRbDiameter(v, "rbdia"); syncRbPanel(); } });
+    rbp.lanesVal = h("output", { class: "ime-val rb-lanes-val", text: "2" });
+    const minus = h("button", { type: "button", class: "ime-step", "aria-label": "Circulating lanes: fewer", onclick: () => stepRbLanes(-1) }, icon(["M6 12h12"], 18));
+    const plus = h("button", { type: "button", class: "ime-step", "aria-label": "Circulating lanes: more", onclick: () => stepRbLanes(1) }, icon(ICONS.add, 18));
+    rbp.lanes = { minus, plus };
+    rbp.fit = h("button", { type: "button", class: "ime-pop-item rb-fit", id: "ime-fit-roundabout", title: "Match this roundabout's centre and size to the real one in OpenStreetMap", onclick: () => fitRoundabout() },
+      icon(["M12 4a8 8 0 105.7 2.3", "M18 2v5h-5"], 18), h("span", { text: "Fit roundabout to map" }));
+    rbp.warn = h("div", { class: "ime-pop-note rb-warn", role: "status", hidden: true });
+    rbp.el = h("div", { class: "ime-pop-section rb-section", "data-section": "roundabout", hidden: true },
+      h("div", { class: "ime-pop-title", text: "ROUNDABOUT" }),
+      h("div", { class: "ime-row" }, h("span", { class: "ime-lbl", text: "Diameter" }), h("div", { class: "rb-dia-wrap" }, rbp.dia, h("span", { text: "m" }))),
+      h("div", { class: "ime-row" }, h("span", { class: "ime-lbl", text: "Circulating lanes" }), h("div", { class: "ime-stepper" }, minus, rbp.lanesVal, plus)),
+      rbp.fit, rbp.warn);
+    return rbp.el;
+  }
+  function stepRbLanes(d) { const c = scenario(); if (!RB.isRoundabout(c)) return; commitMerge(RB.setCirculatingLanes(c, (c.control.circulating_lanes || 2) + d), "rblanes"); }
+  function syncRbPanel() {
+    if (!rbp.el) return;
+    const s = scenario(), on = RB.isRoundabout(s);
+    rbp.el.hidden = !on;
+    if (controlPop) controlPop.classList.toggle("rb-on", on);
+    if (!on) return;
+    if (document.activeElement !== rbp.dia) rbp.dia.value = String(RB.diameterOf(s));
+    const n = s.control.circulating_lanes || 2;
+    rbp.lanesVal.textContent = String(n);
+    rbp.lanes.minus.disabled = n <= RB.CIRC_LANE_LIMITS[0]; rbp.lanes.plus.disabled = n >= RB.CIRC_LANE_LIMITS[1];
+    rbp.warn.hidden = !rbp.warning; rbp.warn.textContent = rbp.warning;
+  }
+  /** Ask OpenStreetMap (via /api/fit_roundabout) for the nearest ring, move the centre and set the diameter (Undo restores). A bridge over it only warns. */
+  async function fitRoundabout() {
+    const s0 = scenario();
+    if (rbp.busy || !RB.isRoundabout(s0)) return null;
+    if (s0.lat == null || s0.lon == null) { toast("This junction has no map position to fit to."); return null; }
+    rbp.busy = true; if (rbp.fit) rbp.fit.disabled = true;
+    let res;
+    try {
+      const fetcher = opts.fetchFitRoundabout || ((lat, lon) => fetch(`/api/fit_roundabout?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`).then((r) => { if (!r.ok) throw new Error(`map data ${r.status}`); return r.json(); }));
+      res = await fetcher(s0.lat, s0.lon);
+    } catch { rbp.busy = false; if (rbp.fit) rbp.fit.disabled = false; toast("Map data is unavailable right now. Try again in a moment."); return null; }
+    rbp.busy = false; if (rbp.fit) rbp.fit.disabled = false;
+    rbp.warning = "";
+    if (!res || !res.found) { syncRbPanel(); toast(RB.NO_ROUNDABOUT_MSG); return res || { found: false }; }
+    const cur = scenario();
+    const next = RB.applyRoundaboutFit(cur, res);
+    const bridge = !!res.bridge_detected;
+    if (bridge) rbp.warning = RB.FLYOVER_WARNING;
+    const msg = `Fitted to the roundabout in OpenStreetMap: ${Math.round(RB.diameterOf(next))} m across.` + (bridge ? ` ${RB.FLYOVER_WARNING}` : "");
+    if (next !== cur) {
+      commit(next);
+      bpKey = ""; handleKey = ""; render();
+      toast(msg, { kind: "info", ms: bridge ? 14000 : 7000, undo: () => { if (scenario() === next) undo(); else toast("The map has changed since; use Undo in the toolbar."); } });
+    } else toast(`This roundabout already matches OpenStreetMap.` + (bridge ? ` ${RB.FLYOVER_WARNING}` : ""), { kind: "info", ms: bridge ? 14000 : 3200 });
+    syncRbPanel();
+    return res;
+  }
   /** "Snap angles" Off / 1° / 5° (Off by default; Shift toggles it while dragging). */
   const snapBtns = [];
   function buildSnapSection() {
@@ -821,6 +1013,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       controlBtn.title = `Control type: ${def[2]}`;
     }
     btns.undo.disabled = !history.canUndo(); btns.redo.disabled = !history.canRedo();
+    syncRbPanel();
   }
 
   /* ---------- road card ---------- */
@@ -859,6 +1052,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.freeLeft = h("input", { type: "checkbox", role: "switch", "data-field": "free_left", "aria-label": "Free left (turn without waiting for the signal)", onchange: () => commit(E.setFreeLeft(scenario(), selected, ui.freeLeft.checked)) });
     ui.kerbLeft = h("input", { type: "checkbox", role: "switch", "data-field": "kerb_lane_left_only", "aria-label": "Kerbside lane: left turns only", onchange: () => { if (!commit(E.setKerbLeftOnly(scenario(), selected, ui.kerbLeft.checked), arm() && arm().bus_lane ? "Switch the bus lane off first: the kerbside lane cannot be both." : "The kerbside lane needs at least 2 entry lanes.")) syncCard(); } });
     buildBusSection();
+    ui.lane = createLaneChangeUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.11 lane changes
     ui.length = h("input", { type: "number", min: 40, max: 400, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
       onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); } });
     ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
@@ -911,6 +1105,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       ui.kerbRow = h("label", { class: "ime-row ime-switch ime-kerb-row", title: "The kerbside entry lane carries only left turns; through and right traffic use the other lanes" },
         h("span", { class: "ime-lbl", text: "Kerbside lane: left turns only" }), ui.kerbLeft),
       ui.busCard,
+      ui.lane.el,
       ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
@@ -1104,6 +1299,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.freeLeft.checked = !!a.free_left; ui.freeLeft.disabled = nIn === 0 || scenario().control.type === "roundabout";
     ui.kerbRow.hidden = nIn < 2; ui.kerbLeft.checked = !!a.kerb_lane_left_only;
     syncBusSection(a);
+    ui.lane.sync(a);
     if (document.activeElement !== ui.length) ui.length.value = String(+(+a.length_m).toFixed(2));
     const vols = scenario().movements.filter((mv) => mv.from_approach === a.id);
     const est = vols.length && vols.every((mv) => mv.volume_source === "estimated");
@@ -1211,7 +1407,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     /** Snap angles: 0 (Off, default), 1 or 5 degrees. */
     setSnap, getSnap: () => snapMode,
     /** Fit the selected road / every road to the map (async; resolves { scenario, results, changed } or null). */
-    fitSelected, fitAll,
+    fitSelected, fitAll, fitRoundabout,
     get build() { return build; },
     destroy() {
       if (build) build.destroy();

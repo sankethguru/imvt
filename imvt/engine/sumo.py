@@ -76,7 +76,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from imvt.engine import analytic
+from imvt.engine import analytic, lane_changes
 from imvt.models import (
     DEFAULT_DWELL_S,
     DEFAULT_VEHICLE_MIX,
@@ -204,6 +204,7 @@ class _Seg:
     k: int = 0  # index from the junction (0 = next to it)
     bay: bool = False  # carries an extra kerbside lane for a bus bay
     bus: bool = False  # the kerbside lane of this segment is a bus lane (``allow="bus"``)
+    lanes: int = 0  # lane count of this segment (v0.11 lane changes; 0 = the count at the junction)
 
 
 @dataclass
@@ -284,6 +285,11 @@ def _layout(scenario: Scenario) -> _Layout:
                 far = math.inf  # the whole road
             bus_span[a.id] = (near, far)
             cuts.setdefault(a.id, set()).update(round(x, 1) for x in (near, far) if MIN_SEG_M <= x < math.inf)
+    # v0.11 lane changes: every change splits the arm at the middle of its taper
+    for a in scenario.approaches:
+        pts_lc = lane_change_cuts(a)
+        if pts_lc:
+            cuts.setdefault(a.id, set()).update(pts_lc)
     cut_list: dict[str, list[float]] = {}
     for road, pts in cuts.items():
         limit = _path_len(_arm_path(appr[road])) - MOUTH_M - MIN_SEG_M
@@ -301,13 +307,14 @@ def _layout(scenario: Scenario) -> _Layout:
         length = _path_len(_arm_path(a)) - MOUTH_M
         bounds = [0.0, *cut_list.get(a.id, []), length]
         for side in ("in", "out"):
-            n = _lane_count(a, side)
-            if n <= 0:
+            n_junction = _lane_count(a, side)
+            if n_junction <= 0:
                 continue
             segs: list[_Seg] = []
             for k in range(len(bounds) - 1):
                 lo, hi = bounds[k], bounds[k + 1]
                 mid = (lo + hi) / 2
+                n = segment_lanes(a, side, mid)
                 closed: set[int] = set()
                 speed = road_speed_ms(a)
                 bay = False
@@ -326,7 +333,7 @@ def _layout(scenario: Scenario) -> _Layout:
                     warnings.append(f"barricade on {a.id} closes every lane; one lane is kept open in the simulation")
                 base = "in_" if side == "in" else "out_"
                 edge = f"{base}{a.id}" if k == 0 else f"{base}{a.id}_u{k}"
-                segs.append(_Seg(edge, lo, hi, closed, speed, k, bay, bus and (n - 1) not in closed))
+                segs.append(_Seg(edge, lo, hi, closed, speed, k, bay, bus and (n - 1) not in closed, n))
             if side == "in":
                 segs.reverse()  # travel order: far end first, junction last
             chains[(a.id, side)] = segs
@@ -342,7 +349,7 @@ def _layout(scenario: Scenario) -> _Layout:
             warnings.append(f"bus stop {o.id} on {o.road} has no {'entry' if side == 'in' else 'exit'} lanes; skipped")
             continue
         seg = next((g for g in chain if g.lo <= o.s_m < g.hi), chain[-1] if side == "in" else chain[-1])
-        n = _lane_count(a, side)
+        n = seg.lanes or _lane_count(a, side)
         lane = n if (o.stop_kind == "bay" and seg.bay) else n - 1  # kerbside = left-most lane (left-hand traffic)
         seg_len = max(seg.hi - seg.lo, BUS_STOP_LEN_M + 1)
         if side == "in":
@@ -406,6 +413,7 @@ def _layout(scenario: Scenario) -> _Layout:
             notes.append(f"Bus lane on {a.id}: bus lanes are modelled at signalised junctions only; ignored here")
         elif a.lanes >= 2 and a.kerb_lane_left_only:
             notes.append(f"Bus lane on {a.id} ignored: the kerbside lane is reserved for left turns")
+    notes += lane_change_notes(scenario)
     notes = analytic.ban_notes(scenario) + notes
     return _Layout(cut_list, chains, stops, warnings, notes)
 
@@ -501,6 +509,48 @@ def _write(root: ET.Element, path: Path) -> None:
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
+# --- v0.11 rotary flyover: the deck of a flyover/underpass road at a roundabout is its own edge ---
+@dataclass
+class _Deck:
+    edge: str
+    from_node: str
+    to_node: str
+    shape: list[tuple[float, float]]
+    lanes: int
+    speed: float
+    vph: float
+
+
+def _rotary_decks(scenario: Scenario) -> list[_Deck]:
+    """One deck edge per grade-separated movement destination at a roundabout.
+
+    It runs from the far end of the road over to the far end of the destination road (through the centre point, but
+    sharing no node with the priority node that stands for the ring), so its traffic never meets the ring's. Results
+    for these movements stay the fixed grade-separated values (as in the analytic engine).
+    """
+    if scenario.control.type != "roundabout":
+        return []
+    appr = {a.id: a for a in scenario.approaches}
+    movs, _w = analytic._build(scenario)
+    out: list[_Deck] = []
+    for m in movs:
+        if m.kind != "gs" or m.v_veh <= 0:
+            continue
+        a = appr[m.from_id]
+        if a.lanes <= 0:
+            continue
+        for to_id, share in m.dests:
+            b = appr[to_id]
+            if b.exit_lanes <= 0 or share <= 0:
+                continue
+            deck_lanes = max(1, math.ceil(a.lanes / 2)) if a.grade_sep == "flyover" else a.lanes
+            shape = list(reversed(_arm_path(a))) + _arm_path(b)[1:]
+            lanes = max(1, min(deck_lanes, b.exit_lanes))
+            ids = (f"deck_{a.id}_{to_id}", f"n_{a.id}", f"n_{to_id}")
+            out.append(_Deck(*ids, shape, lanes, road_speed_ms(a), m.v_veh * share))
+    return out
+
+
 def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed: int = 42) -> dict[str, Path]:
     """Write SUMO plain-XML inputs into ``outdir`` and return their paths.
 
@@ -546,8 +596,8 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
             chain = lay.chains.get((a.id, side))
             if not chain:
                 continue
-            n = _lane_count(a, side)
             for g in chain:
+                n = g.lanes or _lane_count(a, side)
                 k = g.k
                 near = "C" if k == 0 else f"x_{a.id}_{k}"
                 far = node_at(k)
@@ -562,6 +612,11 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                     ET.SubElement(el, "lane", index=str(ln), disallow="all")
                 if g.bus:
                     ET.SubElement(el, "lane", index=str(n - 1), allow="bus")   # the bus lane: kerbside = left-most lane
+    decks = _rotary_decks(scenario)
+    for dk in decks:
+        attrs = {"from": dk.from_node, "to": dk.to_node, "shape": _shape_attr(dk.shape)}
+        ET.SubElement(edges, "edge", attrs, id=dk.edge, numLanes=str(dk.lanes), speed=_speed_attr(dk.speed),
+                      priority="1")
     edg = outdir / "imvt.edg.xml"
     _write(edges, edg)
 
@@ -574,6 +629,12 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
             attrs["tl"] = "C"
             attrs["linkIndex"] = str(lk.index)
         ET.SubElement(cons, "connection", attrs)
+    for chain in lay.chains.values():  # v0.11 lane changes: lane i continues as lane i
+        for g_from, g_to in zip(chain, chain[1:], strict=False):
+            if g_from.lanes != g_to.lanes:
+                for fl, tl_ in _lane_pairs(g_from.lanes, g_to.lanes):
+                    ca = {"from": g_from.edge, "to": g_to.edge, "fromLane": str(fl), "toLane": str(tl_)}
+                    ET.SubElement(cons, "connection", ca)
     con = outdir / "imvt.con.xml"
     _write(cons, con)
 
@@ -640,6 +701,13 @@ def build_files(scenario: Scenario, outdir: Path, sim_seconds: int = 3600, seed:
                             if so.parking:
                                 st["parking"] = "true"
                             ET.SubElement(fl, "stop", st)
+    for k, dk in enumerate(decks):   # the flyover deck's own flows (not counted in any at-grade movement)
+        for cls in classes:
+            r = dk.vph * mix.get(cls, 0.0)
+            if r > 1e-9:
+                ET.SubElement(routes, "flow", {"from": dk.edge, "to": dk.edge}, id=f"deck{k}_{cls}", type=cls,
+                              begin="0", end=str(sim_seconds), vehsPerHour=f"{r:.6f}", departLane="best",
+                              departSpeed="max")
     _write(routes, rou)
 
     # ---- additional (bus stops) ----
@@ -1314,8 +1382,8 @@ def build_network_files(
                 chain = nj.lay.chains.get((a.id, side))
                 if not chain:
                     continue
-                n = _lane_count(a, side)
                 for g in chain:
+                    n = g.lanes or _lane_count(a, side)
                     k = g.k
                     near = f"{jid}_C" if k == 0 else f"{jid}_x_{a.id}_{k}"
                     far = far_node if k == ncut else f"{jid}_x_{a.id}_{k + 1}"
@@ -1338,6 +1406,12 @@ def build_network_files(
     # ---- connections ----
     cons = ET.Element("connections")
     for jid, nj in njs.items():
+        for chain in nj.lay.chains.values():   # v0.11 lane changes inside an arm
+            for g_from, g_to in zip(chain, chain[1:], strict=False):
+                if g_from.lanes != g_to.lanes:
+                    for fl, tl_ in _lane_pairs(g_from.lanes, g_to.lanes):
+                        ET.SubElement(cons, "connection", {"from": f"{jid}_{g_from.edge}", "to": f"{jid}_{g_to.edge}",
+                                                           "fromLane": str(fl), "toLane": str(tl_)})
         signal = nj.sc.control.type == "signal"
         for lk in nj.links:
             attrs = {"from": f"{jid}_in_{lk.from_id}", "to": f"{jid}_out_{lk.to_id}",
@@ -1773,3 +1847,49 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
         bus_delay_s=analytic._finite(bus_delay, analytic.DELAY_CAP_S) if bus_delay is not None else None,
         other_delay_s=analytic._finite(other_delay, analytic.DELAY_CAP_S) if other_delay is not None else None,
     )
+
+
+# --- v0.11 lane changes: edges are split at each change, with the lane counts of each stretch ------------------------
+def lane_change_cuts(a: Approach) -> set[float]:
+    """Mouth distances (m) where an arm is split for its lane changes: the middle of each taper."""
+    out: set[float] = set()
+    for side in ("in", "out"):
+        if _lane_count(a, side) <= 0:
+            continue
+        for st in lane_changes.steps(a, side):
+            out.add(round(st.start + st.taper / 2.0, 1))
+    return out
+
+
+def segment_lanes(a: Approach, side: str, mid: float) -> int:
+    """Lane count of the edge segment whose middle is ``mid`` m from the junction."""
+    n = _lane_count(a, side)
+    for st in lane_changes.steps(a, side):
+        if mid >= st.start + st.taper / 2.0:
+            n = st.lanes
+    return n
+
+
+def _lane_pairs(n_from: int, n_to: int) -> list[tuple[int, int]]:
+    """Lane connections between two stretches of different width. SUMO lane 0 is the one next to the centre line, so
+    lane i continues as lane i; a lane that ends joins the outermost lane that goes on (the kerbside lane), and an
+    added lane starts beside the outermost lane."""
+    pairs = {(i, min(i, n_to - 1)) for i in range(n_from)}
+    pairs |= {(n_from - 1, j) for j in range(n_from, n_to)}
+    return sorted(pairs)
+
+
+def lane_change_notes(scenario: Scenario) -> list[str]:
+    notes: list[str] = []
+    for a in scenario.approaches:
+        for c in a.lane_changes:
+            side = "in" if c.direction == "in" else "out"
+            st = next((x for x in lane_changes.steps(a, side) if abs(x.s - c.s_m) < 1e-6), None)
+            if st is None:
+                continue
+            notes.append(
+                f"Lane change on {a.id} ({'incoming' if side == 'in' else 'outgoing'}, {c.s_m:.0f} m): "
+                f"the road is split into edges there, with {c.lanes} lane{'s' if c.lanes != 1 else ''} beyond it; "
+                f"the edge changes in the middle of the {st.taper:.0f} m taper, where traffic merges"
+            )
+    return notes

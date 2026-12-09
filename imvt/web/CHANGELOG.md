@@ -7,6 +7,32 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Added
+- **Lane changes along a road**: roads can widen or narrow partway along, for example 2 lanes at the junction and 1
+  lane beyond 80 m. Incoming and outgoing lanes change independently, at their own points, each with a smooth taper
+  (automatic from the speed limit, or a length you set). Add them in the road panel's **Lane changes** section or
+  drag the diamond handles on the map. Where lanes drop, traffic merges in turn and a bottleneck forms, in the
+  animation, the numbers and SUMO.
+- **Link roads taper smoothly** where the roads at each end have different numbers of lanes, instead of a hard step.
+- **Resize roundabouts**: drag the handle on the edge of the ring, or set **Diameter** and **Circulating lanes** in the
+  Control menu.
+- **Fit roundabout to map**: matches the roundabout's centre and size to OpenStreetMap. If it sees a bridge over the
+  roundabout it suggests setting that road to Flyover (it never changes it for you).
+- **Rotary flyovers**: set a road at a roundabout to Flyover or Underpass and its straight-through traffic passes over
+  (or under) the ring, in the animation, the numbers and SUMO.
+
+### Changed
+- Better readability everywhere: text now has enough contrast in light and dark mode, and labels on the map always
+  have a solid backing. An automated check keeps it that way.
+
+### Fixed
+- Roads at a roundabout kept only a straight line: their bends, length and editing tools are back, and they meet the
+  ring at their real angle.
+- The **Add a junction here** popup was unreadable in dark mode, and the prompt covered its title.
+- The "Tap a road to edit it" hint covered the Option B badge.
+
 ## [0.10.0] - 2026-12-08
 
 ### Added

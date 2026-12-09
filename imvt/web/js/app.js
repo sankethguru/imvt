@@ -18,6 +18,7 @@ import { createSimCore, createSimLayer } from "./sim-layer.js";
 import { initWhatsNew } from "./whatsnew.js";
 import { designHeadline, formatClock } from "./headline.js";
 import * as NE from "./network-edit.js";
+import { linkTapersFor } from "./lane-changes.js";   // v0.11
 import { createNetworkTools } from "./network-tools.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
 import { createSignalPlan } from "./signal-plan-view.js";
@@ -173,7 +174,11 @@ const cur = () => state.scenarios[state.active];
 const other = (key) => (key === "baseline" ? "proposed" : "baseline");
 
 /** The table editor mutates the active scenario in place, then calls touch(). */
-function touch() { commit(state.active, cur(), { table: true }); }
+function touch() {
+  const sc = cur();
+  if (sc && mods.edit && mods.edit.sanitizeLaneChanges) mods.edit.sanitizeLaneChanges(sc);   // v0.11: keep lane changes valid after a lanes / length edit
+  commit(state.active, sc, { table: true });
+}
 function markStale() {
   if (!state.comparison) return;
   state.stale = true;
@@ -535,6 +540,7 @@ function mountEditor(pane) {
       (sc) => onMapEdit(designFor(pane), sc),
       {
         L, toolbarPosition: "left-rail", cardParent: $("road-dock"),
+        linkTapers: () => linkTapersFor(state.networks[designFor(pane)], state.activeJ),   // v0.11: link roads taper between differing lane counts
         extraTools: pane === "baseline" ? NETWORK_TOOLS : [],
         controlExtra: pane === "baseline" ? buildControlExtra() : null,
         onToolChange: (t) => { if (pane === "baseline" && t !== "select" && ws.tools) ws.tools.setMode(null); },
@@ -1829,6 +1835,14 @@ function updatePreview() {
   }
 }
 
+/** Compact "Lane changes" cell of the advanced table: how many, per direction ("-" when none). */
+function laneChangeCountText(a) {
+  const list = Array.isArray(a.lane_changes) ? a.lane_changes : [];
+  if (!list.length) return "-";
+  const nIn = list.filter((c) => c.direction === "in").length, nOut = list.length - nIn;
+  return [nIn ? `${nIn} in` : "", nOut ? `${nOut} out` : ""].filter(Boolean).join(", ");
+}
+
 function approachSection(s) {
   const body = h("tbody");
   s.approaches.forEach((a) => {
@@ -1841,6 +1855,7 @@ function approachSection(s) {
       h("td", {}, numField(`Lane width in metres, approach ${a.id}`, a.lane_width_m, (v) => { a.lane_width_m = v; touch(); }, { min: 2.5, max: 5, step: 0.1 })),
       h("td", {}, numField(`Median (divider) width in metres, approach ${a.id}`, a.median_m ?? 0, (v) => { a.median_m = Math.max(0, Math.min(30, v)); touch(); }, { min: 0, max: 30, step: 0.5 })),
       h("td", {}, numField(`Drawn arm length in metres, approach ${a.id}`, a.length_m ?? 120, (v) => { a.length_m = Math.max(40, Math.min(400, Math.round(v))); touch(); }, { min: 40, max: 400, step: 10 })),
+      h("td", { className: "lc-count", title: "Edit lane changes on the map (select the road)" }, laneChangeCountText(a)),   // v0.11 (read only)
       h("td", {}, checkbox(`Free left (slip lane), approach ${a.id}`, a.free_left, (v) => { a.free_left = v; touch(); renderEditor(); })),
       h("td", {}, checkbox(`Exit only, approach ${a.id}`, a.exit_only, (v) => { a.exit_only = v; if (v) a.lanes = 0; touch(); renderEditor(); })),
     ));
@@ -1848,7 +1863,7 @@ function approachSection(s) {
   return h("section", {},
     h("h3", { text: "Approaches" }),
     h("div", { className: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ...["ID", "Dir.", "Name", "Entry lanes", "Exit lanes", "Width (m)", "Median (m)", "Length (m)", "Free left", "Exit only"].map((t) => h("th", { scope: "col", text: t })))),
+      h("thead", {}, h("tr", {}, ...["ID", "Dir.", "Name", "Entry lanes", "Exit lanes", "Width (m)", "Median (m)", "Length (m)", "Lane changes", "Free left", "Exit only"].map((t) => h("th", { scope: "col", text: t })))),
       body)));
 }
 
@@ -1938,8 +1953,9 @@ function controlSection(s) {
       h("div", { id: "phase-problems", "aria-live": "polite" }));
   } else if (c.type === "roundabout") {
     sec.append(h("div", { className: "field-grid" },
-      field("Inscribed diameter (m)", numField("Inscribed diameter metres", c.inscribed_diameter_m, (v) => { c.inscribed_diameter_m = v; touch(); }, { min: 10, max: 200, step: 1 })),
-      field("Circulating lanes", numField("Circulating lanes", c.circulating_lanes, (v) => { c.circulating_lanes = Math.round(v); touch(); }, { min: 1, max: 4, step: 1 }))));
+      field("Diameter (m)", numField("Roundabout diameter metres", c.inscribed_diameter_m, (v) => { c.inscribed_diameter_m = v; touch(); }, { min: 10, max: 200, step: 1 })),
+      field("Circulating lanes", numField("Circulating lanes", c.circulating_lanes, (v) => { c.circulating_lanes = Math.round(v); touch(); }, { min: 1, max: 4, step: 1 }))),
+      h("p", { className: "hint", text: "Outer edge of the ring. On the map, drag the white handle on the ring (or use the Control menu, which can also fit the ring to the real one in OpenStreetMap)." }));
   } else {
     sec.append(h("p", { className: "hint", text: "Uncontrolled junctions are modelled very crudely. Treat results with extra caution." }));
   }

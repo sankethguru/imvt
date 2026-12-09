@@ -305,6 +305,30 @@ def _cap_scales(model: _Model, spill: dict[ArmKey, float]) -> dict[str, dict[tup
     return out
 
 
+# v0.11 lane changes
+def link_inflow_caps(network: Network) -> dict[str, dict[str, float]]:
+    """Per junction: approach id -> PCU/h the link feeding that approach can carry, where the link is narrower than
+    the approach (the partner's outgoing lanes or the approach's own far lane count: the link tapers automatically)."""
+    from imvt.engine import lane_changes
+
+    out: dict[str, dict[str, float]] = {}
+    for link in network.links:
+        for up, down in ((link.a, link.b), (link.b, link.a)):
+            ja = next((j for j in network.junctions if j.id == up.junction), None)
+            jb = next((j for j in network.junctions if j.id == down.junction), None)
+            if ja is None or jb is None:
+                continue
+            ua = next((a for a in ja.scenario.approaches if a.id == up.arm), None)
+            da = next((a for a in jb.scenario.approaches if a.id == down.arm), None)
+            if ua is None or da is None or ua.exit_lanes == 0 or da.exit_only:
+                continue
+            lanes = min(lane_changes.far_lanes(ua, "out"), lane_changes.far_lanes(da, "in"))
+            if 0 < lanes < da.lanes:
+                cap = lane_changes.section_capacity_pcu_h(lanes, da.lane_width_m)
+                out.setdefault(down.junction, {})[down.arm] = cap
+    return out
+
+
 def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "analytic") -> NetworkResults:
     """Evaluate every junction with the derived volumes, links, spillback and (analytic) coordination.
 
@@ -334,6 +358,7 @@ def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "an
     results: dict[str, Results] = {}
     cw_warn: list[str] = []
     cw_notes: list[str] = []
+    inflow_caps = link_inflow_caps(network)
 
     for _ in range(CAPPING_MAX_ITER):
         flow = model.flows(served)
@@ -344,7 +369,10 @@ def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "an
         for j in solved.junctions:
             try:
                 results[j.id] = analytic.evaluate(
-                    j.scenario, progression=coord.get(j.id), cap_scale=scales.get(j.id)
+                    j.scenario,
+                    progression=coord.get(j.id),
+                    cap_scale=scales.get(j.id),
+                    inflow_cap=inflow_caps.get(j.id),
                 )
             except ValueError as exc:
                 raise ValueError(f"{j.id}: {exc}") from exc

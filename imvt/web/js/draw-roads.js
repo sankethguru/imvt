@@ -18,6 +18,7 @@ import { underpassShapes } from "./underpass.js";
 import { oneWayChevrons, CHEVRON_SHAPES } from "./oneway.js";
 import { deckSpines } from "./deck.js";
 import { placementShape, speedBreakerStripes } from "./objects.js";
+import { kerbLine, separatorRuns } from "./lane-changes.js";   // v0.11 lane changes: roads drawn with their varying width
 
 export const ARM_LEN = 120;
 export const SIGNAL_COLOURS = { green: "#22d36b", amber: "#ffb020", red: "#ff4040" };
@@ -29,7 +30,7 @@ export function roadPalette(mode = "dark") {
     return {
       dark: false, ground: "#e9edf3", asphalt: "#b4bcc8", kerb: "#6c7684", lane: "rgba(255,255,255,.95)", edge: "rgba(255,255,255,.6)",
       median: "#d49a00", stop: "#ffffff", zebra: "rgba(255,255,255,.55)", island: "#b6d3b0", islandEdge: "#6f8f68",
-      text: "#1c2430", muted: "#667085", hudBg: "rgba(255,255,255,.82)", vehStroke: "rgba(15,23,42,.6)", shadow: "rgba(15,23,42,.25)",
+      text: "#1c2430", muted: "#4d5868", hudBg: "rgba(255,255,255,.93)", vehStroke: "rgba(15,23,42,.6)", shadow: "rgba(15,23,42,.25)",
       cut: "#7f8996", wall: "#2a313b", wallEdge: "rgba(255,255,255,.55)", portal: "#1a1f27", hidden: "rgba(30,41,59,.6)", asphaltSvc: "#c4cbd6", deck: "#d8dde5", deckEdge: "#7c8696", head: "#1f2937", headOff: "#3b4350", helmet: "#111827",
     };
   }
@@ -37,14 +38,14 @@ export function roadPalette(mode = "dark") {
     return {
       dark: true, ground: null, asphalt: "#30353c", kerb: "#d9dee5", lane: "rgba(240,243,247,.85)", edge: "rgba(240,243,247,.55)",
       median: "#f2c230", stop: "rgba(250,251,252,.97)", zebra: "rgba(240,243,247,.4)", island: "#4f7a56", islandEdge: "#d9dee5",
-      text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.6)", shadow: "rgba(0,0,0,.4)",
+      text: "#f1f4f8", muted: "#c3ccd8", hudBg: "rgba(15,20,27,.9)", vehStroke: "rgba(0,0,0,.6)", shadow: "rgba(0,0,0,.4)",
       cut: "#1a1e23", wall: "#050607", wallEdge: "rgba(240,243,247,.5)", portal: "#030304", hidden: "rgba(240,243,247,.5)", asphaltSvc: "#454c56", deck: "#aab3bf", deckEdge: "#3f4650", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
     };
   }
   return {
     dark: true, ground: "#141a22", asphalt: "#2a2e35", kerb: "#555c66", lane: "rgba(226,230,236,.8)", edge: "rgba(226,230,236,.35)",
     median: "#e6b422", stop: "rgba(245,247,250,.95)", zebra: "rgba(235,238,244,.28)", island: "#26402f", islandEdge: "#4c6b56",
-    text: "#e6eaf0", muted: "#8b96a5", hudBg: "rgba(15,20,27,.72)", vehStroke: "rgba(0,0,0,.55)", shadow: "rgba(0,0,0,.35)",
+    text: "#f1f4f8", muted: "#c3ccd8", hudBg: "rgba(15,20,27,.9)", vehStroke: "rgba(0,0,0,.55)", shadow: "rgba(0,0,0,.35)",
     cut: "#12151a", wall: "#040506", wallEdge: "rgba(226,230,236,.45)", portal: "#020203", hidden: "rgba(226,230,236,.45)", asphaltSvc: "#3b414a", deck: "#8e96a3", deckEdge: "#4d5560", head: "#0a0d12", headOff: "#222831", helmet: "#e5e7eb",
   };
 }
@@ -119,7 +120,8 @@ export function drawAsphalt(c, geometry, cl) {
       c.lineTo(a.u[0] * s1 - a.p[0] * (km + fl), a.u[1] * s1 - a.p[1] * (km + fl));
       c.closePath(); c.fill();
     }
-    const right = armLine(a, 0, far, k), left = armLine(a, 0, far, -km);
+    const lc = a.profile && a.profile.any;   // v0.11 lane changes: both kerbs follow the varying width
+    const right = lc ? kerbLine(a, 1, 0, far) : armLine(a, 0, far, k), left = lc ? kerbLine(a, -1, 0, far) : armLine(a, 0, far, -km);
     tracePoly(c, [...right, ...left.reverse()]); c.fill();
   }
   c.fillStyle = cl.asphalt;
@@ -175,7 +177,7 @@ export function drawMarkings(c, geometry, cl) {
   c.strokeStyle = cl.kerb; c.lineWidth = 0.45; c.lineCap = "butt";
   for (const a of geometry.arms) {
     const far = armFar(a), s0 = a.stopDist || 12;
-    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) strokePath(c, armLine(a, s0, far, sg * k));
+    for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) strokePath(c, a.profile && a.profile.any ? kerbLine(a, sg, s0, far) : armLine(a, s0, far, sg * k));
   }
   // corner kerb arcs: short polygon pieces (mouth segments are long, corner samples are short)
   if (!rb) {
@@ -198,12 +200,17 @@ export function drawMarkings(c, geometry, cl) {
       for (const sg of [1, -1]) strokePath(c, armLine(a, s0, far, 0.3 * sg));
     }
     c.strokeStyle = cl.lane; c.lineWidth = 0.13; c.setLineDash([3, 4.5]);
-    for (const o of laneSeparators(a, "entry")) strokePath(c, armLine(a, s0, far, o).reverse());
-    for (const o of laneSeparators(a, "exit")) strokePath(c, armLine(a, s0, far, o));
+    if (a.profile && a.profile.any) {   // v0.11 lane changes: separators end where their lane ends (the kerb sweeps over them)
+      for (const r of separatorRuns(a, "entry", s0, far)) strokePath(c, r.pts);
+      for (const r of separatorRuns(a, "exit", s0, far)) strokePath(c, r.pts);
+    } else {
+      for (const o of laneSeparators(a, "entry")) strokePath(c, armLine(a, s0, far, o).reverse());
+      for (const o of laneSeparators(a, "exit")) strokePath(c, armLine(a, s0, far, o));
+    }
     c.setLineDash([]);
     c.strokeStyle = cl.edge; c.lineWidth = 0.12;
     for (const [sg, k] of [[1, a.kerbPlus], [-1, a.kerbMinus]]) {
-      strokePath(c, armLine(a, s0, far, (k - 0.3) * sg));
+      strokePath(c, a.profile && a.profile.any ? kerbLine(a, sg, s0, far, 0.3) : armLine(a, s0, far, (k - 0.3) * sg));
     }
     drawChevrons(c, a, cl);
     if (!rb) drawBusLane(c, a, cl);

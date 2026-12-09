@@ -171,7 +171,7 @@ export function createNetworkTools(L, map, host) {
       mk("Blank 4-arm junction", "", () => host.onPlace(at, { blank: 4 })),
       mk("Blank 3-arm junction", "", () => host.onPlace(at, { blank: 3 })),
       mk("Cancel", "ghost", () => {}));
-    popup = L.popup({ closeButton: false, className: "net-place-pop", offset: [0, -4], autoPan: true }).setLatLng(at).setContent(box).openOn(map);
+    popup = L.popup({ closeButton: false, className: "net-place-pop", offset: [0, -4], autoPan: true, autoPanPaddingTopLeft: [100, 80] }).setLatLng(at).setContent(box).openOn(map);
   }
   function closePopup() { if (popup) { map.closePopup(popup); popup = null; } }
 

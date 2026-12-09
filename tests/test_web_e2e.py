@@ -1581,6 +1581,8 @@ def demo_page(browser, base_url, viewport=None):
     block_tiles(pg)
     pg.goto(base_url + "/")
     pg.wait_for_function("window.__imvt && window.__imvt.state.networks.baseline && window.__imvt.ws.cores.baseline", timeout=15000)
+    # the demo arrives by fetch after init: wait until it is fully installed so later edits can't race it
+    pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 4", timeout=15000)
     return pg
 
 
@@ -1642,7 +1644,8 @@ def test_saved_work_is_not_replaced_by_the_demo(browser, base_url):
     pg = demo_page(browser, base_url)
     try:
         new_blank(pg, 3)
-        pg.wait_for_function("localStorage.getItem('imvt.state.v1') !== null || Object.keys(localStorage).length > 0")
+        # wait until the autosave holds the edit (the demo itself is saved too, so any key is not enough)
+        pg.wait_for_function("Object.values(localStorage).some(v => v.includes('Blank 3-arm'))", timeout=10000)
         pg.reload()
         wait_sim(pg)
         assert net_shape(pg) == [1, 0] and n_arms(pg) == 3

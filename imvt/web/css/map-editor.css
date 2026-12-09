@@ -1,7 +1,7 @@
 /* Road editor (map-editor.js). Scoped with the ime- prefix. Uses the app's CSS variables when present. */
 .ime-toolbar, .ime-card, .ime-imgctl, .ime-toast, .ime-hint {
   --ime-bg: var(--panel, #ffffff); --ime-text: var(--text, #12262d); --ime-muted: var(--muted, #5a6f77);
-  --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #2f81f7; --ime-accent-text: #fff;
+  --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #1a6ce0; --ime-accent-text: #fff;
   --ime-bad: var(--bad, #b3262c); --ime-bad-bg: var(--bad-bg, #fbdcde);
   font: 14px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ime-text);
 }
@@ -79,7 +79,7 @@
 .ime-img-handle > span { background: #7c3aed; box-shadow: 0 0 0 2px #7c3aed, 0 3px 10px rgba(0,0,0,.5); }
 .ime-chip-wrap { background: transparent; border: 0; }
 .ime-chip { position: absolute; transform: translate(-50%, -50%); padding: 1px 7px; border-radius: 10px; background: rgba(15, 61, 76, .88); color: #fff; font: 700 11px/1.5 system-ui, sans-serif; white-space: nowrap; pointer-events: none; }
-.ime-chip.sel { background: #2f81f7; }
+.ime-chip.sel { background: #1a6ce0; }
 .ime-tip.leaflet-tooltip { background: #0f3d4c; color: #fff; border: 0; border-radius: 8px; padding: 4px 9px; font: 700 12px system-ui, sans-serif; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
 .ime-tip.leaflet-tooltip-top::before { border-top-color: #0f3d4c; }
 
@@ -135,7 +135,7 @@
 .ime-bp:hover > span, .ime-bp:active > span { transform: scale(1.35); }
 .ime-bp:active { cursor: grabbing; }
 .ime-mid { cursor: copy; }
-.ime-mid > span { width: calc(15px * var(--ime-k, 1)); height: calc(15px * var(--ime-k, 1)); min-width: 9px; min-height: 9px; border-radius: 50%; background: rgba(255,255,255,.55); border: 2px solid rgba(47,129,247,.8); color: #1558b8; font: 700 14px/11px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .12s, background .12s; }
+.ime-mid > span { width: calc(15px * var(--ime-k, 1)); height: calc(15px * var(--ime-k, 1)); min-width: 9px; min-height: 9px; border-radius: 50%; background: rgba(255,255,255,.94); border: 2px solid rgba(47,129,247,.8); color: #0f3f8a; font: 700 14px/11px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .12s, background .12s; }
 .ime-mid:hover > span { transform: scale(1.4); background: rgba(255,255,255,.95); }
 .ime-curve-hint { font-size: .8em; color: var(--ime-muted); margin: 2px 0 6px; }
 .ime-straighten { width: 100%; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid var(--ime-border); border-radius: 10px; background: var(--ime-soft); color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
@@ -187,7 +187,7 @@
 /* ---- v0.7: Build palette, ghost tip, object panel ---- */
 .imb-palette, .imb-tip, .imb-confirm {
   --ime-bg: var(--panel, #ffffff); --ime-text: var(--text, #12262d); --ime-muted: var(--muted, #5a6f77);
-  --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #2f81f7;
+  --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #1a6ce0;
   font: 14px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ime-text);
 }
 @media (prefers-color-scheme: dark) { .imb-palette, .imb-confirm { --ime-bg: var(--panel, #12303b); --ime-text: var(--text, #e6f0f3); --ime-muted: var(--muted, #9ab3bc); --ime-border: var(--border, #25495a); --ime-soft: var(--soft, #173a47); } }
@@ -262,7 +262,7 @@
 .ime-rail.ime-fab .ime-pop { left: 0; top: calc(100% + 6px); }
 .imb-confirm-text { white-space: nowrap; }
 .imb-stepper { display: inline-flex; align-items: center; gap: 4px; }
-.imb-card { --ime-bg: var(--panel, #ffffff); --ime-text: var(--text, #12262d); --ime-muted: var(--muted, #5a6f77); --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #2f81f7;
+.imb-card { --ime-bg: var(--panel, #ffffff); --ime-text: var(--text, #12262d); --ime-muted: var(--muted, #5a6f77); --ime-border: var(--border, #d3dee2); --ime-soft: var(--soft, #eaf1f3); --ime-accent: #1a6ce0;
   --ime-bad: var(--bad, #b3262c); --ime-bad-bg: var(--bad-bg, #fbdcde); font: 14px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ime-text);
   position: absolute; z-index: 1000; top: 12px; right: 12px; width: 300px; max-height: calc(100% - 24px); overflow: auto; background: var(--ime-bg); border: 1px solid var(--ime-border); border-radius: 14px; box-shadow: 0 10px 32px rgba(0,0,0,.28); padding: 12px 14px 14px; }
 .imb-card[hidden] { display: none; }

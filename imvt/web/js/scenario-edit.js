@@ -127,6 +127,7 @@ function finish(s) {
   ensureServed(s);
   pruneObjects(s);
   sanitizeBusLanes(s);
+  sanitizeLaneChanges(s);   // v0.11
   return s;
 }
 
@@ -358,6 +359,7 @@ export function setLengthExact(scenario, id, length_m) {
   const s = cloneScenario(scenario);
   armOf(s, id).length_m = len;
   for (const sv of serviceRoadsOf(s, id)) if (!isCurved(sv)) sv.length_m = len;
+  sanitizeLaneChanges(s);   // v0.11: changes stay inside the road
   return s;
 }
 
@@ -391,6 +393,7 @@ export function setLength(scenario, id, length_m) {
   const s = cloneScenario(scenario);
   armOf(s, id).length_m = len;
   for (const sv of serviceRoadsOf(s, id)) if (!(sv.shape && sv.shape.length)) sv.length_m = len;
+  sanitizeLaneChanges(s);   // v0.11
   return s;
 }
 
@@ -981,5 +984,96 @@ export function clearObjects(scenario, roadId = null) {
   if (!getObjects(scenario).some((o) => !roadId || o.road === roadId)) return scenario;
   const s = cloneScenario(scenario);
   s.objects = getObjects(s).filter((o) => roadId && o.road !== roadId);
+  return s;
+}
+
+/* =====================================================================================================================
+   v0.11 lane changes: where the number of lanes along a road changes (Approach.lane_changes, see lane-changes.js)
+   ===================================================================================================================== */
+export const LANE_CHANGE = { sMin: 5, sMax: 400, lanes: [1, 8], taper: [5, 300] };
+
+/** The lane changes of one direction ("in" | "out") of a road, nearest the junction first. */
+export const laneChangesOf = (arm, dir) => (arm && Array.isArray(arm.lane_changes) ? arm.lane_changes : []).filter((c) => c.direction === dir).sort((a, b) => a.s_m - b.s_m);
+/** Lanes of one direction at the junction. */
+export const laneCountAt = (arm, dir) => (dir === "in" ? (arm.exit_only ? 0 : arm.lanes) : arm.exit_lanes);
+/** Why a direction cannot have lane changes (plain words), or null. */
+export function laneChangeBlock(arm, dir) {
+  if (!arm) return "No road selected";
+  if (!(laneCountAt(arm, dir) > 0)) return dir === "in" ? "No entry lanes on this road" : "No exit lanes on this road";
+  return null;
+}
+/** Furthest a change may be from the junction on this road (the road length minus 1 m, at most 400). */
+export const laneChangeMax = (arm) => Math.min(LANE_CHANGE.sMax, Math.max(LANE_CHANGE.sMin, Math.floor((Number(arm && arm.length_m) || DEFAULT_ARM.length_m) - 1)));
+
+/** Keep lane changes valid (mirrors the model): none for a direction without lanes, 5 m .. length - 1, no duplicates, sorted by (direction, distance). Mutates `s`. */
+export function sanitizeLaneChanges(s) {
+  for (const a of s.approaches || []) {
+    if (!Array.isArray(a.lane_changes) || !a.lane_changes.length) { if (a.lane_changes && !a.lane_changes.length) a.lane_changes = []; continue; }
+    const max = laneChangeMax(a), seen = new Set(), out = [];
+    for (const c of a.lane_changes) {
+      if (!c || (c.direction !== "in" && c.direction !== "out") || laneChangeBlock(a, c.direction)) continue;
+      const s_m = clamp(Math.round(Number(c.s_m) * 10) / 10, LANE_CHANGE.sMin, max);
+      const key = `${c.direction}:${s_m}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ s_m, direction: c.direction, lanes: clamp(Math.round(Number(c.lanes) || 1), ...LANE_CHANGE.lanes), taper_m: c.taper_m == null ? null : clamp(Number(c.taper_m), ...LANE_CHANGE.taper) });
+    }
+    out.sort((x, y) => (x.direction === y.direction ? x.s_m - y.s_m : x.direction < y.direction ? -1 : 1));
+    a.lane_changes = out;
+  }
+  return s;
+}
+
+/** A new change of `dir` on road `id`: halfway along the road (or the nearest free spot), one lane fewer than the road has there, automatic taper. */
+export function addLaneChange(scenario, id, dir) {
+  const arm = armOf(scenario, id);
+  if (!arm || (dir !== "in" && dir !== "out") || laneChangeBlock(arm, dir)) return scenario;
+  const have = laneChangesOf(arm, dir), max = laneChangeMax(arm);
+  if (have.length >= 8) return scenario;
+  let s_m = clamp(Math.round((Number(arm.length_m) || DEFAULT_ARM.length_m) / 2), LANE_CHANGE.sMin, max);
+  const taken = new Set(have.map((c) => c.s_m));
+  for (let k = 0; taken.has(s_m) && k < 80; k++) s_m = clamp(s_m + (k % 2 ? -1 : 1) * (10 * (Math.floor(k / 2) + 1)), LANE_CHANGE.sMin, max);
+  if (taken.has(s_m)) return scenario;
+  const before = have.filter((c) => c.s_m < s_m);
+  const here = before.length ? before[before.length - 1].lanes : laneCountAt(arm, dir);   // the count that holds at s_m before this change
+  const lanes = here > 1 ? here - 1 : Math.min(LANE_CHANGE.lanes[1], here + 1);
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.lane_changes = [...(a.lane_changes || []), { s_m, direction: dir, lanes, taper_m: null }];
+  sanitizeLaneChanges(s);
+  return s;
+}
+
+/** Edit change number `index` of the road's sorted lane_changes list. patch: { s_m, lanes, taper_m } (taper_m: null = automatic). Same scenario when rejected (e.g. it would sit on another change). */
+export function updateLaneChange(scenario, id, index, patch) {
+  const arm = armOf(scenario, id);
+  const list = arm && Array.isArray(arm.lane_changes) ? arm.lane_changes : [];
+  const cur = list[index];
+  if (!cur) return scenario;
+  const next = { ...cur };
+  if (patch.s_m !== undefined) {
+    const v = Number(patch.s_m);
+    if (!Number.isFinite(v)) return scenario;
+    next.s_m = clamp(Math.round(v * 10) / 10, LANE_CHANGE.sMin, laneChangeMax(arm));
+    if (list.some((c, i) => i !== index && c.direction === cur.direction && c.s_m === next.s_m)) return scenario;
+  }
+  if (patch.lanes !== undefined) { const v = Number(patch.lanes); if (!Number.isFinite(v)) return scenario; next.lanes = clamp(Math.round(v), ...LANE_CHANGE.lanes); }
+  if (patch.taper_m !== undefined) {
+    if (patch.taper_m === null) next.taper_m = null;
+    else { const v = Number(patch.taper_m); if (!Number.isFinite(v)) return scenario; next.taper_m = clamp(Math.round(v * 10) / 10, ...LANE_CHANGE.taper); }
+  }
+  if (next.s_m === cur.s_m && next.lanes === cur.lanes && next.taper_m === cur.taper_m) return scenario;
+  const s = cloneScenario(scenario);
+  const a = armOf(s, id);
+  a.lane_changes = a.lane_changes.map((c, i) => (i === index ? next : c));
+  sanitizeLaneChanges(s);
+  return s;
+}
+
+export function removeLaneChange(scenario, id, index) {
+  const arm = armOf(scenario, id);
+  if (!arm || !Array.isArray(arm.lane_changes) || !arm.lane_changes[index]) return scenario;
+  const s = cloneScenario(scenario);
+  armOf(s, id).lane_changes.splice(index, 1);
   return s;
 }

@@ -10,6 +10,7 @@
 //
 //   createNetworkSimCore: no DOM/Leaflet (what the node tests cover): network -> geometries -> net sim on a shared clock with warm-up.
 import { buildGeometry } from "./geom.js";
+import { networkGeometries } from "./lane-changes.js";
 import { laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
 import { createDebouncer, toLatLon, DEFAULT_DEBOUNCE_MS, MAX_WAIT_MS } from "./sim-layer.js";
@@ -34,7 +35,7 @@ export function createNetworkSimCore(opts = {}) {
     const next = pending || network;
     let g = pending ? null : geoms, n;
     try {
-      if (!g) { g = {}; for (const j of next.junctions) g[j.id] = buildGeometry(j.scenario); }
+      if (!g) g = networkGeometries(next, buildGeometry);   // v0.11: link roads carry automatic tapers where their lane counts differ
       n = createNetworkSim(next, g, { seed: clock.seed, timing: o.timing, demandScale: clock.demand, twShare: clock.twShare });
     } catch (e) { pending = null; lastError = e; if (!net) throw e; return; }
     lastError = null; network = next; pending = null; geoms = g; net = n; geomVersion++;

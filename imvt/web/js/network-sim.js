@@ -31,6 +31,7 @@
  *     setNetwork(network, {immediate}) (debounced rebuild, clock/speed/demand kept) and setActiveJunction(id) (highlight ring).
  */
 import { buildGeometry } from "./geom.js";
+import { linkTapersFor } from "./lane-changes.js";
 import { createSim, VEHICLE_TYPES } from "./sim.js";
 import { solveFlows, partners, armKey, linkLengthM, clone } from "./network-solve.js";
 
@@ -47,7 +48,7 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
   const flows = solveFlows(network);
   const partner = partners(network);
   const ids = network.junctions.map((j) => j.id);
-  const geoOf = (j, i) => (geometries && (Array.isArray(geometries) ? geometries[i] : geometries[j.id])) || buildGeometry(j.scenario);
+  const geoOf = (j, i) => (geometries && (Array.isArray(geometries) ? geometries[i] : geometries[j.id])) || buildGeometry(j.scenario, { links: linkTapersFor(network, j.id) });
 
   let nextId = 1;
   const idGen = { next: () => nextId++, release: () => { nextId--; } };

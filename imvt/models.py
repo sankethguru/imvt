@@ -73,6 +73,21 @@ class BusLane(BaseModel):
         return self
 
 
+class LaneChange(BaseModel):
+    """A point along a road where the lane count changes (v0.11), with a smooth taper.
+
+    `Approach.lanes` / `exit_lanes` are the counts AT the junction. A LaneChange at distance `s_m` from the junction
+    says how many lanes that direction has BEYOND that point (farther from the junction), up to the next change.
+    """
+
+    s_m: float = Field(ge=5, le=400, description="Distance from the junction along the road, in metres")
+    direction: Literal["in", "out"] = Field(description="in = traffic towards the junction, out = away from it")
+    lanes: int = Field(ge=1, le=8, description="Lane count beyond this point (farther from the junction)")
+    taper_m: float | None = Field(
+        default=None, ge=5, le=300, description="Length of the widening/narrowing; None = automatic from speed"
+    )
+
+
 class Approach(BaseModel):
     id: str = Field(min_length=1, max_length=16, description="Short unique id, e.g. 'N', 'SE', 'E2'")
     name: str = ""
@@ -95,6 +110,9 @@ class Approach(BaseModel):
             "Roads sharing a group are parallel destinations (split carriageways, service roads, parallel roads): "
             "turning traffic is shared among them. Chosen by the user; never changed by angle."
         ),
+    )
+    lane_changes: list[LaneChange] = Field(
+        default_factory=list, description="Lane count changes along the road (v0.11), per direction"
     )
     bus_lane: BusLane | None = Field(
         default=None, description="Bus-only kerbside entry lane (v0.10); needs at least 2 entry lanes"
@@ -122,6 +140,23 @@ class Approach(BaseModel):
         if self.grade_sep == "none" and self.flyover:
             self.grade_sep = "flyover"
         self.flyover = self.grade_sep != "none"
+        return self
+
+    @model_validator(mode="after")
+    def _check_lane_changes(self) -> Approach:
+        seen = set()
+        for lc in self.lane_changes:
+            if lc.s_m >= self.length_m:
+                raise ValueError(f"road {self.id}: a lane change at {lc.s_m:g} m is beyond the road's length")
+            key = (lc.direction, round(lc.s_m, 1))
+            if key in seen:
+                raise ValueError(f"road {self.id}: two {lc.direction} lane changes at {lc.s_m:g} m")
+            seen.add(key)
+            if lc.direction == "in" and self.exit_only:
+                raise ValueError(f"road {self.id}: an exit-only road has no incoming lanes to change")
+            if lc.direction == "out" and self.exit_lanes == 0:
+                raise ValueError(f"road {self.id}: an entry-only road has no outgoing lanes to change")
+        self.lane_changes.sort(key=lambda c: (c.direction, c.s_m))
         return self
 
     @model_validator(mode="after")

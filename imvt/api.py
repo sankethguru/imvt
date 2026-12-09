@@ -168,6 +168,19 @@ class NearbyResponse(BaseModel):
     links: list[NearbyLinkOut]
 
 
+class FitRoundaboutResponse(BaseModel):
+    found: bool
+    lat: float | None = Field(default=None, description="centre of the fitted ring")
+    lon: float | None = None
+    diameter_m: float | None = Field(default=None, description="outer edge of the circulating carriageway, 10-200 m")
+    fitted_radius_m: float | None = Field(default=None, description="radius of the OpenStreetMap line itself")
+    lanes: int | None = None
+    rms_m: float | None = None
+    ways: list[int] = Field(default_factory=list)
+    bridge_detected: bool = Field(default=False, description="a bridge or layer>=1 highway crosses the ring area")
+    bridge_ways: list[int] = Field(default_factory=list)
+
+
 class JunctionOption(BaseModel):
     lat: float
     lon: float
@@ -388,6 +401,19 @@ def create_app() -> FastAPI:
         except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
             return _map_unavailable(exc)
         return osm.nearby_roads(raw, lat, lon, radius_m)
+
+    @app.get("/api/fit_roundabout", response_model=FitRoundaboutResponse)
+    async def fit_roundabout(
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        radius_m: int = Query(default=int(osm.FIT_ROUNDABOUT_RADIUS_M), ge=10, le=300),
+    ) -> Any:
+        """Centre and outer diameter of the nearest OpenStreetMap roundabout ring (``found: false`` if none)."""
+        try:
+            raw = await osm.fetch_osm(lat, lon, osm.FIT_ROUNDABOUT_FETCH_M)
+        except (osm.MapServerUnavailable, httpx.HTTPError, ValueError) as exc:
+            return _map_unavailable(exc)
+        return osm.fit_roundabout(raw, lat, lon, radius_m)
 
     @app.get("/api/template", response_model=Scenario)
     def template(arms: int = Query(default=4)) -> Scenario:
