@@ -1520,8 +1520,14 @@ def test_road_card_free_left_kerb_left_and_speed_round_trip(page):
     speed = page.locator('.ime-card [data-field="speed_kmh"]')
     for el in (free, kerb, speed):
         el.wait_for(state="attached")
-    free.check(force=True)
-    kerb.check(force=True)
+    # click via the element itself: a forced pointer click can land on a card that is re-rendering (flaky in CI)
+    free.evaluate("e => { if (!e.checked) e.click(); }")
+    page.wait_for_function("window.__imvt.state.scenarios.baseline.approaches.find(a => a.id === 'N').free_left === true")
+    kerb = page.locator('.ime-card [data-field="kerb_lane_left_only"]')
+    kerb.evaluate("e => { if (!e.checked) e.click(); }")
+    page.wait_for_function(
+        "window.__imvt.state.scenarios.baseline.approaches.find(a => a.id === 'N').kerb_lane_left_only === true")
+    speed = page.locator('.ime-card [data-field="speed_kmh"]')
     speed.fill("65")
     speed.evaluate("e => e.dispatchEvent(new Event('change', { bubbles: true }))")
     page.wait_for_timeout(200)
