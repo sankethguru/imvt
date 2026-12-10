@@ -726,6 +726,45 @@ export function drawVehicle(c, v, cl, px = 0.1) {
 /** Level of detail: above LOD_COUNT vehicles (or when the caller says `lod: true`, e.g. frames are slow) vehicles are drawn as one plain rectangle each. */
 export const LOD_COUNT = 800;
 export const vehicleLod = (n, opts = {}) => (opts.lod != null ? !!opts.lod : n > LOD_COUNT);
+/** Diagnostics for tests: how many drawVehicles calls used plain blocks, and how often the mode changed from one call to the next. */
+export const lodTrace = { calls: 0, blocks: 0, switches: 0, last: null, reset() { this.calls = this.blocks = this.switches = 0; this.last = null; } };
+
+/**
+ * Level-of-detail governor (v0.13.2). One per canvas, so Option A and B (or two networks) never share state.
+ * The old rule switched on the instantaneous count (> 800) and on a frame-time average that only looked at the vehicle drawing itself:
+ * plain blocks are cheap, so the average fell under the "back to detail" mark, detail came back, got slow, and the vehicles flickered
+ * between detailed art and coloured blocks several times a second. Now:
+ *   - hysteresis on the count: blocks above `count` (800), detail again only at or below `backFactor` x count (560);
+ *   - the cost of detail is learned per vehicle (milliseconds per vehicle, smoothed over many frames, measured only in detailed mode), and detail
+ *     only returns when the vehicles now on screen would draw in under `fastMs`; going to blocks needs the smoothed detailed frame above `slowMs`;
+ *   - each mode is held for at least `minDwellMs` (2 s).
+ * `frame(n)` returns the mode for this frame; `record(ms)` reports what the vehicle drawing took. `now` is injectable for tests.
+ */
+export function createLodGovernor({ count = LOD_COUNT, backFactor = 0.7, slowMs = 20, fastMs = 12, minDwellMs = 2000, minSamples = 8, now = () => performance.now() } = {}) {
+  let lod = false, since = now() - minDwellMs, avgMs = 0, perVeh = 0, samples = 0, lastN = 0, switches = 0;
+  const flip = (to) => {
+    if (to && samples && lastN > 0) perVeh = Math.max(perVeh, avgMs / lastN);   // what detail cost just now is what detail will cost again
+    lod = to; since = now(); samples = 0; avgMs = 0; switches++; };
+  return {
+    get lod() { return lod; },
+    get switches() { return switches; },
+    get msPerVehicle() { return perVeh; },
+    frame(n) {
+      lastN = n;
+      if (now() - since < minDwellMs) return lod;
+      if (!lod) {
+        if (n > count || (samples >= minSamples && avgMs > slowMs)) flip(true);
+      } else if (n <= count * backFactor && perVeh * n < fastMs) flip(false);
+      return lod;
+    },
+    record(ms) {
+      if (lod || !(ms >= 0)) return;
+      avgMs = samples ? avgMs * 0.9 + ms * 0.1 : ms; samples++;
+      if (lastN > 0) { const p = ms / lastN; perVeh = perVeh ? perVeh * 0.95 + p * 0.05 : p; }
+    },
+    reset() { lod = false; since = now() - minDwellMs; avgMs = perVeh = 0; samples = 0; },
+  };
+}
 const LOD_TYPES = Object.keys(VEHICLE_TYPES);
 /** Simplified vehicles: a single filled rectangle, no shadow, windscreen or lights; one path per class (cars first, two-wheelers on top). Context in the metres transform. */
 function drawSimple(c, list, cl, px) {
@@ -780,6 +819,9 @@ export function drawVehicles(ctx, vehicles, tf, opts = {}) {
   const ok = (v) => want === undefined || (under(v) ? want === false : !!v.gradeSeparated === want);
   const small = (v) => v.type === "two_wheeler" || v.type === "bicycle";
   const lod = vehicleLod(vehicles.length, opts);
+  lodTrace.calls++; if (lod) lodTrace.blocks++;
+  if (lodTrace.last !== null && lodTrace.last !== lod) lodTrace.switches++;
+  lodTrace.last = lod;
   const pass = (list) => {
     if (lod && !idx) { drawSimple(ctx, list, cl, px); return; }
     for (const v of list) if (!small(v)) drawOne(v);

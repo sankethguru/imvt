@@ -7,6 +7,19 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-10
+
+### Changed
+- **Roads can be up to 2 km long** (was 400 m), so link roads between junctions can be up to about 4 km. Lane changes,
+  bus lanes and Build objects work along the whole length. Long roads start with traffic already on them, so the
+  junction is busy as soon as it loads.
+- SUMO warns when a run is too short for traffic to cross the longest road, which would undercount flow.
+
+### Fixed
+- Vehicles flickered between detailed drawings and plain colour blocks in heavy traffic. The switch now waits for a
+  clear change in load and stays put for at least 2 seconds, and a whole network switches together.
+- The Length box kept showing a value above the limit after it was corrected.
+
 ## [0.13.1] - 2026-12-09
 
 ### Added

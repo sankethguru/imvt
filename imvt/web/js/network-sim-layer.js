@@ -13,17 +13,30 @@ import { buildGeometry } from "./geom.js";
 import { networkGeometries } from "./lane-changes.js";
 import { laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
-import { createDebouncer, toLatLon, DEFAULT_DEBOUNCE_MS, MAX_WAIT_MS } from "./sim-layer.js";
+import { createDebouncer, toLatLon, DEFAULT_DEBOUNCE_MS, MAX_WAIT_MS, armTravelS } from "./sim-layer.js";
 import { createNetworkSim } from "./network-sim.js";
 import * as DR from "./draw-roads.js";
 
 export { createNetworkSim };
 const DEG = Math.PI / 180;
 export const NET_WARMUP_S = 60;
+export const NET_WARMUP_MAX_S = 300;   // v0.13.2: long roads and 2 km links: as long as a vehicle needs to drive the longest boundary road plus the longest link, at most this
+/** Warm-up for a network: the base 60 s or the time to drive the longest boundary road and then the longest link (free flow), capped at NET_WARMUP_MAX_S. */
+export function networkWarmupFor(network, base = NET_WARMUP_S, cap = NET_WARMUP_MAX_S) {
+  const linked = new Set(); let link = 0, bound = 0;
+  const arm = (j, id) => (network.junctions.find((q) => q.id === j)?.scenario.approaches || []).find((a) => a.id === id);
+  for (const l of network.links || []) {
+    linked.add(`${l.a.junction}:${l.a.arm}`); linked.add(`${l.b.junction}:${l.b.arm}`);
+    const a = arm(l.a.junction, l.a.arm), b = arm(l.b.junction, l.b.arm);
+    link = Math.max(link, (a ? armTravelS(a) : 0) + (b ? armTravelS(b) : 0));
+  }
+  for (const j of network.junctions) for (const a of j.scenario.approaches) if (a.lanes > 0 && !a.exit_only && !linked.has(`${j.id}:${a.id}`)) bound = Math.max(bound, armTravelS(a));
+  return Math.min(Math.max(base, bound + link), Math.max(base, cap));
+}
 
 /* ------------------------------------ core ------------------------------------ */
 export function createNetworkSimCore(opts = {}) {
-  const o = { seed: 1, speed: 1, demand: 1, twShare: null, warmupS: NET_WARMUP_S, debounceMs: DEFAULT_DEBOUNCE_MS, linkedTo: null, timing: null, ...opts };
+  const o = { seed: 1, speed: 1, demand: 1, twShare: null, warmupS: null, debounceMs: DEFAULT_DEBOUNCE_MS, linkedTo: null, timing: null, ...opts };
   const linked = !!o.linkedTo;
   const clock = linked ? (o.linkedTo.clock || o.linkedTo) : createSimClock({ speed: o.speed, seed: o.seed, autoplay: false, demand: o.demand, twShare: o.twShare });
   let network = o.network, pending = null, geoms = o.geometries || null, net = null, active = network.junctions[0].id;
@@ -43,7 +56,8 @@ export function createNetworkSimCore(opts = {}) {
     const inner = net.step;
     qSamples = []; nextSample = 0;
     net.step = (dt) => { inner(dt); if (net.time >= nextSample) { nextSample = net.time + 1; qSamples.push(net.stats().queue); if (qSamples.length > 120) qSamples.shift(); } };
-    for (let t = 0; t < o.warmupS; t += 0.1) inner(0.1); // start with traffic already on the road (no stats sampling)
+    const warm = o.warmupS != null ? o.warmupS : networkWarmupFor(next);
+    for (let t = 0; t < warm; t += 0.1) inner(0.1); // start with traffic already on the road (no stats sampling)
     warmedTo = net.time; rebuilds++;
   }
   const view = {
@@ -123,6 +137,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
   const ownCore = !opts.core;
   const core = opts.core || createNetworkSimCore(opts);
   const state = { asphaltOpacity: opts.asphaltOpacity == null ? 0.85 : opts.asphaltOpacity, heat: !!opts.heat, badges: opts.badges !== false, added: false, staticCanvas: null, staticKey: "", ring: true };
+  const lodGov = DR.createLodGovernor();   // v0.13.2: one mode for the whole network, with hysteresis (junctions no longer flip one by one)
   const PANE = "imvt-sim";
   const pane = map.getPane(PANE) || map.createPane(PANE);
   pane.style.zIndex = 420; pane.style.pointerEvents = "none";
@@ -200,16 +215,21 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(state.staticCanvas, 0, 0);
     const st = state.badges ? net.stats() : null;
+    let nVeh = 0; for (const j of core.network.junctions) nVeh += net.sims[j.id].vehicles.length;
+    const lod = lodGov.frame(nVeh); let vehMs = 0;
     for (const j of core.network.junctions) {
       const g = core.geometries[j.id], tf = tfs.get(j.id), sim = net.sims[j.id];
       if (j.scenario.objects && j.scenario.objects.length && typeof DR.drawObjects === "function") DR.drawObjects(ctx, g, j.scenario, { tf, palette: cl, layer: "live", time: sim.time });
       DR.drawSignals(ctx, g, (k) => sim.signalState(k), tf, { palette: cl });
       if (state.heat) DR.drawHeat(ctx, sim.vehicles, tf);
-      DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry: g });
-      if (DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g }); }
+      const tv0 = performance.now();
+      DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry: g, lod });
+      vehMs += performance.now() - tv0;
+      if (DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
       if (st) drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);
       if (state.ring && j.id === core.active && core.network.junctions.length > 1) drawRing(ctx, g, tf);
     }
+    lodGov.record(vehMs);
     if (st) drawSpillback(ctx, st, tfs, cl);
   }
   core.handlers.draw = draw;
@@ -280,6 +300,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     setLaneDiscipline: (x) => core.setLaneDiscipline(x),
     get laneDiscipline() { return core.laneDiscipline; },
     reset: (seed) => core.reset(seed),
+    get lod() { return lodGov.lod; },
     stats: () => core.stats(), onTick: (fn) => core.onTick(fn),
     getNetwork: () => core.network, getGeometry: (id) => core.geometries[id || core.active],
     get rebuilds() { return core.rebuilds; },

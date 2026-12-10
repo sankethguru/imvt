@@ -69,7 +69,7 @@ test("connect snaps both ends to the midpoint and refuses bad links", () => {
   assert.ok(Math.abs(linkLength(r.network, r.network.links[0]) - (260 - 2 * r.network.junctions[0].scenario.approaches[0].length_m * 0 - 0)) < 80);
   assert.match(connectArms(r.network, { junction: "J1", arm: "E" }, { junction: "J3", arm: "N" }).error, /already linked/);
   assert.match(connectArms(net, { junction: "J1", arm: "E" }, { junction: "J1", arm: "W" }).error, /different junction/);
-  const far = addJunction(scenarioToNetwork(at(12.9716, 77.5946)), at(12.9716 + 0.02, 77.5946)).network;
+  const far = addJunction(scenarioToNetwork(at(12.9716, 77.5946)), at(12.9716 + 0.05, 77.5946)).network;
   assert.match(connectArms(far, { junction: "J1", arm: "N" }, { junction: "J2", arm: "S" }).error, /Too far/);
 });
 

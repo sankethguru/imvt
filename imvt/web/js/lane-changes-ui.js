@@ -38,7 +38,7 @@ export function createLaneChangeUi({ h, icon, ICONS, getScenario, getSelected, c
     r.lanesVal = h("output", { class: "ime-val lc-lanes-val", text: "–" });
     r.lanesMinus = h("button", { type: "button", class: "ime-step", "aria-label": `${label} change: fewer lanes beyond`, onclick: () => edit(r, { lanes: cur(r).lanes - 1 }, "lc-lanes") }, icon(["M6 12h12"], 18));
     r.lanesPlus = h("button", { type: "button", class: "ime-step", "aria-label": `${label} change: more lanes beyond`, onclick: () => edit(r, { lanes: cur(r).lanes + 1 }, "lc-lanes") }, icon(ICONS.add, 18));
-    r.dist = h("input", { type: "number", min: 5, max: 400, step: 1, class: "ime-num lc-num", "data-field": "lc_s", "aria-label": `${label} change: distance from the junction in metres`,
+    r.dist = h("input", { type: "number", min: 5, max: 2000, step: 1, class: "ime-num lc-num", "data-field": "lc_s", "aria-label": `${label} change: distance from the junction in metres`,
       onchange: () => { const v = Number(r.dist.value); if (r.dist.value === "" || !Number.isFinite(v)) return refresh(); edit(r, { s_m: v }); } });
     r.auto = h("button", { type: "button", class: "ime-seg lc-auto", "data-val": "auto", "aria-pressed": "true", onclick: () => edit(r, { taper_m: null }) });
     r.custom = h("button", { type: "button", class: "ime-seg lc-custom", "data-val": "custom", "aria-pressed": "false", text: "Custom",

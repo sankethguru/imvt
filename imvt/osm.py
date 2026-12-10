@@ -1241,7 +1241,7 @@ def bus_stops(osm: dict, sc: Scenario) -> list[Placement]:
         out.append(
             Placement(
                 id=f"bus_stop_{len(out) + 1}", type="bus_stop", road=road, side=side,  # type: ignore[arg-type]
-                s_m=round(min(400.0, max(0.0, s)), 1), stop_kind=kind,  # type: ignore[arg-type]
+                s_m=round(min(2000.0, max(0.0, s)), 1), stop_kind=kind,  # type: ignore[arg-type]
             )
         )
         if len(out) >= BUS_STOP_LIMIT:
@@ -1508,7 +1508,7 @@ def nearby_junctions(
         cb = (scenarios[j].lat or 0.0, scenarios[j].lon or 0.0)
         path = [ca, *[net.coords[n] for n in ch.nodes], cb]
         total = sum(haversine_m(*p, *q) for p, q in zip(path, path[1:], strict=False))
-        half = min(400.0, max(NEARBY_MIN_ARM_M, total / 2.0))
+        half = min(2000.0, max(NEARBY_MIN_ARM_M, total / 2.0))
         mid = _point_along(path, total / 2.0)
         links.append(
             NearbyLink(

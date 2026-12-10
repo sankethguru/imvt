@@ -90,10 +90,10 @@ test("deleteArm removes movements and phase refs, re-creates phases if emptied",
 test("setArmBearing keeps ids stable, adds newly possible movements, clamps length", () => {
   const T = blank([0, 90, 270]);
   const s = E.addArm(T, 180);
-  const t = E.setArmBearing(s, "S", 200, 500);
+  const t = E.setArmBearing(s, "S", 200, 2500);
   ok(t);
   const a = t.approaches.find((x) => x.id === "S");
-  assert.equal(a.bearing_deg, 200); assert.equal(a.length_m, 400);
+  assert.equal(a.bearing_deg, 200); assert.equal(a.length_m, 2000);
   assert.equal(E.setArmBearing(s, "S", 92), s, "within 15 deg of E");
   assert.equal(E.setArmBearing(s, "S", 180), s, "no change");
   assert.equal(E.setArmBearing(s, "S", 190, 10).approaches.find((x) => x.id === "S").length_m, 40);
@@ -214,7 +214,7 @@ test("random edit sequences always stay valid and geometry-buildable", () => {
     else if (k === 5) s = E.setOneWay(s, id, ["both", "entry", "exit"][Math.floor(rnd() * 3)]);
     else if (k === 6) s = E.setFreeLeft(s, id, rnd() < 0.5);
     else if (k === 7) s = E.setControl(s, ["signal", "roundabout", "uncontrolled"][Math.floor(rnd() * 3)]);
-    else s = E.setLength(s, id, rnd() * 500);
+    else s = E.setLength(s, id, rnd() * 2500);
     assert.deepEqual(E.validateModel(s), [], `step ${i}`);
     assert.equal(unservedMovements(s).length, 0, `unserved at step ${i}`);
     assert.ok(s.control.type !== "signal" || s.control.phases.length > 0 || !s.movements.length);
@@ -277,14 +277,14 @@ test("deleteShapePoint / straighten", () => {
   assert.deepEqual(arm(E.deleteShapePoint(E.deleteShapePoint(one, "E", 0), "E", 0), "E").shape, []);
 });
 
-test("shape limits: max 20 points, within 500 m; validateModel flags violations", () => {
+test("shape limits: max 20 points, within 2000 m; validateModel flags violations", () => {
   let t = blank();
   t = E.insertShapePoint(t, "N", 0, [0, 40]);
   for (let i = 1; i < 20; i++) t = E.insertShapePoint(t, "N", i, [i, 40 + i]);
   assert.equal(arm(t, "N").shape.length, 20);
   assert.equal(E.insertShapePoint(t, "N", 5, [3, 3 + 40]), t);
   const far = E.moveShapePoint(t, "N", 19, [9000, -9000]);
-  assert.deepEqual(arm(far, "N").shape[19], [500, -500]);
+  assert.deepEqual(arm(far, "N").shape[19], [2000, -2000]);
   ok(far);
   const bad = JSON.parse(JSON.stringify(t));
   bad.approaches[0].shape.push([0, 0]);
@@ -314,9 +314,9 @@ test("objects: add, update (clamped), move, remove; old files without objects wo
   assert.notEqual(a, s); assert.equal(s.objects, undefined); assert.equal(E.getObjects(a).length, 1);
   assert.equal(E.addObject(a, stop), a, "duplicate id is rejected");
   assert.equal(E.addObject(a, { ...stop, id: "zz", road: "Q" }), a, "unknown road is rejected");
-  const b = E.updateObject(a, "bs1", { buses_per_hour: 9999, stop_share: { car: 3 }, dwell_s: { bus: -5 }, s_m: 410 });
+  const b = E.updateObject(a, "bs1", { buses_per_hour: 9999, stop_share: { car: 3 }, dwell_s: { bus: -5 }, s_m: 2410 });
   const o = E.getObject(b, "bs1");
-  assert.equal(o.buses_per_hour, 600); assert.equal(o.stop_share.car, 1); assert.equal(o.stop_share.bus, 1); assert.equal(o.dwell_s.bus, 0); assert.equal(o.s_m, 400);
+  assert.equal(o.buses_per_hour, 600); assert.equal(o.stop_share.car, 1); assert.equal(o.stop_share.bus, 1); assert.equal(o.dwell_s.bus, 0); assert.equal(o.s_m, 2000);
   assert.equal(E.getObject(a, "bs1").s_m, 25);
   assert.equal(E.updateObject(a, "bs1", { s_m: 25 }), a, "no-op returns the same scenario");
   assert.equal(E.getObject(E.moveObject(a, "bs1", 40.26), "bs1").s_m, 40.3);
@@ -421,8 +421,8 @@ test("setRoadEnd: snap modes (Off / 1 / 5 degrees), sub-metre moves, clamps and 
   assert.equal(arm(E.setRoadEnd(s, "N", pt, { snap: 5 }), "N").bearing_deg, 25);
   assert.equal(arm(E.setRoadEnd(s, "N", pt, { snap: 0 }), "N").bearing_deg, 23.4);
   assert.equal(E.setRoadEnd(s, "N", [95, 5]), s, "near E: too close to another road");
-  const far = E.setRoadEnd(s, "N", [0, 900]);
-  assert.equal(lenOf(far, "N"), 400, "clamped to the maximum length");
+  const far = E.setRoadEnd(s, "N", [0, 2900]);
+  assert.equal(lenOf(far, "N"), 2000, "clamped to the maximum length");
   const near = E.setRoadEnd(s, "N", [0, 20]);
   assert.equal(lenOf(near, "N"), 40);
   // a 0.5 m move of the end gives a different length

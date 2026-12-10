@@ -48,7 +48,7 @@ def test_bus_lane_defaults_and_validation():
     with pytest.raises(ValidationError):
         BusLane(compliance=1.2)
     with pytest.raises(ValidationError):
-        BusLane(start_m=401)
+        BusLane(start_m=2001)
     with pytest.raises(ValidationError):
         Approach(id="N", bearing_deg=0, lanes=1, bus_lane=BusLane())
     a = Approach(id="N", bearing_deg=0, lanes=2, bus_lane=BusLane(start_m=290))

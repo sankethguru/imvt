@@ -14,7 +14,7 @@ import { buildGeometry } from "./geom.js";
 import { createSim, laneMarkingAlpha } from "./sim.js";
 import { createSimClock } from "./sim-view.js";
 import * as DR from "./draw-roads.js";
-import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot, vehicleLod } from "./draw-roads.js";
+import { roadPalette, drawRoads, drawDeck, hasDecks, drawSignals, drawVehicles, drawHeat, rrect, armFar, chipSpot, createLodGovernor } from "./draw-roads.js";
 
 /* geo.js (Agent E) with a local fallback of the same signature so this module never fails to load. */
 let geo;
@@ -46,6 +46,20 @@ export function paintVehicleCounter(stripEl, st) {
 export const DEFAULT_DEBOUNCE_MS = 120;
 export const MAX_WAIT_MS = 300;
 export const WARMUP_S = 30;
+export const WARMUP_MAX_S = 240;   // v0.13.2: long roads (up to 2 km) warm up for as long as a vehicle needs to drive the road, but no longer than this
+const FREE_FLOW_FRACTION = 0.85;   // mean free-flow speed as a share of the limit
+/** Seconds a vehicle needs to drive an arm (entry side) at free flow: where traffic starts at the far end, this is how long the junction sees an empty road. */
+export const armTravelS = (a) => (Number(a.length_m) || 120) / ((Math.max(5, Number(a.speed_kmh) || 40) / 3.6) * FREE_FLOW_FRACTION);
+/**
+ * Warm-up for a scenario: the base (30 s) or, on a long road, the time to drive its longest entry arm (so vehicles are already near the junction at 1x),
+ * capped at WARMUP_MAX_S. `skip` = ids of arms that are link roads (they get traffic from the neighbour, not from the far end).
+ * Chosen over pre-filling the road: the same physics runs, the books balance (spawned = exited + in network), and it costs ~0.1-0.4 s of CPU once per rebuild.
+ */
+export function warmupFor(scenario, base = WARMUP_S, cap = WARMUP_MAX_S, skip = null) {
+  let t = 0;
+  for (const a of (scenario && scenario.approaches) || []) if (a.lanes > 0 && !a.exit_only && !(skip && skip.has(a.id))) t = Math.max(t, armTravelS(a));
+  return Math.min(Math.max(base, t), Math.max(base, cap));
+}
 
 /** Trailing debounce with a max wait, injectable timers (for tests). */
 export function createDebouncer(fn, { wait = DEFAULT_DEBOUNCE_MS, maxWait = MAX_WAIT_MS, timers = null, now = () => Date.now() } = {}) {
@@ -68,7 +82,7 @@ export function createDebouncer(fn, { wait = DEFAULT_DEBOUNCE_MS, maxWait = MAX_
 
 /* ------------------------------------ core ------------------------------------ */
 export function createSimCore(opts = {}) {
-  const o = { seed: 1, speed: 1, demand: 1, twShare: null, warmupS: WARMUP_S, debounceMs: DEFAULT_DEBOUNCE_MS, linkedTo: null, timing: null, ...opts };
+  const o = { seed: 1, speed: 1, demand: 1, twShare: null, warmupS: null, debounceMs: DEFAULT_DEBOUNCE_MS, linkedTo: null, timing: null, ...opts };
   const linked = !!o.linkedTo;
   const clock = linked ? (o.linkedTo.clock || o.linkedTo)
     : createSimClock({ speed: o.speed, seed: o.seed, autoplay: false, demand: o.demand, twShare: o.twShare });
@@ -96,7 +110,8 @@ export function createSimCore(opts = {}) {
       inner(dt);
       if (sim.time >= nextSample) { nextSample = sim.time + 1; qSamples.push(sim.stats().queue); if (qSamples.length > 120) qSamples.shift(); }
     };
-    for (let t = 0; t < o.warmupS; t += 0.1) sim.step(0.1); // start with traffic already on the road
+    const warm = o.warmupS != null ? o.warmupS : warmupFor(next);
+    for (let t = 0; t < warm; t += 0.1) sim.step(0.1); // start with traffic already on the road
     warmedTo = sim.time;
     rebuilds++;
   }
@@ -183,8 +198,9 @@ export function createSimLayer(L, map, opts = {}) {
   const state = {
     asphaltOpacity: opts.asphaltOpacity == null ? 0.85 : opts.asphaltOpacity,
     heat: !!opts.heat, badges: opts.badges !== false, added: false, dpr: 1,
-    staticCanvas: null, staticKey: "", deckCanvas: null, deckKey: "", lastDraw: 0, frameMs: 0, lod: false,
+    staticCanvas: null, staticKey: "", deckCanvas: null, deckKey: "", lastDraw: 0,
   };
+  const lodGov = createLodGovernor();   // v0.13.2: hysteresis + minimum dwell, one per canvas (A and B never share it)
   const PANE = "imvt-sim";
   const pane = map.getPane(PANE) || map.createPane(PANE);
   pane.style.zIndex = 420; pane.style.pointerEvents = "none";
@@ -247,7 +263,7 @@ export function createSimLayer(L, map, opts = {}) {
     drawSignals(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (state.heat) drawHeat(ctx, sim.vehicles, tf);
     const tv0 = performance.now();
-    const lod = state.lod || vehicleLod(sim.vehicles.length);
+    const lod = lodGov.frame(sim.vehicles.length);
     drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, lod });
     if (hasDecks(geometry)) {
       if (state.deckKey !== key) {
@@ -260,9 +276,7 @@ export function createSimLayer(L, map, opts = {}) {
     }
     if (state.badges) drawQueueBadges(ctx, geometry, sim.live(), tf, cl);
     state.lastDraw = performance.now();
-    // level of detail: frames slower than 20 ms switch to plain rectangles (back to full detail below 12 ms)
-    state.frameMs = state.frameMs * 0.8 + (state.lastDraw - tv0) * 0.2;
-    if (state.frameMs > 20) state.lod = true; else if (state.frameMs < 12 && state.lod && sim.vehicles.length <= 800) state.lod = false;
+    lodGov.record(state.lastDraw - tv0);   // level of detail: see createLodGovernor (draw-roads.js)
   }
   core.handlers.draw = draw;
 
@@ -326,6 +340,7 @@ export function createSimLayer(L, map, opts = {}) {
     setLaneDiscipline: (x) => core.setLaneDiscipline(x),
     get laneDiscipline() { return core.laneDiscipline; },
     reset: (seed) => core.reset(seed),
+    get lod() { return lodGov.lod; },
     stats: () => core.stats(),
     onTick: (fn) => core.onTick(fn),
     getScenario: () => core.scenario,

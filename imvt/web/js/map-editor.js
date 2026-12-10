@@ -306,7 +306,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         lcs.forEach((c, idx) => {
           const label = `${c.direction === "in" ? "Incoming" : "Outgoing"} lane change, ${c.s_m} metres from the junction`;
           const m = L.marker([0, 0], { draggable: true, keyboard: false, autoPan: false, zIndexOffset: 940,
-            icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="lc-handle" data-dir="${c.direction}" data-idx="${idx}" tabindex="0" role="slider" aria-label="${label}" aria-valuemin="5" aria-valuemax="400" title="Drag along the road to move this lane change. Arrow keys nudge 1 m when focused."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
+            icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="lc-handle" data-dir="${c.direction}" data-idx="${idx}" tabindex="0" role="slider" aria-label="${label}" aria-valuemin="5" aria-valuemax="2000" title="Drag along the road to move this lane change. Arrow keys nudge 1 m when focused."><span></span></div>`, iconSize: [44, 44], iconAnchor: [22, 22] }) });
           wireLaneHandle(m, a.id, idx);
           laneMarkers.set(`${a.id}:${idx}`, m);
           gHandles.addLayer(m);
@@ -812,7 +812,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const [x, y] = toXY(o, latlng.lat, latlng.lng);
     const dist = Math.hypot(x, y);
     const b = snapAngle(bearingOfXY(x, y), snapNow(free));
-    return { b, dist, length: dist < 60 ? 120 : clamp(Math.round((dist - 15) / 5) * 5, 40, 400) };
+    return { b, dist, length: dist < 60 ? 120 : clamp(Math.round((dist - 15) / 5) * 5, 40, 2000) };
   }
   function onMapClick(ev) {
     if (!visible) return;
@@ -1073,8 +1073,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     buildBusSection();
     ui.lane = createLaneChangeUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.11 lane changes
     ui.flare = createFlareUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.12 flares + corner
-    ui.length = h("input", { type: "number", min: 40, max: 400, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
-      onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); } });
+    ui.length = h("input", { type: "number", min: 40, max: 2000, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
+      onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); const a2 = scenario().approaches.find((x) => x.id === selected); if (a2) ui.length.value = String(+(+a2.length_m).toFixed(2)); } });   // show the clamped value even while the box has focus
     ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
       onchange: () => setBearingTo(ui.bearing.value) });
     ui.speed = h("input", { type: "number", min: 10, max: 120, step: 5, class: "ime-num ime-speed", "data-field": "speed_kmh", "aria-label": "Speed limit in km/h",
@@ -1148,7 +1148,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
   /** The "Bus lane" section of the road card (v0.10): checkbox, whole / part of the road, the two distances and how strictly other traffic obeys it. */
   function buildBusSection() {
-    const numField = (field, label, which) => h("input", { type: "number", min: 0, max: 400, step: 1, class: "ime-num bus-num", "data-field": field, "aria-label": label,
+    const numField = (field, label, which) => h("input", { type: "number", min: 0, max: 2000, step: 1, class: "ime-num bus-num", "data-field": field, "aria-label": label,
       onchange: () => { const raw = ui[which].value, v = Number(raw); if (raw === "" || !Number.isFinite(v)) return syncCard(); commit(E.setBusLaneSpan(scenario(), selected, which === "busStart" ? { start_m: v } : { end_m: v })); syncCard(); } });
     ui.busOn = h("input", { type: "checkbox", role: "switch", "data-field": "bus_lane", "aria-label": "Bus lane",
       onchange: () => { const a = arm(); if (!commit(E.setBusLane(scenario(), selected, ui.busOn.checked), a ? E.busLaneBlock(scenario(), a) : null)) syncCard(); } });
@@ -1197,9 +1197,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const whole = bl.start_m == null;
     for (const b of ui.busLen) b.setAttribute("aria-pressed", String(b.dataset.val === (whole ? "whole" : "part")));
     ui.busStart.disabled = whole;
-    ui.busStart.max = String(Math.min(400, Math.round(a.length_m)));
+    ui.busStart.max = String(Math.min(2000, Math.round(a.length_m)));
     ui.busEnd.max = String(Math.max(0, Math.min(200, Math.round(a.length_m) - 10)));
-    if (document.activeElement !== ui.busStart) ui.busStart.value = String(whole ? Math.min(400, Math.round(a.length_m)) : bl.start_m);
+    if (document.activeElement !== ui.busStart) ui.busStart.value = String(whole ? Math.min(2000, Math.round(a.length_m)) : bl.start_m);
     if (document.activeElement !== ui.busEnd) ui.busEnd.value = String(bl.end_m);
     ui.busComply.value = String(Math.round(bl.compliance * 100));
     ui.busComplyVal.textContent = `${Math.round(bl.compliance * 100)}%`;

@@ -28,7 +28,7 @@
  */
 import { createSim, VEHICLE_TYPES, laneMarkingAlpha } from "./sim.js";
 import * as DR from "./draw-roads.js";
-import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot, vehicleLod } from "./draw-roads.js";
+import { roadPalette, makeTransform, drawRoads, drawDeck, hasDecks, drawSignals as drawSignalsShared, drawVehicles, drawHeat as drawHeatShared, rrect, chipSpot, createLodGovernor } from "./draw-roads.js";
 
 const DT = 0.1;
 
@@ -155,7 +155,7 @@ export function createSimView(container, scenario, geometry, opts = {}) {
   let layer = null, deckLayer = null; // static background caches
   let sim = null;
   let lastFrameDraw = 0;
-  const state = { frameMs: 0, lod: false };   // level of detail: plain rectangles when frames are slow or there are > 800 vehicles
+  const lodGov = createLodGovernor();   // level of detail: plain rectangles for heavy traffic, with hysteresis (see draw-roads.js)
 
   const colours = () => roadPalette(isDark() ? "dark" : "light");
 
@@ -246,14 +246,13 @@ export function createSimView(container, scenario, geometry, opts = {}) {
     if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignalsShared(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
     if (heat) drawHeatShared(ctx, sim.vehicles, tf);
-    const lod = state.lod || vehicleLod(sim.vehicles.length);
+    const lod = lodGov.frame(sim.vehicles.length);
     const tv0 = performance.now();
     drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry, lod });
     if (deckLayer === null) deckLayer = buildDeckLayer() || false;
     if (deckLayer) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(deckLayer, 0, 0); }
     drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry, lod });
-    state.frameMs = state.frameMs * 0.8 + (performance.now() - tv0) * 0.2;
-    if (state.frameMs > 20) state.lod = true; else if (state.frameMs < 12 && sim.vehicles.length <= 800) state.lod = false;
+    lodGov.record(performance.now() - tv0);
     drawHud(ctx, cl);
     const now = performance.now();
     if (force === true || !clock.playing || now - lastFrameDraw > 100) { lastFrameDraw = now; updateMetrics(); }

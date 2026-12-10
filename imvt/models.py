@@ -55,7 +55,7 @@ class BusLane(BaseModel):
     """A bus-only kerbside entry lane on one road (v0.10). Buses only; signals are the same for everyone."""
 
     start_m: float | None = Field(
-        default=None, ge=0, le=400,
+        default=None, ge=0, le=2000,
         description="Distance from the junction where the bus lane begins (upstream end). None = the whole road.",
     )
     end_m: float = Field(
@@ -80,7 +80,7 @@ class LaneChange(BaseModel):
     says how many lanes that direction has BEYOND that point (farther from the junction), up to the next change.
     """
 
-    s_m: float = Field(ge=5, le=400, description="Distance from the junction along the road, in metres")
+    s_m: float = Field(ge=5, le=2000, description="Distance from the junction along the road, in metres")
     direction: Literal["in", "out"] = Field(description="in = traffic towards the junction, out = away from it")
     lanes: int = Field(ge=1, le=8, description="Lane count beyond this point (farther from the junction)")
     taper_m: float | None = Field(
@@ -124,7 +124,7 @@ class Approach(BaseModel):
     )
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
-    length_m: float = Field(default=120, ge=40, le=400, description="Drawn/simulated arm length")
+    length_m: float = Field(default=120, ge=40, le=2000, description="Drawn/simulated arm length (v0.13.2: up to 2 km)")
     attach_offset_m: tuple[float, float] = Field(
         default=(0.0, 0.0),
         description="Where this road joins the junction, in local metres (x east, y north) from the junction centre",
@@ -219,8 +219,8 @@ class Placement(BaseModel):
     type: PlacementType
     road: str
     side: Literal["entry", "exit"] = "entry"
-    s_m: float = Field(default=30, ge=0, le=400)
-    length_m: float = Field(default=0, ge=0, le=400)
+    s_m: float = Field(default=30, ge=0, le=2000)
+    length_m: float = Field(default=0, ge=0, le=2000)
     lanes: list[int] = Field(default_factory=list, description="Lane indices covered (0 = kerbside); barricades only")
     # bus stop
     stop_kind: Literal["kerbside", "bay"] = "kerbside"
@@ -311,8 +311,8 @@ class Scenario(BaseModel):
             if abs(ox) > 150 or abs(oy) > 150:
                 raise ValueError(f"approach {a.id}: joining point is more than 150 m from the junction centre")
             for x, y in a.shape:
-                if abs(x) > 500 or abs(y) > 500:
-                    raise ValueError(f"approach {a.id}: shape point ({x}, {y}) is more than 500 m from the junction")
+                if abs(x) > 2000 or abs(y) > 2000:
+                    raise ValueError(f"approach {a.id}: shape point ({x}, {y}) is more than 2 km from the junction")
         oids: set[str] = set()
         for o in self.objects:
             if o.id in oids:

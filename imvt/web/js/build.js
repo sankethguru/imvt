@@ -482,12 +482,12 @@ export function createBuildTool(opts) {
       ui.lline = h("div", { class: "ime-segs", role: "group", "aria-label": "Lane line" });
       ui.llineHelp = h("div", { class: "ime-sub imb-dv-help" });
       rows.push(ui.dstyle.row, ui.dstyleHelp, h("div", { class: "ime-row col" }, h("span", { class: "ime-lbl", text: "Lane line (lanes numbered from the kerb)" }), ui.lline, ui.llineHelp));
-      ui.pos = numField("Start", () => cur().s_m, O.MIN_S, 400, 1, (v) => edit({ s_m: clamp(Math.round(v), O.MIN_S, 400) }), "m");
-    } else ui.pos = numField("Distance from the stop line", () => cur().s_m, 0, 400, 5, (v) => edit({ s_m: clamp(Math.round(v), 0, 400) }), "m");
+      ui.pos = numField("Start", () => cur().s_m, O.MIN_S, 2000, 1, (v) => edit({ s_m: clamp(Math.round(v), O.MIN_S, 2000) }), "m");
+    } else ui.pos = numField("Distance from the stop line", () => cur().s_m, 0, 2000, 5, (v) => edit({ s_m: clamp(Math.round(v), 0, 2000) }), "m");
     rows.push(ui.pos.row);
     if (O.isStretch(o.type)) {
       const lstep = o.type === "lane_divider" ? 1 : 5;
-      ui.len = numField("Length", () => cur().length_m, O.MIN_STRETCH, 400, lstep, (v) => edit({ length_m: clamp(Math.round(v), O.MIN_STRETCH, 400) }), "m");
+      ui.len = numField("Length", () => cur().length_m, O.MIN_STRETCH, 2000, lstep, (v) => edit({ length_m: clamp(Math.round(v), O.MIN_STRETCH, 2000) }), "m");
       rows.push(ui.len.row);
     }
     if (o.type === "barricade") {
@@ -606,7 +606,7 @@ export function createBuildTool(opts) {
     const end = o.s_m + o.length_m;
     s = Math.round(s);
     if (which === "start") { const ns = clamp(s, O.MIN_S, end - O.MIN_STRETCH); return { ...o, s_m: ns, length_m: end - ns }; }
-    const ne = clamp(s, o.s_m + O.MIN_STRETCH, Math.min(arm ? arm.length : 400, o.s_m + O.MAX_STRETCH));
+    const ne = clamp(s, o.s_m + O.MIN_STRETCH, Math.min(arm ? arm.length : 2000, o.s_m + O.MAX_STRETCH));
     return { ...o, length_m: ne - o.s_m };
   }
   function placeHandles(o, sh) {
@@ -716,7 +716,7 @@ export function createBuildTool(opts) {
     if (selectedId && e.key.startsWith("Arrow") && !item) {
       const o = E.getObject(scenario(), selectedId);
       const d = e.key === "ArrowUp" || e.key === "ArrowRight" ? 1 : e.key === "ArrowDown" || e.key === "ArrowLeft" ? -1 : 0;
-      if (o && d) { edit({ s_m: clamp(Math.round(o.s_m + d * (e.shiftKey ? 5 : 1)), 0, 400) }); return true; }
+      if (o && d) { edit({ s_m: clamp(Math.round(o.s_m + d * (e.shiftKey ? 5 : 1)), 0, 2000) }); return true; }
     }
     return false;
   }

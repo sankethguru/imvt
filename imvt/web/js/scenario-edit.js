@@ -6,10 +6,10 @@ import { destination, buildGeometry, armPoint } from "./geom.js";
 import { gradeSepOf } from "./destinations.js";
 import { bearingOfXY, snapAngle, toLatLon, toXY } from "./geo.js";
 
-export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 400] };
+export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 2000] };
 export const DEFAULT_ARM = { lanes: 2, exit_lanes: 2, lane_width_m: 3.5, length_m: 120, median_m: 0 };
 export const MAX_SHAPE_POINTS = 20;  // mirrors imvt/models.py Approach.shape
-export const SHAPE_LIMIT_M = 500;
+export const SHAPE_LIMIT_M = 2000;   // v0.13.2: mirrors imvt/models.py Approach.shape (a road is up to 2 km long)
 export const MIN_SHAPE_RADIUS_M = 4; // first breakpoint must be at least this far from the centre
 export const MAX_ROADS = 12;         // mirrors the validator in imvt/models.py
 export const MAX_OFFSET_M = 150;     // attach_offset_m limit
@@ -132,7 +132,7 @@ function finish(s) {
 }
 
 /* ---------- bus lane (v0.10): a buses-only kerbside entry lane on part or all of a road ---------- */
-export const BUS_LANE = { defaultStart: 290, defaultEnd: 30, defaultCompliance: 0.7, minLength: 10, maxStart: 400, maxEnd: 200 };
+export const BUS_LANE = { defaultStart: 290, defaultEnd: 30, defaultCompliance: 0.7, minLength: 10, maxStart: 2000, maxEnd: 200 };
 
 /** Why a road cannot have a bus lane (plain words), or null when it can. */
 export function busLaneBlock(scenario, arm) {
@@ -144,7 +144,7 @@ export function busLaneBlock(scenario, arm) {
   return null;
 }
 
-/** A valid bus lane for road `a`: end 0-200 m, start null (whole road) or from end + 10 m up to the road length (max 400), compliance 0-1. */
+/** A valid bus lane for road `a`: end 0-200 m, start null (whole road) or from end + 10 m up to the road length (max 2000), compliance 0-1. */
 export function normBusLane(bl, a, prefer = "end") {
   const len = Math.max(LIMITS.length[0], Number(a.length_m) || DEFAULT_ARM.length_m);
   const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : d);
@@ -350,7 +350,7 @@ export function moveRoadPoint(scenario, id, index, dx, dy, opts = {}) {
   return setRoadEnd(scenario, id, [e[0] + dx, e[1] + dy], { ...opts, stopDist: D });
 }
 
-/** Exact length of a straight road in metres (0.01 m resolution, 40-400). A curved road's length follows its breakpoints (rejected). */
+/** Exact length of a straight road in metres (0.01 m resolution, 40-2000). A curved road's length follows its breakpoints (rejected). */
 export function setLengthExact(scenario, id, length_m) {
   const arm = armOf(scenario, id);
   if (!arm || isCurved(arm) || !Number.isFinite(Number(length_m))) return scenario;
@@ -868,7 +868,7 @@ export function validateModel(s) {
     if (!a.id || a.id.length > 16) bad.push(`bad id ${a.id}`);
     if (!(a.bearing_deg >= 0 && a.bearing_deg < 360)) bad.push(`${a.id} bearing ${a.bearing_deg}`);
     range(`${a.id}.lanes`, a.lanes, 0, 8); range(`${a.id}.exit_lanes`, a.exit_lanes, 0, 8);
-    range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, 40, 400);
+    range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, 40, 2000);
     if (a.role && !["main", "service"].includes(a.role)) bad.push(`${a.id}: role ${a.role}`);
     if (a.role === "service" && !ids.includes(a.service_of)) bad.push(`${a.id}: service_of ${a.service_of} is not a road`);
     if (a.attach_offset_m && (Math.abs(a.attach_offset_m[0]) > MAX_OFFSET_M || Math.abs(a.attach_offset_m[1]) > MAX_OFFSET_M)) bad.push(`${a.id}: joining point beyond ${MAX_OFFSET_M} m`);
@@ -906,7 +906,7 @@ export function createHistory(limit = 50) {
 
 /* ------------------------------------------------------------------ built objects (Build palette) */
 export const MAX_OBJECTS = 200;
-export const OBJECT_LIMITS = { s_m: [0, 400], length_m: [0, 400], speed_kmh: [5, 60], buses_per_hour: [0, 600], share: [0, 1], dwell_s: [0, 600] };
+export const OBJECT_LIMITS = { s_m: [0, 2000], length_m: [0, 2000], speed_kmh: [5, 60], buses_per_hour: [0, 600], share: [0, 1], dwell_s: [0, 600] };
 const OBJECT_TYPES = ["bus_stop", "barricade", "median_barrier", "kerb_railing", "speed_breaker", "lane_divider"];
 const STOP_CLASSES = ["bus", "auto", "taxi", "car", "two_wheeler"];
 
@@ -1007,7 +1007,7 @@ export function clearObjects(scenario, roadId = null) {
 /* =====================================================================================================================
    v0.11 lane changes: where the number of lanes along a road changes (Approach.lane_changes, see lane-changes.js)
    ===================================================================================================================== */
-export const LANE_CHANGE = { sMin: 5, sMax: 400, lanes: [1, 8], taper: [5, 300] };
+export const LANE_CHANGE = { sMin: 5, sMax: 2000, lanes: [1, 8], taper: [5, 300] };
 
 /** The lane changes of one direction ("in" | "out") of a road, nearest the junction first. */
 export const laneChangesOf = (arm, dir) => (arm && Array.isArray(arm.lane_changes) ? arm.lane_changes : []).filter((c) => c.direction === dir).sort((a, b) => a.s_m - b.s_m);
@@ -1019,7 +1019,7 @@ export function laneChangeBlock(arm, dir) {
   if (!(laneCountAt(arm, dir) > 0)) return dir === "in" ? "No entry lanes on this road" : "No exit lanes on this road";
   return null;
 }
-/** Furthest a change may be from the junction on this road (the road length minus 1 m, at most 400). */
+/** Furthest a change may be from the junction on this road (the road length minus 1 m, at most 2000). */
 export const laneChangeMax = (arm) => Math.min(LANE_CHANGE.sMax, Math.max(LANE_CHANGE.sMin, Math.floor((Number(arm && arm.length_m) || DEFAULT_ARM.length_m) - 1)));
 
 /** Keep lane changes valid (mirrors the model): none for a direction without lanes, 5 m .. length - 1, no duplicates, sorted by (direction, distance). Mutates `s`. */

@@ -436,7 +436,7 @@ function buildArms(scenario, roundabout) {
     const oneWay = nEntry > 0 && nExit === 0 ? "entry" : nExit > 0 && nEntry === 0 ? "exit" : "both";
     const medianW = oneWay === "both" ? Math.max(0, Math.min(30, Number(a.median_m) || 0)) : 0;
     const mh = oneWay === "both" ? Math.max(MEDIAN_HALF, medianW / 2) : 0;   // half the central gap (painted line or kerbed median)
-    const len = Math.max(40, Math.min(400, Number(a.length_m) || ARM_LENGTH));
+    const len = Math.max(40, Math.min(2000, Number(a.length_m) || ARM_LENGTH));
     // kerbs: each half of a two-way road is sized by its own lane count; a one-way carriageway sits symmetrically on the axis
     const kerbPlus = oneWay === "both" ? mh + Math.max(nEntry, 0.5) * w : Math.max(nEntry, nExit) * w / 2;
     const kerbMinus = oneWay === "both" ? mh + Math.max(nExit, 0.5) * w : Math.max(nEntry, nExit) * w / 2;

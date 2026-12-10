@@ -1118,6 +1118,28 @@ def _tl_orders(njs: dict[str, tuple[str, list[_Link]]]) -> dict[str, list[tuple[
     }
 
 
+LONG_ROAD_RUN_FRACTION = 0.25  # warn when crossing the longest road or link takes this share of the run
+
+
+def _drive_s(a: Approach) -> float:
+    """Seconds to drive an arm at its speed limit."""
+    return a.length_m / (a.speed_kmh / 3.6)
+
+
+def _long_road_warning(scenarios: list[Scenario], link_s: float, sim_seconds: int) -> str | None:
+    """v0.13.2: roads are up to 2 km. Traffic starts at the far end, so a short run measures a half-empty network
+    (flows and delay come out low). Say so when the first vehicles need more than a quarter of the run to arrive."""
+    arm_s = max((_drive_s(a) for sc in scenarios for a in sc.approaches if a.lanes > 0), default=0.0)
+    need = arm_s + link_s
+    if need <= LONG_ROAD_RUN_FRACTION * sim_seconds:
+        return None
+    return (
+        f"Long roads: vehicles need about {need:.0f} s to drive the longest road and link, so a {sim_seconds} s run "
+        f"under-counts flow and delay; run at least {4 * need:.0f} s"
+    )
+
+
+
 def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Results:
     """Simulate ``scenario`` in SUMO and return metrics (engine="sumo")."""
     if not is_available():
@@ -1166,6 +1188,8 @@ def evaluate(scenario: Scenario, sim_seconds: int = 3600, seed: int = 42) -> Res
     elif ctl.type == "uncontrolled":
         warnings.append("uncontrolled junction simulated as right_before_left; treat results as indicative")
     warnings.append(f"SUMO run: {sim_seconds} s, seed {seed}; stochastic, results vary with seed")
+    if (lw := _long_road_warning([scenario], 0.0, sim_seconds)):
+        warnings.append(lw)
     if teleports:
         warnings.append(f"{teleports} vehicles were teleported by SUMO after waiting too long (gridlock)")
     res = _assemble(scenario, keep, trips, sim_seconds, warnings, by_class)
@@ -2130,6 +2154,14 @@ def evaluate_network(network: Network, sim_seconds: int = 3600, seed: int = 42) 
     if teleports:
         warnings.append(f"{teleports} vehicles were teleported by SUMO after waiting too long (gridlock)")
     warnings.append(f"SUMO network run: {sim_seconds} s, seed {seed}; delay is measured per junction approach")
+    arms = {(j.id, a.id): a for j in network.junctions for a in j.scenario.approaches}
+    link_s = max(
+        (_drive_s(arms[(li.link.a.junction, li.link.a.arm)]) + _drive_s(arms[(li.link.b.junction, li.link.b.arm)])
+         for li in plan.links),
+        default=0.0,
+    )
+    if (lw := _long_road_warning([j.scenario for j in network.junctions], link_s, sim_seconds)):
+        warnings.append(lw)
 
     vol = sum(r.throughput_vph for r in results.values())
     vol_w = sum(m.volume_vph for r in results.values() for m in r.movements)
