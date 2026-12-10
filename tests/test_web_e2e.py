@@ -900,8 +900,7 @@ def test_whatsnew_chip_opens_panel_and_esc_closes(page, base_url):
     # groups follow the CHANGELOG for the running version, in a fixed order; empty groups are hidden
     order = ["New features", "Changes", "Bug fixes"]
     assert heads and all(h in order for h in heads)
-    assert heads == sorted(heads, key=order.index)
-    assert heads[0] == "New features"
+    assert heads == sorted(heads, key=order.index)   # (a release may have no new features, e.g. a fixes-only patch)
     # the three group headings exist across the list; empty groups are hidden (0.1.0 has no Fixed)
     all_heads = set(page.locator(".wn-release h3").evaluate_all("els => els.map(e => e.textContent)"))
     assert {"New features", "Changes", "Bug fixes"} <= all_heads

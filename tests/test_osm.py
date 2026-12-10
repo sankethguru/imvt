@@ -598,9 +598,9 @@ def test_shape_validator_rejects_too_many_points_and_far_points():
     with pytest.raises(ValidationError):
         Approach(id="N", bearing_deg=0, shape=[(0.0, float(i)) for i in range(1, 22)])
     with pytest.raises(ValueError):
-        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(0.0, 501.0)]), Approach(id="E", bearing_deg=90)])
+        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(0.0, 2001.0)]), Approach(id="E", bearing_deg=90)])
     with pytest.raises(ValueError):
-        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(-600.0, 0.0)]), Approach(id="E", bearing_deg=90)])
+        Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(-2100.0, 0.0)]), Approach(id="E", bearing_deg=90)])
 
 
 def test_analytic_results_ignore_shape():
