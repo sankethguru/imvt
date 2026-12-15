@@ -24,6 +24,7 @@ import { createNetCore, createNetLayer } from "./network-view.js";
 import { createSignalPlan } from "./signal-plan-view.js";
 import { recentreDrawing } from "./roadnet/index.js";
 import { createRoadEditor } from "./roadnet-editor/index.js";   // v0.14 draw roads
+import { carryOver } from "./roadnet-editor/load.js";
 import { applyPreset as applySignalPreset, phaseLabel as signalPhaseLabel, moveLabel as signalMoveLabel } from "./signal-plan.js";
 
 const STORE_KEY = "imvt.state.v1";
@@ -1358,6 +1359,7 @@ function syncBar() {
   const playing = !!(c && c.playing);
   const pb = $("play-btn");
   pb.classList.toggle("paused", !playing);
+  if (draw && draw.isOpen()) draw.refresh();   // the grey ground fills hide while the sim plays
   pb.setAttribute("aria-label", playing ? "Pause simulation" : "Play simulation");
   const speed = c ? c.clock.speed : state.speed;
   document.querySelectorAll("#simbar [data-speed]").forEach((b) => b.classList.toggle("on", Number(b.dataset.speed) === speed));
@@ -2399,14 +2401,16 @@ function drawEditor() {
     onDrawing: (d) => { state.drawing = d; save(); },
     onGuide: (g) => { state.drawGuide = g; },
     onNetwork: applyDrawnNetwork,
+    isPlaying: () => { const c = anyCore(); return !!(c && c.playing); },
     onTraffic: (id) => { setActiveJunction(id, { pan: false }); const t = $("traffic"); if (t) { t.open = true; renderTrafficIfOpen(); t.scrollIntoView({ block: "nearest" }); } },
     onStart: onDrawStart,
   });
   return draw;
 }
 function closeDraw() { if (draw && draw.isOpen()) draw.close(); state.drawing = null; }
-/** Open the editor on a drawing (or an empty one at `origin`). `emit: false` keeps the installed network until the first edit. */
-function openDraw({ drawing = null, origin = null, guide = state.drawGuide, emit = true } = {}) {
+let loadPrev = null;   // the stored network while a loaded drawing is recompiled: its inflows / turn % carry over
+/** Open the editor on a drawing (or an empty one at `origin`). A loaded drawing is always recompiled and installed at once; `previous` is the stored network whose edits carry over. */
+function openDraw({ drawing = null, origin = null, guide = state.drawGuide, emit = true, previous = null } = {}) {
   const map = ws.maps.baseline;
   if (!map) return;
   if (drawing) drawing = recentreDrawing(drawing);   // v0.14.1: an origin far from the roads (older default) is moved to the roads' centre
@@ -2415,7 +2419,8 @@ function openDraw({ drawing = null, origin = null, guide = state.drawGuide, emit
   for (const p of ["baseline", "proposed"]) { const ed = ws.editors[p]; if (ed && ed.destroy) { try { ed.destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
   if (ws.tools) { ws.tools.setMode(null); ws.tools.setNetwork(null, null); }
   if (!drawing) map.setView([o.lat, o.lon], 18, { animate: false });
-  drawEditor().open({ drawing: state.drawing, guide, emit });
+  loadPrev = previous;
+  try { drawEditor().open({ drawing: state.drawing, guide, emit, previous }); } finally { loadPrev = null; }
   save();
 }
 async function onDrawStart(mode) {
@@ -2432,6 +2437,7 @@ function applyDrawnNetwork(net) {
     save(); return;
   }
   PG.migrateNetwork(net);
+  if (loadPrev) carryOver(net, loadPrev);
   const o = state.drawing.origin;
   let filled = false;
   for (const j of net.junctions) {
@@ -2481,7 +2487,7 @@ async function onImportFile(ev) {
     return;
   }
   const done = await installNetworks(obj, { dialog: { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" } });
-  if (done && drawing) openDraw({ drawing, emit: false });   // a file with a drawing reopens the draw-roads editor
+  if (done && drawing) openDraw({ drawing, previous: state.networks.baseline });   // a file with a drawing reopens the editor and is rebuilt from the drawing
 }
 
 /**
@@ -2763,7 +2769,7 @@ async function init() {
     if (new URLSearchParams(location.search).has("nodemo")) await onBlank(4, { demo: true });
     else await loadDemoFirstVisit();
   }
-  if (state.drawing && ws.maps.baseline) openDraw({ drawing: state.drawing, emit: false });   // a saved drawing reopens in the editor
+  if (state.drawing && ws.maps.baseline) openDraw({ drawing: state.drawing, previous: state.networks.baseline });   // a saved drawing reopens in the editor and is rebuilt from the drawing
   window.__imvt = { state, drawEditor, ws, toast, NE, setActiveJunction, doConnect, addJunctionAt, importNearby }; // handy for debugging and the e2e tests
 }
 

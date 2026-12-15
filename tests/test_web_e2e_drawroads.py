@@ -159,3 +159,32 @@ def test_export_import_roundtrip_keeps_drawing(pg):
     assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 2
     pg.wait_for_selector(".rn-badge")
     assert not pg.errors
+
+
+def test_import_rebuilds_from_drawing_and_legend_clears_play_bar(pg):
+    """An old file whose stored network is out of date is rebuilt from its drawing; the Levels legend never covers the play bar."""
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "web-tests" / "fixtures" / "drawn-interchange.json"
+    assert len(json.load(open(path))["baseline"]["junctions"]) == 5
+    pg.set_input_files("#import-file", str(path))
+    pg.wait_for_selector("#fresh-dlg[open]")
+    pg.click("#fresh-nosave")
+    pg.wait_for_selector(".rn-bar", timeout=15000)
+    pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 9", timeout=15000)
+    assert pg.locator(".jchip-main").count() == 9
+    # Select tool: the grey ground fills are gone (only flyover/ramp polylines remain drawn by the editor)
+    pg.click(".rn-tool[data-tool=select]")
+    grey = pg.evaluate("[...document.querySelectorAll('.leaflet-rn-ground-pane path, .leaflet-rn-under-pane path')].filter((p) => Number(p.getAttribute('stroke-opacity')) > 0.01).length")
+    assert grey == 0
+    legend = pg.locator(".rn-legend")
+    play = pg.locator("#play-btn")
+    def overlaps(a, b):
+        return not (a["x"] + a["width"] <= b["x"] or b["x"] + b["width"] <= a["x"] or a["y"] + a["height"] <= b["y"] or b["y"] + b["height"] <= a["y"])
+    assert not overlaps(legend.bounding_box(), play.bounding_box())
+    pg.click("#rn-leg-btn")
+    body = pg.locator("#rn-leg-body")
+    assert body.is_visible()
+    assert not overlaps(body.bounding_box(), play.bounding_box())
+    assert not overlaps(body.bounding_box(), pg.locator("#simbar").bounding_box())
+    assert not pg.errors

@@ -7,6 +7,13 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-15
+
+### Fixed
+- Draw roads: opening a saved or imported file rebuilds the model from the drawing straight away (your traffic counts and turn percentages are kept), so fixes apply without editing first.
+- Draw roads: ground roads are no longer drawn twice while traffic runs; flyover decks still sit over the ground traffic.
+- Draw roads: the road-levels legend is now a small "Levels" button and no longer covers the play controls.
+
 ## [0.14.1] - 2026-12-15
 
 ### Fixed

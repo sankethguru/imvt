@@ -3,6 +3,7 @@
 import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin } from "../roadnet/index.js";
 import { toLatLon, toXY } from "../geo.js";
 import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
+import { shouldShowGroundFills, previousJunctions } from "./load.js";
 
 const LEVEL_COL = { ground: "#5b6b73", flyover: "#dfe7ea", underpass: "#27343b" };
 const PANE = { underpass: "rn-under", ground: "rn-ground", flyover: "rn-fly" };
@@ -15,7 +16,7 @@ export function createRoadEditor(opts) {
   const { L, toast } = opts;
   const mapWrap = opts.mapWrap;
   let map = null, open = false, d = null, undo = [], redo = [], result = null, selRoad = null, selJ = null, tool = "draw", draft = null;
-  let timer = 0, cursor = null, firstCompile = true;
+  let timer = 0, cursor = null, firstCompile = true, fillsShown = true;
   const defaults = { level: "ground", level_to: "flyover", lanes: 3, oneway: false, speed_kmh: 50, snap: true };
   const layers = {};
   let chrome = null, panel = null, startEl = null, tip = null, panelToggle = null;
@@ -72,6 +73,7 @@ export function createRoadEditor(opts) {
     if (!map || !d) return;
     for (const g of Object.values(PANE)) layers[g].clearLayers();
     layers.handles.clearLayers();
+    const fills = fillsShown = shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) });
     for (const r of d.roads) {
       const w = widthPx(r), pts = r.points.map(ll);
       const ramp = r.level_to && r.level_to !== r.level;
@@ -80,7 +82,8 @@ export function createRoadEditor(opts) {
       const sel = r.id === selRoad;
       const pane = PANE[ramp ? top : r.level];
       const add = (o) => L.polyline(pts, { pane, lineCap: "butt", lineJoin: "round", interactive: false, ...o }).addTo(grp);
-      if (!ramp && r.level === "flyover") { add({ color: "#000", opacity: 0.28, weight: w + 10 }); add({ color: "#43535b", opacity: 1, weight: w + 4 }); add({ color: LEVEL_COL.flyover, opacity: 0.6, weight: w }); }
+      if (!fills && !ramp && r.level !== "flyover") { /* the simulation draws this road: keep only the selection tint and the hit line */ }
+      else if (!ramp && r.level === "flyover") { add({ color: "#000", opacity: 0.28, weight: w + 10 }); add({ color: "#43535b", opacity: 1, weight: w + 4 }); add({ color: LEVEL_COL.flyover, opacity: 0.6, weight: w }); }
       else if (!ramp && r.level === "underpass") { add({ color: "#cfd8dc", opacity: 0.9, weight: w + 3, dashArray: "6 5" }); add({ color: LEVEL_COL.underpass, opacity: 0.7, weight: w }); }
       else if (ramp) {
         add({ color: "#43535b", opacity: 0.9, weight: w + 4 });
@@ -90,8 +93,8 @@ export function createRoadEditor(opts) {
           L.polyline(seg, { pane, color: lerpCol(LEVEL_COL[r.level], LEVEL_COL[r.level_to], (a + b) / 2), opacity: 0.8, weight: w, lineCap: "butt", interactive: false }).addTo(grp);
         }
       } else { add({ color: "#e9eef0", opacity: 0.5, weight: w + 2 }); add({ color: LEVEL_COL.ground, opacity: 0.45, weight: w }); }
-      if (r.lanes_back > 0 || true) add({ color: "#fff", opacity: 0.8, weight: 1.5, dashArray: r.lanes_back > 0 ? "8 8" : "2 10" });
-      if (sel) add({ color: "#ff9f1c", opacity: 0.95, weight: w + 6, className: "rn-selected" }).bringToBack();
+      if (fills || ramp || r.level === "flyover") add({ color: "#fff", opacity: 0.8, weight: 1.5, dashArray: r.lanes_back > 0 ? "8 8" : "2 10" });
+      if (sel) add({ color: "#ff9f1c", opacity: fills || ramp || r.level === "flyover" ? 0.95 : 0.4, weight: w + 6, className: "rn-selected" }).bringToBack();
       L.polyline(pts, { pane, color: "#000", opacity: 0.001, weight: Math.max(w, 18), interactive: true, bubblingMouseEvents: false })
         .on("click", (e) => { if (tool === "draw" || tool === "ramp") { L.DomEvent.stop(e); addPoint(e.latlng); return; } L.DomEvent.stop(e); selectRoad(r.id); }).addTo(grp);
       if (sel) r.points.forEach((p, i) => {
@@ -193,7 +196,7 @@ export function createRoadEditor(opts) {
 
   /* ---------- tools / bar ---------- */
   function setTool(t) {
-    cancelDraft(); tool = t;
+    cancelDraft(); tool = t; if (map && d) redrawRoads();
     if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw" || t === "ramp"); if (t === "draw" || t === "ramp") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
     syncBar();
   }
@@ -263,10 +266,10 @@ export function createRoadEditor(opts) {
     for (const el of [chrome.rail, chrome.bar, chrome.legend, panel.root, panelToggle]) { L.DomEvent.disableClickPropagation(el); L.DomEvent.disableScrollPropagation(el); }
     document.addEventListener("keydown", onKey);
   }
-  function openEditor({ drawing = null, origin, guide = { on: true, opacity: 0.4 }, emit = true, tool: t = "draw" } = {}) {
+  function openEditor({ drawing = null, origin, guide = { on: true, opacity: 0.4 }, emit = true, tool: t = "draw", previous = null } = {}) {
     map = opts.getMap(); if (!map) return false;
     hideStart(); mount();
-    d = drawing || emptyDrawing(origin); undo = []; redo = []; selRoad = null; selJ = null; result = null; firstCompile = true; draft = null;
+    d = drawing || emptyDrawing(origin); undo = []; redo = []; selRoad = null; selJ = null; result = previous ? { junctions: previousJunctions(previous) } : null; firstCompile = true; draft = null;
     open = true; ensureLayers();
     document.body.classList.add("rn-open");
     map.getContainer().classList.add("rn-open");
@@ -301,6 +304,7 @@ export function createRoadEditor(opts) {
 
   return {
     open: openEditor, close, isOpen: () => open, showStart, hideStart,
+    refresh: () => { if (open && d && shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) }) !== fillsShown) redrawRoads(); },
     drawing: () => d, result: () => result, flush: () => { clearTimeout(timer); recompile(true); },
     _debug: { setTool, finishDraft },
   };

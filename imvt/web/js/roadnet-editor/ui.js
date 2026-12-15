@@ -67,11 +67,15 @@ export function buildChrome(api) {
   const guideVal = h("b", { id: "rn-guide-val", text: "40%" });
   const guideRange = h("input", { type: "range", id: "rn-guide-range", min: "10", max: "100", step: "5", value: "40", "aria-label": "Tracing guide opacity", oninput: () => api.setGuide() });
   const sw = (cls, t) => h("span", { className: "rn-sw-item" }, h("i", { className: `rn-sw ${cls}` }), t);
-  const legend = h("div", { className: "rn-legend" },
+  const legBody = h("div", { className: "rn-leg-body", id: "rn-leg-body", hidden: true },
     h("div", { className: "rn-leg-h", text: "ROAD LEVELS" }),
     sw("g", "Ground"), sw("f", "Flyover"), sw("u", "Underpass"), sw("r", "Ramp (climbs between levels)"),
     h("label", { className: "rn-guide" }, guideOn, h("span", { text: "Tracing guide (map)" })),
     h("label", { className: "rn-guide" }, h("span", { text: "Opacity" }), guideRange, guideVal));
+  const legBtn = h("button", { type: "button", className: "rn-leg-btn", id: "rn-leg-btn", "aria-expanded": "false", "aria-controls": "rn-leg-body", text: "Levels", onclick: () => {
+    const on = legBody.hidden; legBody.hidden = !on; legBtn.setAttribute("aria-expanded", on ? "true" : "false");
+  } });
+  const legend = h("div", { className: "rn-legend" }, legBtn, legBody);
 
   return { rail, bar, legend, tools, parts: { title, level, levelTo, toLabel, lanesVal, oneway, speed, snap, finish, del, undo, redo, guideOn, guideRange, guideVal } };
 }
