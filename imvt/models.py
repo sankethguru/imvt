@@ -138,6 +138,10 @@ class Approach(BaseModel):
     grade_sep: Literal["none", "flyover", "underpass"] = Field(
         default="none", description="How this main road's through traffic crosses the junction"
     )
+    level: Literal["ground", "flyover", "underpass"] = Field(
+        default="ground",
+        description="Level this road runs at (v0.14.1, drawn roads): sets the draw order of its vehicles",
+    )
 
     @model_validator(mode="after")
     def _sync_grade_sep(self) -> Approach:

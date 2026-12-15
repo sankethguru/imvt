@@ -1,0 +1,1508 @@
+{
+  "version": 2,
+  "baseline": {
+    "name": "Drawn roads",
+    "junctions": [
+      {
+        "id": "J5",
+        "scenario": {
+          "name": "J5",
+          "junction_name": "J5",
+          "lat": 13.042965155916004,
+          "lon": 77.58657355021982,
+          "approaches": [
+            {
+              "id": "E",
+              "name": "",
+              "bearing_deg": 104.18,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 215.05,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  154.38,
+                  -39
+                ],
+                [
+                  209.13,
+                  -28.15
+                ]
+              ]
+            },
+            {
+              "id": "SE",
+              "name": "",
+              "bearing_deg": 121.06,
+              "lanes": 1,
+              "exit_lanes": 0,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 484.71,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  54.11,
+                  -32.59
+                ],
+                [
+                  124.29,
+                  -54.6
+                ],
+                [
+                  167.53,
+                  -58.73
+                ],
+                [
+                  235.05,
+                  -50.13
+                ],
+                [
+                  294.26,
+                  -39.81
+                ],
+                [
+                  329.51,
+                  -52.54
+                ],
+                [
+                  349.8,
+                  -85.91
+                ],
+                [
+                  348.47,
+                  -126.51
+                ],
+                [
+                  345.81,
+                  -185.68
+                ]
+              ]
+            },
+            {
+              "id": "W",
+              "name": "",
+              "bearing_deg": 283.13,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 428.41,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  -135.39,
+                  31.58
+                ],
+                [
+                  -217.06,
+                  72.08
+                ],
+                [
+                  -373.69,
+                  193.58
+                ]
+              ]
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "E",
+              "turn": "through",
+              "volume_vph": 1688,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "SE",
+              "turn": "through",
+              "volume_vph": 450,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "uncontrolled",
+            "phases": [],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.2727,
+            "car": 0.4545,
+            "taxi": 0.0364,
+            "auto": 0.0909,
+            "bus": 0.0909,
+            "truck": 0.0455,
+            "bicycle": 0.0091
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 3,
+            "bicycle": 0.3
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J1",
+        "scenario": {
+          "name": "J1",
+          "junction_name": "J1",
+          "lat": 13.042248876573948,
+          "lon": 77.59026863893425,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 15.65,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 71.17,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  19.2,
+                  68.53
+                ]
+              ]
+            },
+            {
+              "id": "NE",
+              "name": "",
+              "bearing_deg": 37.58,
+              "lanes": 1,
+              "exit_lanes": 0,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 390.38,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  36.69,
+                  47.68
+                ],
+                [
+                  118.54,
+                  50.6
+                ],
+                [
+                  210.74,
+                  28.22
+                ],
+                [
+                  357.61,
+                  -16.19
+                ]
+              ]
+            },
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 196.59,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 719.95,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  -64.94,
+                  -217.97
+                ],
+                [
+                  -106.34,
+                  -490.42
+                ],
+                [
+                  -126.1,
+                  -706.45
+                ]
+              ]
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "through",
+              "volume_vph": 1800,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "NE",
+              "turn": "through",
+              "volume_vph": 450,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "uncontrolled",
+            "phases": [],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.2727,
+            "car": 0.4545,
+            "taxi": 0.0364,
+            "auto": 0.0909,
+            "bus": 0.0909,
+            "truck": 0.0455,
+            "bicycle": 0.0091
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 3,
+            "bicycle": 0.3
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J6",
+        "scenario": {
+          "name": "J6",
+          "junction_name": "J6",
+          "lat": 13.042961952073554,
+          "lon": 77.59061030162579,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 21.81,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 339.85,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  2.78,
+                  9.74
+                ],
+                [
+                  11.76,
+                  28.32
+                ],
+                [
+                  29.06,
+                  70.29
+                ],
+                [
+                  56,
+                  119.14
+                ],
+                [
+                  68.64,
+                  187.26
+                ],
+                [
+                  82.28,
+                  325.21
+                ]
+              ]
+            },
+            {
+              "id": "E",
+              "name": "",
+              "bearing_deg": 94.71,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 996.53,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  75.85,
+                  -6.25
+                ],
+                [
+                  211.23,
+                  -47.91
+                ],
+                [
+                  396.42,
+                  -105.6
+                ],
+                [
+                  562.53,
+                  -109.24
+                ],
+                [
+                  663.22,
+                  -96.51
+                ],
+                [
+                  791.88,
+                  -2.78
+                ],
+                [
+                  923.89,
+                  84.01
+                ]
+              ]
+            },
+            {
+              "id": "W",
+              "name": "",
+              "bearing_deg": 274.71,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 215.05,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  -50.57,
+                  4.17
+                ],
+                [
+                  -211.74,
+                  -27.79
+                ]
+              ]
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "left",
+              "volume_vph": 675,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "N",
+              "turn": "right",
+              "volume_vph": 675,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "through",
+              "volume_vph": 1013,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "E",
+              "turn": "right",
+              "volume_vph": 338,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "left",
+              "volume_vph": 337.8,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "W",
+              "turn": "through",
+              "volume_vph": 1012.2,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "uncontrolled",
+            "phases": [],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.2727,
+            "car": 0.4545,
+            "taxi": 0.0364,
+            "auto": 0.0909,
+            "bus": 0.0909,
+            "truck": 0.0455,
+            "bicycle": 0.0091
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 3,
+            "bicycle": 0.3
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J4",
+        "scenario": {
+          "name": "J4",
+          "junction_name": "J4",
+          "lat": 13.043486951857394,
+          "lon": 77.59063686407056,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 17.22,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 40,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  5.79,
+                  18.62
+                ],
+                [
+                  7.19,
+                  23.21
+                ]
+              ]
+            },
+            {
+              "id": "NE",
+              "name": "",
+              "bearing_deg": 45.48,
+              "lanes": 1,
+              "exit_lanes": 0,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 408.9,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  26.94,
+                  26.49
+                ],
+                [
+                  42.91,
+                  62.96
+                ],
+                [
+                  81.49,
+                  95.64
+                ],
+                [
+                  123.07,
+                  102.86
+                ],
+                [
+                  157,
+                  89.1
+                ],
+                [
+                  180.28,
+                  47.13
+                ],
+                [
+                  181.61,
+                  22.02
+                ],
+                [
+                  154.33,
+                  -24.77
+                ],
+                [
+                  132.05,
+                  -48.51
+                ],
+                [
+                  92.8,
+                  -63.64
+                ]
+              ]
+            },
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 195.65,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 71.17,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  -19.2,
+                  -68.53
+                ]
+              ]
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "NE",
+              "turn": "through",
+              "volume_vph": 450,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "uncontrolled",
+            "phases": [],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.2727,
+            "car": 0.4545,
+            "taxi": 0.0364,
+            "auto": 0.0909,
+            "bus": 0.0909,
+            "truck": 0.0455,
+            "bicycle": 0.0091
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 3,
+            "bicycle": 0.3
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0
+        },
+        "offset_s": 0
+      },
+      {
+        "id": "J2",
+        "scenario": {
+          "name": "J2",
+          "junction_name": "J2",
+          "lat": 13.043906547964141,
+          "lon": 77.59077370538104,
+          "approaches": [
+            {
+              "id": "N",
+              "name": "",
+              "bearing_deg": 3.42,
+              "lanes": 0,
+              "exit_lanes": 1,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": true,
+              "median_m": 0,
+              "length_m": 752.29,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  9.51,
+                  159.26
+                ],
+                [
+                  23.62,
+                  184.56
+                ],
+                [
+                  78.19,
+                  199.16
+                ],
+                [
+                  107.35,
+                  161.21
+                ],
+                [
+                  167.56,
+                  48.34
+                ],
+                [
+                  229.65,
+                  -84.97
+                ],
+                [
+                  284.22,
+                  -162.82
+                ],
+                [
+                  360.42,
+                  -209.52
+                ]
+              ]
+            },
+            {
+              "id": "N2",
+              "name": "",
+              "bearing_deg": 16.93,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": "P1",
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 593.29,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  55.5,
+                  182.34
+                ],
+                [
+                  108.18,
+                  358.46
+                ],
+                [
+                  193.8,
+                  559.88
+                ]
+              ]
+            },
+            {
+              "id": "S",
+              "name": "",
+              "bearing_deg": 196.93,
+              "lanes": 3,
+              "exit_lanes": 3,
+              "lane_width_m": 3.5,
+              "free_left": false,
+              "kerb_lane_left_only": false,
+              "speed_kmh": 50,
+              "parallel_group": null,
+              "bus_lane": null,
+              "exit_only": false,
+              "median_m": 0,
+              "length_m": 40,
+              "attach_offset_m": [
+                0,
+                0
+              ],
+              "role": "main",
+              "service_of": null,
+              "flyover": false,
+              "grade_sep": "none",
+              "shape": [
+                [
+                  -7.08,
+                  -23.25
+                ]
+              ]
+            }
+          ],
+          "movements": [
+            {
+              "from_approach": "N2",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            },
+            {
+              "from_approach": "S",
+              "turn": "through",
+              "volume_vph": 1350,
+              "allowed": true,
+              "grade_separated": false,
+              "volume_source": "estimated",
+              "split": null
+            }
+          ],
+          "control": {
+            "type": "uncontrolled",
+            "phases": [],
+            "amber_s": 3,
+            "all_red_s": 2,
+            "auto_timing": false,
+            "inscribed_diameter_m": 40,
+            "circulating_lanes": 2
+          },
+          "vehicle_mix": {
+            "two_wheeler": 0.2727,
+            "car": 0.4545,
+            "taxi": 0.0364,
+            "auto": 0.0909,
+            "bus": 0.0909,
+            "truck": 0.0455,
+            "bicycle": 0.0091
+          },
+          "pcu_factors": {
+            "two_wheeler": 0.5,
+            "auto": 1.2,
+            "car": 1,
+            "taxi": 1,
+            "bus": 2.2,
+            "truck": 3,
+            "bicycle": 0.3
+          },
+          "analysis_period_h": 0.25,
+          "objects": [],
+          "lane_discipline": 0
+        },
+        "offset_s": 0
+      }
+    ],
+    "links": [
+      {
+        "id": "L1",
+        "a": {
+          "junction": "J5",
+          "arm": "E"
+        },
+        "b": {
+          "junction": "J6",
+          "arm": "W"
+        }
+      },
+      {
+        "id": "L2",
+        "a": {
+          "junction": "J1",
+          "arm": "N"
+        },
+        "b": {
+          "junction": "J4",
+          "arm": "S"
+        }
+      },
+      {
+        "id": "L3",
+        "a": {
+          "junction": "J4",
+          "arm": "N"
+        },
+        "b": {
+          "junction": "J2",
+          "arm": "S"
+        }
+      }
+    ],
+    "inflows": {
+      "J5:SE": 450,
+      "J5:W": 1350,
+      "J1:NE": 450,
+      "J1:S": 1350,
+      "J6:N": 1350,
+      "J6:E": 1351,
+      "J4:NE": 450,
+      "J2:N2": 1350
+    },
+    "turns": {
+      "J5:E": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J5:SE": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J5:W": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J1:N": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J1:NE": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J1:S": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J6:N": {
+        "left": 50,
+        "through": 0,
+        "right": 50,
+        "u_turn": 0
+      },
+      "J6:E": {
+        "left": 0,
+        "through": 74.98,
+        "right": 25.02,
+        "u_turn": 0
+      },
+      "J6:W": {
+        "left": 25.02,
+        "through": 74.98,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J4:N": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J4:NE": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J4:S": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J2:N2": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      },
+      "J2:S": {
+        "left": 0,
+        "through": 100,
+        "right": 0,
+        "u_turn": 0
+      }
+    },
+    "green_wave": {
+      "enabled": false,
+      "route": [],
+      "speed_kmh": 30,
+      "direction": "both"
+    }
+  },
+  "proposed": null,
+  "drawing": {
+    "version": 1,
+    "origin": {
+      "lat": 20.576842,
+      "lon": 79.756494
+    },
+    "roads": [
+      {
+        "id": "R1",
+        "name": "",
+        "points": [
+          [
+            -226610.84518945133,
+            -833893.7011233482
+          ],
+          [
+            -226454.21517939394,
+            -834015.2025572787
+          ],
+          [
+            -226372.54381700602,
+            -834055.7031550712
+          ],
+          [
+            -226082.7782983992,
+            -834126.2900544098
+          ],
+          [
+            -225866.85264168063,
+            -834083.4750281804
+          ],
+          [
+            -225740.42984784817,
+            -834093.8894878589
+          ],
+          [
+            -225605.0567677274,
+            -834135.5473661798
+          ],
+          [
+            -225419.86726275127,
+            -834193.2385043515
+          ],
+          [
+            -225253.75803088507,
+            -834196.8771357038
+          ],
+          [
+            -225153.06731013188,
+            -834184.1483043197
+          ],
+          [
+            -225024.40694473402,
+            -834090.41800086
+          ],
+          [
+            -224892.39022197024,
+            -834003.630968912
+          ]
+        ],
+        "level": "ground",
+        "level_to": null,
+        "lanes_fwd": 3,
+        "lanes_back": 3,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R2",
+        "name": "",
+        "points": [
+          [
+            -225978.00136421798,
+            -834873.0344665389
+          ],
+          [
+            -225958.24492212193,
+            -834657.0112474901
+          ],
+          [
+            -225916.85047201184,
+            -834384.5519590807
+          ],
+          [
+            -225807.7196490018,
+            -834010.8979139947
+          ],
+          [
+            -225743.7464079305,
+            -833800.7197543483
+          ],
+          [
+            -225691.06256233607,
+            -833624.5994835123
+          ],
+          [
+            -225605.45131325515,
+            -833423.181557272
+          ]
+        ],
+        "level": "flyover",
+        "level_to": null,
+        "lanes_fwd": 3,
+        "lanes_back": 3,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R3",
+        "name": "",
+        "points": [
+          [
+            -225494.2936543957,
+            -834182.7781409125
+          ],
+          [
+            -225641.17052572093,
+            -834138.3678615997
+          ],
+          [
+            -225733.367255503,
+            -834115.9875988447
+          ],
+          [
+            -225815.21537276125,
+            -834118.9067625154
+          ],
+          [
+            -225851.9059080882,
+            -834166.5864798418
+          ]
+        ],
+        "level": "ground",
+        "level_to": "flyover",
+        "lanes_fwd": 1,
+        "lanes_back": 0,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R4",
+        "name": "",
+        "points": [
+          [
+            -225799.24738895724,
+            -833983.0630881457
+          ],
+          [
+            -225789.7389829244,
+            -833823.8003523523
+          ],
+          [
+            -225775.6272385631,
+            -833798.5012169025
+          ],
+          [
+            -225721.06182706254,
+            -833783.9055724684
+          ],
+          [
+            -225691.89755539276,
+            -833821.8542641782
+          ],
+          [
+            -225631.6874461456,
+            -833934.7276068402
+          ],
+          [
+            -225569.59577098637,
+            -834068.0355160268
+          ],
+          [
+            -225515.03035948286,
+            -834145.8798507346
+          ],
+          [
+            -225438.8269399638,
+            -834192.586557782
+          ]
+        ],
+        "level": "flyover",
+        "level_to": "ground",
+        "lanes_fwd": 1,
+        "lanes_back": 0,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R5",
+        "name": "",
+        "points": [
+          [
+            -225720.7143987497,
+            -834093.1620453099
+          ],
+          [
+            -225681.46559224787,
+            -834078.0248864599
+          ],
+          [
+            -225659.18025296074,
+            -834054.2870860205
+          ],
+          [
+            -225631.90565861328,
+            -834007.4995975852
+          ],
+          [
+            -225633.23612663025,
+            -833982.3857580901
+          ],
+          [
+            -225656.5193169253,
+            -833940.4147352835
+          ],
+          [
+            -225690.4462513592,
+            -833926.653758205
+          ],
+          [
+            -225732.0233768889,
+            -833933.8782703081
+          ],
+          [
+            -225770.60694938592,
+            -833966.5606107862
+          ],
+          [
+            -225786.5725655868,
+            -834003.0272683192
+          ],
+          [
+            -225813.51454293556,
+            -834029.5172292428
+          ]
+        ],
+        "level": "ground",
+        "level_to": "flyover",
+        "lanes_fwd": 1,
+        "lanes_back": 0,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R6",
+        "name": "",
+        "points": [
+          [
+            -225891.34692193,
+            -834272.9646101416
+          ],
+          [
+            -225888.68598589898,
+            -834213.7917391339
+          ],
+          [
+            -225887.35551787904,
+            -834173.1964713467
+          ],
+          [
+            -225907.64515513994,
+            -834139.8258301803
+          ],
+          [
+            -225942.90255759377,
+            -834127.0968334414
+          ],
+          [
+            -226002.10838434595,
+            -834137.4176411554
+          ],
+          [
+            -226069.62963620614,
+            -834146.0183172211
+          ],
+          [
+            -226112.86984676038,
+            -834141.8899923731
+          ],
+          [
+            -226183.05203466196,
+            -834119.8722703578
+          ],
+          [
+            -226237.15798926656,
+            -834087.2860738424
+          ]
+        ],
+        "level": "flyover",
+        "level_to": "ground",
+        "lanes_fwd": 1,
+        "lanes_back": 0,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      },
+      {
+        "id": "R7",
+        "name": "",
+        "points": [
+          [
+            -225734.00538316456,
+            -833762.4307913437
+          ],
+          [
+            -225747.64268033608,
+            -833900.3840719564
+          ],
+          [
+            -225760.2821264997,
+            -833968.5009107557
+          ],
+          [
+            -225787.2241038381,
+            -834017.3524853545
+          ],
+          [
+            -225804.52018806484,
+            -834059.3236260962
+          ],
+          [
+            -225813.5008471821,
+            -834077.9010368033
+          ],
+          [
+            -225816.2839587526,
+            -834087.6407762499
+          ]
+        ],
+        "level": "ground",
+        "level_to": null,
+        "lanes_fwd": 3,
+        "lanes_back": 3,
+        "speed_kmh": 50,
+        "median_m": 0,
+        "lane_width_m": 3.5
+      }
+    ],
+    "junctions": {
+      "ground@-225816,-834088": {
+        "control": "uncontrolled"
+      }
+    },
+    "inflows": {},
+    "turns": {}
+  }
+}

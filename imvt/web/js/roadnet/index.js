@@ -12,3 +12,4 @@ export { emptyDrawing, validateDrawing, addRoad, updateRoad, removeRoad, moveVer
 export { findNodes, nodeKey } from './nodes.js';
 export { compileDrawing } from './compile.js';
 export { MAX_JUNCTIONS } from './compile.js';
+export { setOrigin, recentreDrawing, ORIGIN_FAR_M } from "./origin.js";

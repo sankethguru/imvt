@@ -22,6 +22,7 @@ import { linkTapersFor } from "./lane-changes.js";   // v0.11
 import { createNetworkTools } from "./network-tools.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
 import { createSignalPlan } from "./signal-plan-view.js";
+import { recentreDrawing } from "./roadnet/index.js";
 import { createRoadEditor } from "./roadnet-editor/index.js";   // v0.14 draw roads
 import { applyPreset as applySignalPreset, phaseLabel as signalPhaseLabel, moveLabel as signalMoveLabel } from "./signal-plan.js";
 
@@ -2408,6 +2409,7 @@ function closeDraw() { if (draw && draw.isOpen()) draw.close(); state.drawing = 
 function openDraw({ drawing = null, origin = null, guide = state.drawGuide, emit = true } = {}) {
   const map = ws.maps.baseline;
   if (!map) return;
+  if (drawing) drawing = recentreDrawing(drawing);   // v0.14.1: an origin far from the roads (older default) is moved to the roads' centre
   const o = origin || (state.pin ? { lat: state.pin.lat, lon: state.pin.lon } : { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] });
   state.drawing = drawing || { version: 1, origin: o, roads: [], junctions: {}, inflows: {}, turns: {} };
   for (const p of ["baseline", "proposed"]) { const ed = ws.editors[p]; if (ed && ed.destroy) { try { ed.destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }

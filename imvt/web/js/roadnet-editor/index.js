@@ -1,6 +1,6 @@
 // v0.14 draw roads: the editor. Keeps a RoadDrawing (roadnet/), draws it on the app's Leaflet map, and after every edit
 // recompiles it and hands the Network to the host (opts.onNetwork), which feeds the existing simulation/results pipeline.
-import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing } from "../roadnet/index.js";
+import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin } from "../roadnet/index.js";
 import { toLatLon, toXY } from "../geo.js";
 import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
 
@@ -146,11 +146,14 @@ export function createRoadEditor(opts) {
   function startDraft(kind) { draft = { pts: [], kind, level: defaults.level, level_to: kind === "ramp" ? defaults.level_to : null }; syncBar(); }
   function snapped(latlng) {
     let p = xy(latlng);
-    if (defaults.snap) p = snapPoint(d, p, { tol: 12 * mpp(), level: draft ? draft.level : "ground" }).pt;
+    // a ramp's later points can join a road at the level it climbs to (its first point joins at its start level); snaps to road ends, vertices and segment interiors
+    const lv = draft ? (draft.kind === "ramp" && draft.pts.length && draft.level_to ? draft.level_to : draft.level) : "ground";
+    if (defaults.snap) p = snapPoint(d, p, { tol: 12 * mpp(), level: lv }).pt;
     return p;
   }
   function addPoint(latlng) {
     if (!draft) startDraft(tool === "ramp" ? "ramp" : "road");
+    if (!d.roads.length && !draft.pts.length) { d = setOrigin(d, { lat: latlng.lat, lon: latlng.lng }); opts.onDrawing && opts.onDrawing(d); }   // v0.14.1: a new drawing is anchored at the first click
     const p = snapped(latlng), last = draft.pts[draft.pts.length - 1];
     if (last && dist(last, p) < 1.5) return;
     draft.pts.push(p); drawDraft(latlng); syncBar();

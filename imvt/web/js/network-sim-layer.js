@@ -147,6 +147,19 @@ export function createNetworkSimLayer(L, map, opts = {}) {
   const ctx = canvas.getContext("2d");
   const newCanvas = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
 
+  // v0.14.1 draw order for drawn roads: underpass vehicles sit below the ground roads (pane 410), flyover vehicles above the flyover decks (pane 430); ground vehicles stay on the main canvas (420)
+  const mkExtra = (name, z) => {
+    const pn = map.getPane(name) || map.createPane(name);
+    pn.style.zIndex = z; pn.style.pointerEvents = "none";
+    const cv = document.createElement("canvas");
+    cv.className = "imvt-sim-canvas"; cv.setAttribute("aria-hidden", "true"); cv.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;";
+    return { pane: pn, canvas: cv, ctx: cv.getContext("2d") };
+  };
+  const extras = { underpass: mkExtra("imvt-sim-under", 407), flyover: mkExtra("imvt-sim-fly", 440) };
+  /** "ground" | "flyover" | "underpass" for a vehicle of junction `j`: the highest level of the road it comes from and the one it goes to. */
+  const levelsOf = (j) => new Map(j.scenario.approaches.map((a) => [a.id, a.level || "ground"]));
+  const vehLevel = (lv, v) => { const a = lv.get(v.from) || "ground", b = lv.get(v.to) || "ground"; return a === "flyover" || b === "flyover" ? "flyover" : a === "underpass" || b === "underpass" ? "underpass" : "ground"; };
+
   /** Per-junction transform (metres of that junction -> device pixels). */
   function transforms() {
     const size = map.getSize(), dpr = Math.min(2, window.devicePixelRatio || 1), mc = map.getCenter();
@@ -165,6 +178,11 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     if (canvas.width !== tf.width || canvas.height !== tf.height) { canvas.width = tf.width; canvas.height = tf.height; state.staticKey = ""; }
     canvas.style.width = tf.cssW + "px"; canvas.style.height = tf.cssH + "px";
     L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+    for (const x of Object.values(extras)) {
+      if (x.canvas.width !== tf.width || x.canvas.height !== tf.height) { x.canvas.width = tf.width; x.canvas.height = tf.height; }
+      x.canvas.style.width = tf.cssW + "px"; x.canvas.style.height = tf.cssH + "px";
+      L.DomUtil.setPosition(x.canvas, map.containerPointToLayerPoint([0, 0]));
+    }
   }
   const linkedArms = () => {
     const s = new Set();
@@ -214,6 +232,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       state.staticCanvas = off; state.staticKey = key;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(state.staticCanvas, 0, 0);
+    for (const x of Object.values(extras)) { x.ctx.setTransform(1, 0, 0, 1, 0, 0); x.ctx.clearRect(0, 0, x.canvas.width, x.canvas.height); }
     const st = state.badges ? net.stats() : null;
     let nVeh = 0; for (const j of core.network.junctions) nVeh += net.sims[j.id].vehicles.length;
     const lod = lodGov.frame(nVeh); let vehMs = 0;
@@ -223,9 +242,17 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       DR.drawSignals(ctx, g, (k) => sim.signalState(k), tf, { palette: cl });
       if (state.heat) DR.drawHeat(ctx, sim.vehicles, tf);
       const tv0 = performance.now();
-      DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: false, geometry: g, lod });
+      const layered = j.scenario.approaches.some((a) => a.level && a.level !== "ground");
+      let vehs = sim.vehicles;
+      if (layered) {
+        const lv = levelsOf(j), by = { ground: [], flyover: [], underpass: [] };
+        for (const v of sim.vehicles) by[vehLevel(lv, v)].push(v);
+        vehs = by.ground;
+        for (const k of ["underpass", "flyover"]) if (by[k].length) DR.drawVehicles(extras[k].ctx, by[k], tf, { palette: cl, geometry: g, lod });
+      }
+      DR.drawVehicles(ctx, vehs, tf, { palette: cl, gradeSeparated: layered ? undefined : false, geometry: g, lod });
       vehMs += performance.now() - tv0;
-      if (DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
+      if (!layered && DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
       if (st) drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);
       if (state.ring && j.id === core.active && core.network.junctions.length > 1) drawRing(ctx, g, tf);
     }
@@ -280,11 +307,12 @@ export function createNetworkSimLayer(L, map, opts = {}) {
   }
 
   const redraw = () => draw();
-  const onZoomAnim = () => { canvas.style.opacity = "0"; };
-  const onZoomEnd = () => { canvas.style.opacity = ""; draw(); };
+  const allCanvases = () => [canvas, ...Object.values(extras).map((x) => x.canvas)];
+  const onZoomAnim = () => { for (const c of allCanvases()) c.style.opacity = "0"; };
+  const onZoomEnd = () => { for (const c of allCanvases()) c.style.opacity = ""; draw(); };
   const Layer = L.Layer.extend({
-    onAdd(m) { state.added = true; pane.appendChild(canvas); m.on("move zoom viewreset resize moveend zoomend", redraw); m.on("zoomanim", onZoomAnim); m.on("zoomend", onZoomEnd); draw(); },
-    onRemove(m) { state.added = false; m.off("move zoom viewreset resize moveend zoomend", redraw); m.off("zoomanim", onZoomAnim); m.off("zoomend", onZoomEnd); if (canvas.parentNode) canvas.parentNode.removeChild(canvas); },
+    onAdd(m) { state.added = true; pane.appendChild(canvas); for (const x of Object.values(extras)) x.pane.appendChild(x.canvas); m.on("move zoom viewreset resize moveend zoomend", redraw); m.on("zoomanim", onZoomAnim); m.on("zoomend", onZoomEnd); draw(); },
+    onRemove(m) { state.added = false; m.off("move zoom viewreset resize moveend zoomend", redraw); m.off("zoomanim", onZoomAnim); m.off("zoomend", onZoomEnd); for (const c of allCanvases()) if (c.parentNode) c.parentNode.removeChild(c); },
   });
   const layer = new Layer(); layer.addTo(map);
   const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => { map.invalidateSize({ animate: false }); draw(); }) : null;

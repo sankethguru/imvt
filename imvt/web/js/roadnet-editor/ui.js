@@ -90,7 +90,7 @@ export function renderPanel(root, result, selKey, cb) {
       const sub = auto ? `${j.kind === "merge" ? "Ramp merge" : "Ramp diverge"} · automatic` : `${names.length || ""} roads meet at ${j.level} level`.replace(/^ /, "");
       return h("div", { className: `rn-j${j.key === selKey ? " sel" : ""}${j.needsSetup && !auto ? " todo" : ""}`, "data-key": j.key, "data-kind": j.kind, onclick: () => cb.select(j.key) },
         h("div", { className: "rn-jh" }, h("span", { className: `rn-jb ${auto ? "auto" : ""}`, text: j.id }), h("span", { className: "rn-jt", text: `${j.id} · ${sub}` })),
-        auto ? h("p", { className: "rn-jn", text: j.kind === "merge" ? "Ramp joins the flyover. No signal or sign needed." : "Traffic leaves onto the ramp. No signal needed." })
+        auto ? h("p", { className: "rn-jn", text: j.kind === "merge" ? "The ramp gives way to the main road. No signal needed." : "Traffic leaves onto the ramp (20% by default). No signal needed." })
           : h("div", {},
             j.needsSetup ? h("p", { className: "rn-jn warn", text: "Not set up yet" }) : null,
             h("div", { className: "rn-jc", role: "group", "aria-label": `How is ${j.id} controlled?` },

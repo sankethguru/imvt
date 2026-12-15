@@ -5,6 +5,7 @@ import { toLatLon, toXY, bearingOfXY } from "../geo.js";
 import { destination } from "../destinations.js";
 import { uniqueArmId } from "../scenario-edit.js";
 import { defaultShares } from "../network-edit.js";
+import { destinations } from "../destinations.js";
 
 export const MAX_JUNCTIONS = 16, MAX_ROADS_PER_JUNCTION = 12, MERGE_ANGLE_DEG = 35, KEEP_ID_M = 15, DEFAULT_VPH_PER_LANE = 600;
 const MIX = { two_wheeler: 0.2727, car: 0.4545, taxi: 0.0364, auto: 0.0909, bus: 0.0909, truck: 0.0455, bicycle: 0.0091 };
@@ -46,6 +47,20 @@ function walk(g, node, e) {
     if (farNode.ends.length !== 2) return { pts, a: { node, end: e }, b: { node: farNode, end: farEnd } };
     n = farNode;
     end = n.ends.find((x) => !(x.piece === p && x.side === farEnd.side));
+  }
+}
+
+export const DIVERGE_RAMP_PCT = 20;
+/** Diverge default: of the traffic that goes straight on from an entry arm, 20% takes the ramp and 80% stays on the main road (movement.split; editable as today). */
+function divergeSplit(sc, rampId) {
+  for (const m of sc.movements) {
+    if (m.turn !== "through") continue;
+    const dest = destinations(sc, m.from_approach, "through");
+    const others = dest.filter((x) => x.to !== rampId);
+    if (!others.length || dest.length === others.length) continue;
+    const tot = others.reduce((a, x) => a + x.share, 0) || 1;
+    m.split = { [rampId]: DIVERGE_RAMP_PCT };
+    for (const x of others) m.split[x.to] = r2(((100 - DIVERGE_RAMP_PCT) * x.share) / tot);
   }
 }
 
@@ -119,7 +134,7 @@ export function compileDrawing(d, { previous = null } = {}) {
           id: "", name: r.name || "", bearing_deg: r2(bearingOfXY(tip[0] - n.x, tip[1] - n.y)) % 360, lanes: lanesIn, exit_lanes: lanesOut,
           lane_width_m: r.lane_width_m, free_left: false, kerb_lane_left_only: false, speed_kmh: r.speed_kmh, parallel_group: null, bus_lane: null,
           exit_only: lanesIn === 0, median_m: r.median_m, length_m: r2(clamp(len, 40, 2000)), attach_offset_m: [0, 0], role: "main", service_of: null,
-          flyover: false, grade_sep: "none", shape: shape.map((p) => [r2(p[0] - n.x), r2(p[1] - n.y)]),
+          flyover: false, grade_sep: "none", level: n.level, shape: shape.map((p) => [r2(p[0] - n.x), r2(p[1] - n.y)]),
         },
       });
     }
@@ -142,7 +157,7 @@ export function compileDrawing(d, { previous = null } = {}) {
     }
     const setup = d.junctions?.[n.key] || {};
     const hasRamp = arms.some((m) => m.ramp);
-    const ctl = kind !== "junction" ? "uncontrolled" : setup.control || (hasRamp && arms.length < 4 ? "uncontrolled" : "signal");
+    const ctl = kind !== "junction" ? "give_way" : setup.control || (hasRamp && arms.length < 4 ? "uncontrolled" : "signal");
     const type = ctl === "give_way" ? "uncontrolled" : ctl;
     const sc = {
       name: jid, junction_name: setup.name || jid, ...toLatLon(origin, n.x, n.y), approaches: arms.map((m) => m.a), movements: [],
@@ -161,10 +176,11 @@ export function compileDrawing(d, { previous = null } = {}) {
         if (refs.length) sc.control.phases.push({ name: `${a.id} approach`, green_s: 30, movements: refs });
       }
     }
+    if (kind === "diverge") divergeSplit(sc, arms.find((m) => m.ramp && m.a.exit_lanes > 0 && m.a.lanes === 0).a.id);
     net.junctions.push({ id: jid, scenario: sc, offset_s: 0 });
     const { lat, lon } = sc;
     junctions.push({
-      id: jid, key: n.key, kind, level: n.level, lat, lon, roads: [...new Set(arms.map((m) => m.road))], control: kind !== "junction" ? "uncontrolled" : ctl,
+      id: jid, key: n.key, kind, level: n.level, lat, lon, roads: [...new Set(arms.map((m) => m.road))], control: ctl,
       needsSetup: kind === "junction" && !setup.control,
     });
     for (const m of arms) {

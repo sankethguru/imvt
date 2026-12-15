@@ -102,7 +102,7 @@ test("ground to flyover ramp: one diverge and one merge", () => {
     ramp("U", [[-150, 0], [-60, 20]], "ground", "flyover"));
   const c = R.compileDrawing(d);
   assert.equal(kinds(c), "diverge,merge");
-  assert.ok(c.junctions.every((j) => j.control === "uncontrolled" && !j.needsSetup));
+  assert.ok(c.junctions.every((j) => j.control === "give_way" && !j.needsSetup));
   ok(c);
 });
 

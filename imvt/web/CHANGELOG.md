@@ -7,6 +7,15 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-15
+
+### Fixed
+- Draw roads: cars on flyovers and ramps no longer disappear under the grey road; vehicles are drawn level by level (underpass, ground, flyover).
+- Draw roads: a ramp that starts or ends partway along another road now joins it as a merge or split instead of becoming a loose road with its own traffic.
+- Draw roads: traffic now takes exit ramps (20% by default, editable).
+- Draw roads: ramp merges and splits default to give way.
+- Draw roads: distances are measured from your drawing, not from a far-away point, so lengths are accurate.
+
 ## [0.14.0] - 2026-12-15
 
 ### Added

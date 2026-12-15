@@ -1,6 +1,8 @@
 // Finds where roads meet: endpoints, same-level crossings and T-joins, then cuts the roads into pieces between nodes.
 import { isRamp, endLevel, nearestOnSegment, SNAP_TOL } from "./drawing.js";
 
+/** A ramp end can sit this far (m) from the road it joins and still attach to it (the editor snaps in pixels, so a drawn gap grows when zoomed out). */
+export const RAMP_ATTACH_TOL = 15;
 export const nodeKey = (x, y, level) => `${level}@${Math.round(x)},${Math.round(y)}`;
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 
@@ -46,7 +48,7 @@ export function buildGraph(d, tol = SNAP_TOL) {
         const n = nearestOnSegment(pp, Q.points[s], Q.points[s + 1]);
         if (!best || n.dist < best.dist) best = { ...n, s };
       }
-      if (best.dist > tol) continue;
+      if (best.dist > (isRamp(P) ? Math.max(tol, RAMP_ATTACH_TOL) : tol)) continue;
       if (nearEnd(Q, best.pt)) {
         union(pe, endEv.get(`${Q.id}:${dist(best.pt, Q.points[0]) < tol ? "start" : "end"}`));
       } else {
@@ -61,7 +63,9 @@ export function buildGraph(d, tol = SNAP_TOL) {
   ev.forEach((e, i) => { const c = find(i); if (!clusters.has(c)) clusters.set(c, []); clusters.get(c).push(e); });
   const nodes = [], nodeOf = new Map(), usedKeys = new Set();
   for (const [c, list] of clusters) {
-    const base = list.some((e) => e.end) ? list.filter((e) => e.end) : list;
+    const mids = list.filter((e) => !e.end);
+    const gap = mids.length && list.some((e) => e.end && Math.min(...mids.map((m) => Math.hypot(e.x - m.x, e.y - m.y))) > tol);   // a ramp end attached across a gap: the node sits on the host road
+    const base = gap ? mids : list.some((e) => e.end) ? list.filter((e) => e.end) : list;
     const x = base.reduce((a, e) => a + e.x, 0) / base.length, y = base.reduce((a, e) => a + e.y, 0) / base.length;
     let key = nodeKey(x, y, list[0].level);
     for (let n = 2; usedKeys.has(key); n++) key = `${nodeKey(x, y, list[0].level)}#${n}`;
