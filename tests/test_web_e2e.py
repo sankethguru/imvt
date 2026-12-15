@@ -732,7 +732,8 @@ def test_old_saved_state_with_both_designs_opens_in_compare(page):
 def test_new_menu_blank_replaces_and_fits(page):
     page.click("#new-btn")
     items = page.locator("#new-menu [role=menuitem]").all_inner_texts()
-    assert items == ["Pick a spot on the map", "Paste a link or coordinates", "Blank 3-arm junction", "Blank 4-arm junction", "Import JSON…"]
+    assert items == ["Pick a spot on the map", "Paste a link or coordinates", "Draw roads…", "Blank 3-arm junction",
+                     "Blank 4-arm junction", "Import JSON…"]
     page.screenshot(path="/tmp/v05-ui-newmenu-1280.png")
     page.click("#new-btn")
     page.evaluate("window.__imvt.ws.maps.baseline.setView([12.9, 77.5], 12, {animate: false})")  # somewhere else
@@ -1043,9 +1044,7 @@ def test_network_picker_add_and_connect_by_hand(page):
 def test_network_four_junction_limit_and_delete(page):
     build_grid(page)
     assert page.locator("#jpicker .jchip").count() == 4
-    assert page.locator("#jpicker-add").is_disabled()
-    page.evaluate("window.__imvt.addJunctionAt({ lat: 12.9, lng: 77.5 }, { blank: 4 })")
-    assert "up to 4" in toast_text(page)
+    assert not page.locator("#jpicker-add").is_disabled()   # v0.14: up to 16 junctions
     page.click("#jpicker .jchip:has(.jchip-main[data-jid=J4]) .jchip-menu")
     page.click(".jchip-pop button.danger")
     confirm_ok(page)
