@@ -1,0 +1,76 @@
+# IMVT v0.14 spec: draw roads, IMVT finds the junctions
+
+Agreed with the user on 2026-12-15 (voice + mockups on the "IMVT layout v0.5 mockup" canvas: boards "Draw roads ·
+desktop", "Ramps & junctions found · desktop", "Phone · draw roads", "Start screen"). Goal: model complex interchanges
+(flyovers, loop and slip ramps, ground-level signals) that the junction-centred editor and the OSM import can't.
+Keep the app generic: no real street or city names anywhere. The user is credit-constrained: keep the code lean.
+
+## Idea
+The user draws **roads** (polylines) on a blank map, optionally over the map as a faint tracing guide. Each road has a
+**level**: `ground`, `flyover` (+1) or `underpass` (−1). A **ramp** is a road whose two ends are on different levels
+(`level_from`, `level_to`). IMVT finds the **junctions** itself: wherever roads meet or cross **at the same level**
+(a ramp end counts at that end's level). Roads on different levels pass over/under each other with no junction.
+The user chooses each junction's control (Signal / Roundabout / Give way / Uncontrolled). Ramp merges and diverges
+(3 roads meeting where one is a ramp, small angle) default to "uncontrolled" (priority merge) and are listed as
+"automatic". The old junction-centred editor stays available.
+
+## Architecture: compile drawn roads into the existing Network (no engine rewrite)
+The animation, the analytic engine and SUMO already understand `Network` (junctions with approaches + links). The new
+editor keeps a **RoadDrawing** and compiles it into a `Network`:
+- Nodes: road endpoints, same-level crossings, and snapped T-joins. A node where ≥ 3 road ends meet = **junction**.
+  A node with exactly 2 ends (a road continuing) is not a junction: the two roads are merged into one link path
+  (keep the bend). A dangling road end = a **boundary** (traffic enters/leaves there).
+- Each road segment between two junctions → two approaches (one per end, `shape` = the half-polyline in local metres,
+  `length_m` up to 2,000) joined by a `Link`. A segment from a junction to a boundary → one approach (boundary arm).
+- Approach bearing from the segment's first 25 m; lanes each way, one-way (→ `exit_only` / entry-only), speed,
+  median from the road. Ramps get the lane counts of the ramp; the level is kept for drawing.
+- Junction `control` from the user's choice; default `signal` for ground crossings of 4+ ends, `uncontrolled` for
+  merges/diverges and 3-way joins involving a ramp. Signal phases: a sensible default via the existing presets.
+- Traffic: boundary inflows (veh/h) and turn % at every junction arm, i.e. the existing network "Option A" inputs;
+  the editor shows an inflow field on each boundary end and reuses the existing turn-% UI per junction.
+- `MAX_NETWORK_JUNCTIONS` is now **16** (PM changed models.py and network-edit.js). Junction ids J1…Jn ordered by
+  position; keep ids stable across edits where the node survives (match by nearest previous node within 15 m).
+- The compiled network is what gets saved/simulated. The export file gains a top-level `"drawing"` (the RoadDrawing)
+  next to `"baseline"`/`"proposed"`; importing a file with a drawing reopens the drawing editor. Files without a
+  drawing behave as today. Option B = a copy of the drawing that the user edits.
+
+## RoadDrawing format (JS, saved in the export file)
+```
+{ version: 1, origin: {lat, lon},
+  roads: [{ id: "R1", name: "", points: [[x, y], …] /* local metres from origin, ≥ 2 points */,
+            level: "ground"|"flyover"|"underpass", level_to: null|"ground"|"flyover"|"underpass" /* ramp */,
+            lanes_fwd: 3, lanes_back: 3 /* 0 = one-way */, speed_kmh: 50, median_m: 0, lane_width_m: 3.5 }],
+  junctions: { "<node key>": { control: "signal"|"roundabout"|"give_way"|"uncontrolled", name: "" } },
+  inflows: { "<road id>:start"|"<road id>:end": veh_h }, turns: { … same keys as the network turns … } }
+```
+`give_way` compiles to `uncontrolled` with the minor roads giving way (use the existing priority handling if present,
+else `uncontrolled`).
+
+## Work split
+**A. Road-network core** (pure JS module `imvt/web/js/roadnet/` + node tests): drawing model + validation, segment
+intersection at the same level (with a 3 m snap tolerance and endpoint/vertex snapping), node building, merge/diverge
+detection, junction id stability, and `compileDrawing(drawing) → { network, junctions: [{id, key, kind: "junction"|
+"merge"|"diverge", level, lat, lon, roads, control}], warnings }` producing a network that passes the existing
+`NE.normalizeNetworkImport` and the Python `Network` model. Tests: a simple 4-way crossing → 1 junction + 4 boundaries;
+a flyover over a ground road → 0 junctions; a T-join; a ramp from ground to flyover → a diverge + a merge; an
+interchange like the mockup (two crossing roads, one on a flyover with two slip ramps and a loop ramp) → the expected
+junction/merge/diverge set and a network that `/api/network/evaluate` accepts (pytest posting a fixture generated by
+the node test).
+
+**B. Editor UI** (`imvt/web/js/roadnet-editor/` + small wiring in app.js/index.html, CSS block `/* v0.14 draw roads */`):
+the Start screen card (Draw on a blank map / Trace over the map (recommended) / Import roads near a point (beta) — the
+last runs today's OSM import), "Draw roads" in the New ▾ menu, the tool rail (Select, Draw road, Ramp, Pan, Undo/Redo),
+the contextual bar (Level segmented, Lanes each way stepper, One-way, Speed, Snap to tracing guide), click-to-add points
+with a rubber band + length tooltip, double-click/Enter or "Finish road" to finish, vertex drag, delete; drawing of
+levels (flyover deck lighter with shadow and edge barriers drawn above ground roads; underpass darker/dashed edges
+below; ramps with a gradient band), junction badges J1… with an amber "Set up" tag until the user picks a control,
+the "Junctions IMVT found (n)" side panel with control buttons, merge/diverge diamonds, a toast when a new junction
+appears, boundary inflow fields, the tracing-guide opacity slider (default 40%; the basemap tiles at that opacity, or
+a blank grey when off). After any edit, recompile and hand the network to the existing simulation/results pipeline
+(debounced). Phone layout: bottom sheet with Level, lanes, "Finish road". Contrast ≥ 4.5:1
+(tests/test_web_e2e_contrast.py must cover the new screens). Playwright e2e: draw a 4-way crossing → J1 appears →
+choose Signal → vehicles animate; draw a flyover across it → no new junction.
+
+## Release
+PM bumps to 0.14.0 and writes the CHANGELOG. Vercel git deployments are paused (`vercel.json`
+`git.deploymentEnabled = false`, user's request 2026-12-15); the home Docker server is unaffected.

@@ -409,7 +409,7 @@ class LatLon(BaseModel):
 # (imvt/network.py) and overwritten on evaluation, so what leaves one junction is exactly what arrives at the next.
 # --------------------------------------------------------------------------------------------------------------------
 
-MAX_NETWORK_JUNCTIONS = 4
+MAX_NETWORK_JUNCTIONS = 16  # v0.14: drawn road networks (interchanges have many merge/diverge points)
 
 
 class ArmRef(BaseModel):

@@ -14,7 +14,7 @@ import { buildGeometry, armPoint } from "./geom.js";
 import { toLatLon, toXY, bearingOfXY } from "./geo.js";
 import * as E from "./scenario-edit.js";
 
-export const MAX_JUNCTIONS = 4;
+export const MAX_JUNCTIONS = 16;  // v0.14: drawn road networks
 export const NETWORK_FILE_VERSION = 2;
 export const DEFAULT_TURN_SPLIT = { left: 20, through: 60, right: 20, u_turn: 0 };
 export const armKey = (junction, arm) => `${junction}:${arm}`;
@@ -275,7 +275,7 @@ export function applySolve(net) {
 export const totalInflow = (net) => Object.entries(net.inflows || {}).reduce((a, [k, v]) => a + (linkedKeys(net).has(k) ? 0 : Number(v) || 0), 0);
 
 /* ------------------------------------------------------------------------------------------------ editing the network */
-export const nextJunctionId = (net) => { for (let i = 1; i <= 9; i++) if (!net.junctions.some((j) => j.id === `J${i}`)) return `J${i}`; return null; };
+export const nextJunctionId = (net) => { for (let i = 1; i <= MAX_JUNCTIONS; i++) if (!net.junctions.some((j) => j.id === `J${i}`)) return `J${i}`; return null; };
 export const nextLinkId = (net) => { for (let i = 1; i < 99; i++) if (!(net.links || []).some((l) => l.id === `L${i}`)) return `L${i}`; return `L${Date.now() % 1000}`; };
 
 /** Add a junction (a Scenario). Returns { network, id } (a new object) or { error }. */

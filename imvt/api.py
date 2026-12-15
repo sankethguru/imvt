@@ -28,6 +28,7 @@ from imvt import engine as engine_pkg
 from imvt import network as network_pkg
 from imvt.engine import sumo
 from imvt.models import (
+    MAX_NETWORK_JUNCTIONS,
     Comparison,
     LatLon,
     Network,
@@ -313,9 +314,9 @@ def _check_size(scenario: Scenario, label: str) -> None:
 
 
 def _check_network(network: Network, label: str = "network") -> None:
-    """Guards: at most 4 junctions (the model), and per junction at most 12 roads, 48 movements, 40 objects."""
-    if len(network.junctions) > 4:
-        raise HTTPException(status_code=422, detail=f"{label}: at most 4 junctions allowed")
+    """Guards: the model's junction cap, and per junction at most 12 roads, 48 movements, 40 objects."""
+    if len(network.junctions) > MAX_NETWORK_JUNCTIONS:
+        raise HTTPException(status_code=422, detail=f"{label}: at most {MAX_NETWORK_JUNCTIONS} junctions allowed")
     for j in network.junctions:
         _check_size(j.scenario, f"{label} junction {j.id}")
     for key, vph in network.inflows.items():

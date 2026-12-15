@@ -364,6 +364,38 @@ def drive_network(pg, au, shot=None):
         clear_toasts(pg)
 
 
+def drive_draw_roads(pg, au, mobile):
+    """v0.14: the Start card, the draw-roads editor (bar, legend, junction panel, badges, Set up tag) with a crossing, then a ramp."""
+    pg.click("#new-btn")
+    pg.click("#draw-btn")
+    pg.wait_for_selector(".rn-start")
+    au.check("draw-start-card")
+    pg.click("#rn-start-trace")
+    pg.wait_for_selector("#fresh-dlg[open]")
+    pg.click("#fresh-nosave")
+    pg.wait_for_selector(".rn-bar")
+    b = pg.locator("#map").bounding_box()
+    cx, cy = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2 + (30 if mobile else 0)
+    pg.mouse.click(cx - 120, cy)
+    pg.mouse.dblclick(cx + 120, cy)
+    pg.mouse.click(cx, cy - 70)
+    pg.mouse.move(cx + 30, cy + 20)
+    au.check("draw-roads-drafting")
+    pg.mouse.dblclick(cx, cy + 70)
+    pg.wait_for_selector(".rn-setup", timeout=8000)
+    pg.wait_for_timeout(500)
+    au.check("draw-roads-junction-setup")
+    if mobile:
+        pg.click("#rn-ptoggle")
+    else:
+        pg.click(".rn-tool[data-tool=select]")
+    pg.wait_for_timeout(200)
+    au.check("draw-roads-panel")
+    pg.click(".rn-j[data-kind=junction] [data-control=signal]")
+    pg.wait_for_timeout(600)
+    au.check("draw-roads-signal")
+
+
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("vp", ["desktop", "mobile"])
 def test_no_unreadable_text(browser, base_url, vp, scheme):
@@ -381,6 +413,12 @@ def test_no_unreadable_text(browser, base_url, vp, scheme):
     drive_common(pg, au, vp == "mobile")
     drive_network(pg, au)
     drive_compare(pg, au)
+    found += au.found
+    ctx.close()
+    # 3. v0.14 draw-roads editor
+    ctx, pg = open_page(browser, base_url, vp, scheme, demo=False)
+    au = Auditor(pg, f"{vp}-{scheme}-draw")
+    drive_draw_roads(pg, au, vp == "mobile")
     found += au.found
     ctx.close()
     seen, lines = set(), []

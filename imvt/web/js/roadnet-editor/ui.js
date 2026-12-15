@@ -1,0 +1,120 @@
+// v0.14 draw roads: DOM pieces of the editor (tool rail, contextual bar, legend, junction panel, start card). No map logic here.
+export function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "text") el.textContent = v;
+    else if (k === "className") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null) el.append(kid);
+  return el;
+}
+
+const ICONS = {
+  select: "M5 3l12 8-5 1.5L9.5 18z", draw: "M3 17l4-1 9-9-3-3-9 9zM12 4l3 3", ramp: "M3 16c6 0 5-9 14-9M14 4l3 3-3 3",
+  pan: "M10 3v14M3 10h14M10 3l-2 2M10 3l2 2M10 17l-2-2M10 17l2-2M3 10l2-2M3 10l2 2M17 10l-2-2M17 10l-2 2",
+  undo: "M7 5L3 9l4 4M3 9h8a5 5 0 010 10", redo: "M13 5l4 4-4 4M17 9H9a5 5 0 000 10",
+};
+const icon = (k) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 20 20"); s.setAttribute("width", "20"); s.setAttribute("height", "20"); s.setAttribute("aria-hidden", "true"); const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", ICONS[k]); p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "1.6"); p.setAttribute("stroke-linecap", "round"); p.setAttribute("stroke-linejoin", "round"); s.append(p); return s; };
+
+const LEVELS = [["ground", "Ground"], ["flyover", "Flyover"], ["underpass", "Underpass"]];
+const CONTROLS = [["signal", "Signal"], ["roundabout", "Roundabout"], ["give_way", "Give way"], ["uncontrolled", "Uncontrolled"]];
+export const CONTROL_LABEL = Object.fromEntries(CONTROLS);
+
+/** Tool rail + contextual bar + legend. `api` = { setTool, undo, redo, patch(field, value), finish, del, setGuide({on, opacity}) }. */
+export function buildChrome(api) {
+  const tools = {};
+  const rail = h("div", { className: "rn-rail", role: "toolbar", "aria-label": "Draw roads tools" });
+  for (const [k, label] of [["select", "Select"], ["draw", "Draw road"], ["ramp", "Ramp"], ["pan", "Pan"]]) {
+    tools[k] = h("button", { type: "button", className: "rn-tool", "data-tool": k, "aria-label": label, title: label, onclick: () => api.setTool(k) }, icon(k), h("span", { text: label }));
+    rail.append(tools[k]);
+  }
+  const undo = h("button", { type: "button", className: "rn-tool", id: "rn-undo", "aria-label": "Undo", title: "Undo (Ctrl+Z)", onclick: api.undo }, icon("undo"), h("span", { text: "Undo" }));
+  const redo = h("button", { type: "button", className: "rn-tool", id: "rn-redo", "aria-label": "Redo", title: "Redo (Ctrl+Y)", onclick: api.redo }, icon("redo"), h("span", { text: "Redo" }));
+  rail.append(h("hr"), undo, redo);
+
+  const seg = (name, label, opts) => {
+    const wrap = h("div", { className: "rn-seg", role: "group", "aria-label": label });
+    const btns = {};
+    for (const [v, t] of opts) { btns[v] = h("button", { type: "button", "data-v": v, text: t, onclick: () => api.patch(name, v) }); wrap.append(btns[v]); }
+    return { wrap, btns };
+  };
+  const title = h("strong", { className: "rn-title", text: "New road" });
+  const level = seg("level", "Level", LEVELS);
+  const levelTo = seg("level_to", "Ramp ends at level", LEVELS);
+  const lanesVal = h("span", { className: "rn-lanes-val", text: "3" });
+  const stepper = h("div", { className: "rn-step", role: "group", "aria-label": "Lanes each way" },
+    h("button", { type: "button", id: "rn-lanes-dec", "aria-label": "Fewer lanes", text: "−", onclick: () => api.patch("lanes", -1) }), lanesVal,
+    h("button", { type: "button", id: "rn-lanes-inc", "aria-label": "More lanes", text: "+", onclick: () => api.patch("lanes", +1) }));
+  const oneway = h("input", { type: "checkbox", id: "rn-oneway", onchange: (e) => api.patch("oneway", e.target.checked) });
+  const speed = h("select", { id: "rn-speed", "aria-label": "Speed", onchange: (e) => api.patch("speed_kmh", Number(e.target.value)) }, [30, 40, 50, 60, 80].map((v) => h("option", { value: v, text: `${v} km/h` })));
+  const snap = h("input", { type: "checkbox", id: "rn-snap", checked: true, onchange: (e) => api.patch("snap", e.target.checked) });
+  const finish = h("button", { type: "button", className: "primary rn-finish", id: "rn-finish", text: "Finish road", hidden: true, onclick: api.finish });
+  const del = h("button", { type: "button", className: "rn-del", id: "rn-del", text: "Delete road", hidden: true, onclick: api.del });
+  const toLabel = h("div", { className: "rn-field rn-to", hidden: true }, h("span", { className: "rn-lbl", text: "Ends at" }), levelTo.wrap);
+  const bar = h("div", { className: "rn-bar", role: "group", "aria-label": "Road settings" },
+    title,
+    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Level" }), level.wrap), toLabel,
+    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Lanes each way" }), stepper),
+    h("label", { className: "rn-field rn-chk" }, oneway, h("span", { text: "One-way" })),
+    h("label", { className: "rn-field rn-desk" }, h("span", { className: "rn-lbl", text: "Speed" }), speed),
+    h("label", { className: "rn-field rn-chk rn-desk" }, snap, h("span", { text: "Snap to tracing guide" })),
+    finish, del);
+
+  const guideOn = h("input", { type: "checkbox", id: "rn-guide-on", checked: true, onchange: () => api.setGuide() });
+  const guideVal = h("b", { id: "rn-guide-val", text: "40%" });
+  const guideRange = h("input", { type: "range", id: "rn-guide-range", min: "10", max: "100", step: "5", value: "40", "aria-label": "Tracing guide opacity", oninput: () => api.setGuide() });
+  const sw = (cls, t) => h("span", { className: "rn-sw-item" }, h("i", { className: `rn-sw ${cls}` }), t);
+  const legend = h("div", { className: "rn-legend" },
+    h("div", { className: "rn-leg-h", text: "ROAD LEVELS" }),
+    sw("g", "Ground"), sw("f", "Flyover"), sw("u", "Underpass"), sw("r", "Ramp (climbs between levels)"),
+    h("label", { className: "rn-guide" }, guideOn, h("span", { text: "Tracing guide (map)" })),
+    h("label", { className: "rn-guide" }, h("span", { text: "Opacity" }), guideRange, guideVal));
+
+  return { rail, bar, legend, tools, parts: { title, level, levelTo, toLabel, lanesVal, oneway, speed, snap, finish, del, undo, redo, guideOn, guideRange, guideVal } };
+}
+
+/** Junction panel. cb = { choose(key, control), select(key), traffic(id), next() }. */
+export function renderPanel(root, result, selKey, cb) {
+  const js = (result && result.junctions) || [];
+  const real = js.filter((j) => j.kind === "junction");
+  const todo = real.filter((j) => j.needsSetup);
+  root.replaceChildren(
+    h("h2", { className: "rn-ph", text: `Junctions IMVT found (${js.length})` }),
+    h("p", { className: "rn-pl", text: "Wherever two roads meet at the same level, IMVT adds a junction and asks how it’s controlled." }),
+    ...(js.length ? js.map((j) => {
+      const auto = j.kind !== "junction";
+      const names = (j.roads || []).map((r) => (typeof r === "string" ? r : r.id || r.road || "")).filter(Boolean);
+      const sub = auto ? `${j.kind === "merge" ? "Ramp merge" : "Ramp diverge"} · automatic` : `${names.length || ""} roads meet at ${j.level} level`.replace(/^ /, "");
+      return h("div", { className: `rn-j${j.key === selKey ? " sel" : ""}${j.needsSetup && !auto ? " todo" : ""}`, "data-key": j.key, "data-kind": j.kind, onclick: () => cb.select(j.key) },
+        h("div", { className: "rn-jh" }, h("span", { className: `rn-jb ${auto ? "auto" : ""}`, text: j.id }), h("span", { className: "rn-jt", text: `${j.id} · ${sub}` })),
+        auto ? h("p", { className: "rn-jn", text: j.kind === "merge" ? "Ramp joins the flyover. No signal or sign needed." : "Traffic leaves onto the ramp. No signal needed." })
+          : h("div", {},
+            j.needsSetup ? h("p", { className: "rn-jn warn", text: "Not set up yet" }) : null,
+            h("div", { className: "rn-jc", role: "group", "aria-label": `How is ${j.id} controlled?` },
+              CONTROLS.map(([v, t]) => h("button", { type: "button", "data-control": v, className: j.control === v && !j.needsSetup ? "on" : "", "aria-pressed": j.control === v && !j.needsSetup ? "true" : "false", text: t, onclick: (e) => { e.stopPropagation(); cb.choose(j.key, v); } }))),
+            !j.needsSetup ? h("button", { type: "button", className: "rn-jlink", text: "Turn percentages…", onclick: (e) => { e.stopPropagation(); cb.traffic(j.id); } }) : null));
+    }) : [h("p", { className: "rn-jn", text: "None yet. Draw two roads that cross to see one." })]),
+    h("p", { className: "rn-pl", text: "Roads on different levels pass over or under each other without a junction." }),
+    h("div", { className: "rn-pf" },
+      h("button", { type: "button", id: "rn-keep", text: "Keep drawing", onclick: cb.keep }),
+      todo.length ? h("button", { type: "button", className: "primary", id: "rn-next", text: `Next: set up ${todo[0].id}`, onclick: () => cb.select(todo[0].key) }) : null));
+}
+
+/** The Start screen card. */
+export function buildStart(onPick, onClose) {
+  const opt = (id, t, d, badge, mode) => h("button", { type: "button", className: "rn-opt", id, onclick: () => onPick(mode) },
+    h("span", {}, h("strong", { text: t }), badge ? h("em", { className: "rn-rec", text: badge }) : null, h("span", { className: "rn-od", text: d })), h("span", { "aria-hidden": "true", text: "›" }));
+  const step = (n, t, d) => h("li", {}, h("b", { text: n }), h("span", {}, h("strong", { text: t }), h("span", { text: d })));
+  return h("div", { className: "rn-start", role: "dialog", "aria-label": "Start by drawing a road" },
+    h("div", { className: "rn-card" },
+      h("button", { type: "button", className: "rn-x", "aria-label": "Close", text: "×", onclick: onClose }),
+      h("h2", { text: "Start by drawing a road" }),
+      h("p", { text: "Draw your roads as lines. IMVT finds the junctions where roads meet and asks how each one is controlled." }),
+      opt("rn-start-blank", "Draw on a blank map", "Start with an empty canvas and draw every road yourself.", "", "blank"),
+      opt("rn-start-trace", "Trace over the map", "Show a faint map as a tracing guide and draw over it.", "Recommended", "trace"),
+      opt("rn-start-import", "Import roads near a point (beta)", "Pull in nearby roads automatically, then tidy them up.", "", "import"),
+      h("ol", { className: "rn-steps" }, step("1", "Draw roads", "Pick a level, then click to add points."), step("2", "IMVT finds junctions", "Where roads meet at the same level."), step("3", "Set up each junction", "Signal, roundabout, give way or none."))));
+}

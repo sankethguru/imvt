@@ -72,9 +72,11 @@ def test_guards(client):
     ]
     r = client.post("/api/network/evaluate", json=body)
     assert r.status_code == 422 and "at most 40 built objects" in r.json()["detail"]
-    five = _body(grid_2x2())
-    five["network"]["junctions"].append(json.loads(json.dumps(five["network"]["junctions"][0])) | {"id": "J5"})
-    assert client.post("/api/network/evaluate", json=five).status_code == 422
+    many = _body(grid_2x2())
+    many["network"]["junctions"] += [
+        json.loads(json.dumps(many["network"]["junctions"][0])) | {"id": f"J{i}"} for i in range(5, 18)
+    ]
+    assert client.post("/api/network/evaluate", json=many).status_code == 422
     assert client.post("/api/network/evaluate", json=_body(n, engine="sumo")).status_code in (200, 400)
 
 

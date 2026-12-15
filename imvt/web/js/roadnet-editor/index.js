@@ -1,0 +1,304 @@
+// v0.14 draw roads: the editor. Keeps a RoadDrawing (roadnet/), draws it on the app's Leaflet map, and after every edit
+// recompiles it and hands the Network to the host (opts.onNetwork), which feeds the existing simulation/results pipeline.
+import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing } from "../roadnet/index.js";
+import { toLatLon, toXY } from "../geo.js";
+import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
+
+const LEVEL_COL = { ground: "#5b6b73", flyover: "#dfe7ea", underpass: "#27343b" };
+const PANE = { underpass: "rn-under", ground: "rn-ground", flyover: "rn-fly" };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const plen = (pts) => pts.reduce((s, p, i) => (i ? s + dist(pts[i - 1], p) : 0), 0);
+const lerpCol = (a, b, t) => { const p = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)); const x = p(a), y = p(b); return `rgb(${x.map((v, i) => Math.round(v + (y[i] - v) * t)).join(",")})`; };
+
+export function createRoadEditor(opts) {
+  const { L, toast } = opts;
+  const mapWrap = opts.mapWrap;
+  let map = null, open = false, d = null, undo = [], redo = [], result = null, selRoad = null, selJ = null, tool = "draw", draft = null;
+  let timer = 0, cursor = null, firstCompile = true;
+  const defaults = { level: "ground", level_to: "flyover", lanes: 3, oneway: false, speed_kmh: 50, snap: true };
+  const layers = {};
+  let chrome = null, panel = null, startEl = null, tip = null, panelToggle = null;
+
+  const levels = () => ((selRoad && road(selRoad)) || defaults);
+  const road = (id) => (d ? d.roads.find((r) => r.id === id) : null);
+  const label = (r) => r.name || `Road ${r.id.replace(/^R/, "")}`;
+  const mpp = () => 156543.03 * Math.cos((d.origin.lat * Math.PI) / 180) / 2 ** map.getZoom();
+  const ll = (p) => { const o = toLatLon(d.origin, p[0], p[1]); return [o.lat, o.lon]; };
+  const xy = (latlng) => toXY(d.origin, latlng.lat, latlng.lng);
+
+  /* ---------- history + compile ---------- */
+  function commit(nd, { keepSel = true } = {}) {
+    undo.push(d); if (undo.length > 100) undo.shift();
+    redo = []; d = nd;
+    if (!keepSel) selRoad = null;
+    changed();
+  }
+  function changed({ emit = true } = {}) {
+    redrawRoads(); syncBar();
+    clearTimeout(timer);
+    timer = setTimeout(() => recompile(emit), 200);
+    opts.onDrawing && opts.onDrawing(d);
+  }
+  function recompile(emit = true) {
+    if (!open) return;
+    let res;
+    try { res = compileDrawing(d, { previous: result }); } catch (e) { console.warn("compile failed", e); toast("Could not read this drawing: " + e.message, { kind: "error", key: "rn" }); return; }
+    const before = new Set(((result && result.junctions) || []).filter((j) => j.kind === "junction").map((j) => j.key));
+    result = res;
+    const fresh = res.junctions.filter((j) => j.kind === "junction" && !before.has(j.key));
+    if (!firstCompile && emit) for (const j of fresh) toast(`Found a new junction ${j.id}. Choose how it’s controlled.`, { kind: "info", key: "rn-new", actions: [{ label: "Choose", onClick: () => { selJ = j.key; showPanel(true); drawPanel(); } }] });
+    firstCompile = false;
+    for (const w of res.warnings || []) if (typeof w === "string" && /error|invalid/i.test(w)) console.warn(w);
+    drawMarkers(); drawPanel();
+    if (emit && opts.onNetwork) opts.onNetwork(res.network || null, res);
+    opts.onDrawing && opts.onDrawing(d);
+  }
+  const doUndo = () => { if (!undo.length) return; redo.push(d); d = undo.pop(); selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
+  const doRedo = () => { if (!redo.length) return; undo.push(d); d = redo.pop(); selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
+
+  /* ---------- map layers ---------- */
+  function ensureLayers() {
+    for (const [lv, name] of Object.entries(PANE)) {
+      if (!map.getPane(name)) map.createPane(name).style.zIndex = lv === "underpass" ? 405 : lv === "ground" ? 410 : 430;
+      if (!layers[name]) layers[name] = L.layerGroup().addTo(map);
+    }
+    layers.draft = layers.draft || L.layerGroup().addTo(map);
+    layers.mark = layers.mark || L.layerGroup().addTo(map);
+    layers.handles = layers.handles || L.layerGroup().addTo(map);
+  }
+  const widthPx = (r) => clamp(((r.lanes_fwd + r.lanes_back) * (r.lane_width_m || 3.5) + (r.median_m || 0)) / mpp(), 5, 90);
+  function redrawRoads() {
+    if (!map || !d) return;
+    for (const g of Object.values(PANE)) layers[g].clearLayers();
+    layers.handles.clearLayers();
+    for (const r of d.roads) {
+      const w = widthPx(r), pts = r.points.map(ll);
+      const ramp = r.level_to && r.level_to !== r.level;
+      const top = (ramp || r.level === "flyover") ? "flyover" : r.level;
+      const grp = layers[PANE[ramp ? (r.level === "ground" || r.level_to === "ground" ? "flyover" : r.level) : r.level]];
+      const sel = r.id === selRoad;
+      const pane = PANE[ramp ? top : r.level];
+      const add = (o) => L.polyline(pts, { pane, lineCap: "butt", lineJoin: "round", interactive: false, ...o }).addTo(grp);
+      if (!ramp && r.level === "flyover") { add({ color: "#000", opacity: 0.28, weight: w + 10 }); add({ color: "#43535b", opacity: 1, weight: w + 4 }); add({ color: LEVEL_COL.flyover, opacity: 0.6, weight: w }); }
+      else if (!ramp && r.level === "underpass") { add({ color: "#cfd8dc", opacity: 0.9, weight: w + 3, dashArray: "6 5" }); add({ color: LEVEL_COL.underpass, opacity: 0.7, weight: w }); }
+      else if (ramp) {
+        add({ color: "#43535b", opacity: 0.9, weight: w + 4 });
+        const n = 10;
+        for (let i = 0; i < n; i++) {
+          const a = i / n, b = (i + 1) / n, seg = sliceLine(r.points, a, b).map(ll);
+          L.polyline(seg, { pane, color: lerpCol(LEVEL_COL[r.level], LEVEL_COL[r.level_to], (a + b) / 2), opacity: 0.8, weight: w, lineCap: "butt", interactive: false }).addTo(grp);
+        }
+      } else { add({ color: "#e9eef0", opacity: 0.5, weight: w + 2 }); add({ color: LEVEL_COL.ground, opacity: 0.45, weight: w }); }
+      if (r.lanes_back > 0 || true) add({ color: "#fff", opacity: 0.8, weight: 1.5, dashArray: r.lanes_back > 0 ? "8 8" : "2 10" });
+      if (sel) add({ color: "#ff9f1c", opacity: 0.95, weight: w + 6, className: "rn-selected" }).bringToBack();
+      L.polyline(pts, { pane, color: "#000", opacity: 0.001, weight: Math.max(w, 18), interactive: true, bubblingMouseEvents: false })
+        .on("click", (e) => { if (tool === "draw" || tool === "ramp") { L.DomEvent.stop(e); addPoint(e.latlng); return; } L.DomEvent.stop(e); selectRoad(r.id); }).addTo(grp);
+      if (sel) r.points.forEach((p, i) => {
+        L.marker(ll(p), { draggable: true, pane: "markerPane", keyboard: false, icon: L.divIcon({ className: "rn-vtx", iconSize: [16, 16] }) })
+          .on("dragend", (e) => { const q = xy(e.target.getLatLng()); const s = defaults.snap ? snapPoint(d, q, { tol: 12 * mpp(), level: r.level, exclude: r.id }).pt : q; commit(moveVertex(d, r.id, i, s)); })
+          .on("click", (e) => L.DomEvent.stopPropagation(e)).addTo(layers.handles);
+      });
+    }
+  }
+  function sliceLine(pts, a, b) {
+    const L0 = plen(pts), out = [], A = a * L0, B = b * L0; let acc = 0;
+    const at = (t) => { let c = 0; for (let i = 1; i < pts.length; i++) { const s = dist(pts[i - 1], pts[i]); if (c + s >= t || i === pts.length - 1) { const u = s ? clamp((t - c) / s, 0, 1) : 0; return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * u, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * u]; } c += s; } return pts[0]; };
+    out.push(at(A));
+    for (let i = 1; i < pts.length - 1; i++) { acc += dist(pts[i - 1], pts[i]); if (acc > A && acc < B) out.push(pts[i]); }
+    out.push(at(B)); return out;
+  }
+  function drawMarkers() {
+    layers.mark.clearLayers();
+    if (!result || !map) return;
+    for (const j of result.junctions) {
+      const auto = j.kind !== "junction", setup = !auto && j.needsSetup;
+      const html = auto
+        ? `<span class="rn-dia" aria-hidden="true"></span><span class="rn-mt">${j.kind === "merge" ? "Merge" : "Diverge"}</span>`
+        : `<span class="rn-badge">${j.id}</span>${setup ? '<span class="rn-setup">Set up</span>' : ""}`;
+      L.marker([j.lat, j.lon], { pane: "markerPane", keyboard: false, icon: L.divIcon({ className: `rn-jm ${auto ? "auto" : ""}`, html, iconSize: [0, 0] }), zIndexOffset: 500 })
+        .on("click", (e) => { L.DomEvent.stopPropagation(e); selJ = j.key; showPanel(true); drawPanel(); }).addTo(layers.mark);
+    }
+    for (const b of result.boundaries || []) {
+      const key = `${b.road}:${b.end}`;
+      const inp = h("input", { type: "number", min: "0", step: "50", placeholder: "veh/h", "aria-label": `Inflow at the ${b.end} of ${label(road(b.road) || { id: b.road })} (veh/h)`, value: d.inflows && d.inflows[key] != null ? d.inflows[key] : "" });
+      inp.addEventListener("change", () => { const v = Number(inp.value); const nd = { ...d, inflows: { ...(d.inflows || {}) } }; if (inp.value === "" || !(v >= 0)) delete nd.inflows[key]; else nd.inflows[key] = v; commit(nd); });
+      const box = h("label", { className: "rn-in" }, inp);
+      L.DomEvent.disableClickPropagation(box); L.DomEvent.disableScrollPropagation(box);
+      L.marker([b.lat, b.lon], { pane: "markerPane", keyboard: false, icon: L.divIcon({ className: "rn-bm", iconSize: [0, 0] }) }).addTo(layers.mark);
+      const m = L.marker([b.lat, b.lon], { pane: "markerPane", keyboard: false, interactive: true, icon: L.divIcon({ className: "rn-bm", html: "", iconSize: [0, 0] }) }).addTo(layers.mark);
+      m.getElement().append(box);
+    }
+  }
+  function drawPanel() {
+    if (!panel) return;
+    renderPanel(panel.body, result, selJ, {
+      choose: (key, control) => { const nd = { ...d, junctions: { ...(d.junctions || {}), [key]: { ...((d.junctions || {})[key] || {}), control } } }; commit(nd); },
+      select: (key) => { selJ = key; drawPanel(); const j = result.junctions.find((x) => x.key === key); if (j) map.panTo([j.lat, j.lon], { animate: false }); },
+      traffic: (id) => opts.onTraffic && opts.onTraffic(id),
+      keep: () => showPanel(false),
+    });
+    panelToggle.textContent = `Junctions (${result ? result.junctions.length : 0})`;
+  }
+  function showPanel(on) { panel.root.hidden = !on; panelToggle.setAttribute("aria-expanded", on ? "true" : "false"); }
+
+  /* ---------- drawing a road ---------- */
+  function startDraft(kind) { draft = { pts: [], kind, level: defaults.level, level_to: kind === "ramp" ? defaults.level_to : null }; syncBar(); }
+  function snapped(latlng) {
+    let p = xy(latlng);
+    if (defaults.snap) p = snapPoint(d, p, { tol: 12 * mpp(), level: draft ? draft.level : "ground" }).pt;
+    return p;
+  }
+  function addPoint(latlng) {
+    if (!draft) startDraft(tool === "ramp" ? "ramp" : "road");
+    const p = snapped(latlng), last = draft.pts[draft.pts.length - 1];
+    if (last && dist(last, p) < 1.5) return;
+    draft.pts.push(p); drawDraft(latlng); syncBar();
+  }
+  function drawDraft(mouse) {
+    layers.draft.clearLayers();
+    if (!draft || !draft.pts.length) { if (tip) { tip.remove(); tip = null; } return; }
+    const pts = draft.pts.map(ll);
+    L.polyline(pts, { color: "#ff9f1c", weight: 4, interactive: false }).addTo(layers.draft);
+    draft.pts.forEach((p) => L.circleMarker(ll(p), { radius: 5, color: "#fff", weight: 2, fillColor: "#ff9f1c", fillOpacity: 1, interactive: false }).addTo(layers.draft));
+    if (mouse) {
+      const q = snapped(mouse);
+      L.polyline([pts[pts.length - 1], ll(q)], { color: "#ff9f1c", weight: 3, dashArray: "6 6", interactive: false }).addTo(layers.draft);
+      const len = plen([...draft.pts, q]);
+      if (!tip) { tip = h("div", { className: "rn-tip", role: "status" }); mapWrap.append(tip); }
+      const pt = map.latLngToContainerPoint(mouse);
+      tip.textContent = `${Math.round(len)} m`; tip.style.left = `${pt.x + 14}px`; tip.style.top = `${pt.y + 14}px`;
+    }
+  }
+  function finishDraft() {
+    if (!draft) return;
+    const pts = draft.pts;
+    if (pts.length < 2) { cancelDraft(); return; }
+    const n = d.roads.reduce((m, r) => Math.max(m, Number(String(r.id).replace(/\D/g, "")) || 0), 0) + 1;
+    const ramp = draft.kind === "ramp";
+    const lanes = ramp ? 1 : defaults.lanes;
+    const r = { id: `R${n}`, name: "", points: pts, level: draft.level, level_to: ramp ? (draft.level_to === draft.level ? (draft.level === "ground" ? "flyover" : "ground") : draft.level_to) : null,
+      lanes_fwd: lanes, lanes_back: ramp || defaults.oneway ? 0 : lanes, speed_kmh: defaults.speed_kmh, median_m: 0, lane_width_m: 3.5 };
+    draft = null; layers.draft.clearLayers(); if (tip) { tip.remove(); tip = null; }
+    selRoad = null;   // the bar goes back to the settings of the next new road
+    commit(addRoad(d, r));
+    if (opts.afterDraw) opts.afterDraw(r);
+  }
+  function cancelDraft() { draft = null; layers.draft.clearLayers(); if (tip) { tip.remove(); tip = null; } syncBar(); }
+  function selectRoad(id) { selRoad = id; redrawRoads(); syncBar(); }
+  function deleteSel() { if (!selRoad) return; const id = selRoad; selRoad = null; commit(removeRoad(d, id)); }
+
+  /* ---------- tools / bar ---------- */
+  function setTool(t) {
+    cancelDraft(); tool = t;
+    if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw" || t === "ramp"); if (t === "draw" || t === "ramp") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
+    syncBar();
+  }
+  function patch(name, v) {
+    if (name === "snap") { defaults.snap = v; return; }
+    const r = selRoad && road(selRoad);
+    if (draft && (name === "level" || name === "level_to")) { draft[name] = v; if (name === "level") defaults.level = v; else defaults.level_to = v; syncBar(); return; }
+    if (r) {
+      let p = {};
+      if (name === "lanes") { const n = clamp(r.lanes_fwd + v, 1, 6); p = { lanes_fwd: n, lanes_back: r.lanes_back > 0 ? n : 0 }; }
+      else if (name === "oneway") p = { lanes_back: v ? 0 : r.lanes_fwd };
+      else if (name === "level") p = { level: v, level_to: r.level_to ? (r.level_to === v ? null : r.level_to) : null };
+      else if (name === "level_to") p = { level_to: v === r.level ? null : v };
+      else p = { [name]: v };
+      commit(updateRoad(d, r.id, p));
+      return;
+    }
+    if (name === "lanes") defaults.lanes = clamp(defaults.lanes + v, 1, 6);
+    else if (name === "oneway") defaults.oneway = v;
+    else defaults[name] = v;
+    syncBar();
+  }
+  function syncBar() {
+    if (!chrome) return;
+    const P = chrome.parts, r = selRoad && road(selRoad);
+    const src = r ? { level: r.level, level_to: r.level_to || defaults.level_to, lanes: r.lanes_fwd, oneway: r.lanes_back === 0, speed_kmh: r.speed_kmh } : (draft ? { ...defaults, level: draft.level, level_to: draft.level_to || defaults.level_to } : defaults);
+    P.title.textContent = r ? `${label(r)}${r.level_to ? " · ramp" : r.level === "flyover" ? " · flyover" : ""}` : (tool === "ramp" ? "New ramp" : "New road");
+    for (const [v, b] of Object.entries(P.level.btns)) { b.classList.toggle("on", src.level === v); b.setAttribute("aria-pressed", src.level === v ? "true" : "false"); }
+    for (const [v, b] of Object.entries(P.levelTo.btns)) { b.classList.toggle("on", src.level_to === v); b.setAttribute("aria-pressed", src.level_to === v ? "true" : "false"); }
+    P.toLabel.hidden = !((r && r.level_to) || (!r && tool === "ramp"));
+    P.lanesVal.textContent = String(src.lanes); P.oneway.checked = !!src.oneway; P.speed.value = String(src.speed_kmh);
+    P.finish.hidden = !(draft && draft.pts.length); P.del.hidden = !r;
+    for (const [k, b] of Object.entries(chrome.tools)) { b.classList.toggle("on", tool === k); b.setAttribute("aria-pressed", tool === k ? "true" : "false"); }
+    P.undo.disabled = !undo.length; P.redo.disabled = !redo.length;
+  }
+  function setGuide() {
+    const P = chrome.parts, on = P.guideOn.checked, op = Number(P.guideRange.value) / 100;
+    P.guideVal.textContent = `${Math.round(op * 100)}%`; P.guideRange.disabled = !on;
+    const c = map.getContainer(); c.classList.toggle("rn-noguide", !on);
+    const tp = map.getPane("tilePane"); if (tp) tp.style.opacity = on ? String(op) : "0";
+    opts.onGuide && opts.onGuide({ on, opacity: op });
+  }
+
+  /* ---------- keyboard / map events ---------- */
+  const onKey = (e) => {
+    if (!open || e.target.closest("input, select, textarea, dialog")) return;
+    if (e.key === "Escape") { if (draft) { e.preventDefault(); cancelDraft(); } else if (selRoad) selectRoad(null); }
+    else if (e.key === "Enter" && draft) { e.preventDefault(); finishDraft(); }
+    else if ((e.key === "Delete" || e.key === "Backspace") && selRoad && !draft) { e.preventDefault(); deleteSel(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); doRedo(); }
+  };
+  const evt = {
+    click: (e) => { if (!open) return; if (tool === "draw" || tool === "ramp") addPoint(e.latlng); else if (tool === "select") selectRoad(null); },
+    dblclick: () => { if (open && draft) finishDraft(); },
+    mousemove: (e) => { if (open && draft && draft.pts.length) drawDraft(e.latlng); },
+  };
+
+  /* ---------- open / close ---------- */
+  function mount() {
+    if (chrome) return;
+    chrome = buildChrome({ setTool, undo: doUndo, redo: doRedo, patch, finish: finishDraft, del: deleteSel, setGuide });
+    const pbody = h("div", { className: "rn-pbody" });
+    panelToggle = h("button", { type: "button", className: "rn-ptoggle", id: "rn-ptoggle", "aria-expanded": "true", "aria-controls": "rn-panel", text: "Junctions (0)", onclick: () => showPanel(panel.root.hidden) });
+    panel = { root: h("aside", { className: "rn-panel", id: "rn-panel", "aria-label": "Junctions IMVT found" }, pbody), body: pbody };
+    mapWrap.append(chrome.rail, chrome.bar, chrome.legend, panel.root, panelToggle);
+    for (const el of [chrome.rail, chrome.bar, chrome.legend, panel.root, panelToggle]) { L.DomEvent.disableClickPropagation(el); L.DomEvent.disableScrollPropagation(el); }
+    document.addEventListener("keydown", onKey);
+  }
+  function openEditor({ drawing = null, origin, guide = { on: true, opacity: 0.4 }, emit = true, tool: t = "draw" } = {}) {
+    map = opts.getMap(); if (!map) return false;
+    hideStart(); mount();
+    d = drawing || emptyDrawing(origin); undo = []; redo = []; selRoad = null; selJ = null; result = null; firstCompile = true; draft = null;
+    open = true; ensureLayers();
+    document.body.classList.add("rn-open");
+    map.getContainer().classList.add("rn-open");
+    map.on(evt);
+    if (!drawing && origin) map.setView([origin.lat, origin.lon], 18, { animate: false });
+    chrome.parts.guideOn.checked = guide.on; chrome.parts.guideRange.value = String(Math.round(guide.opacity * 100));
+    setGuide(); setTool(t); showPanel(!(typeof matchMedia !== "undefined" && matchMedia("(max-width: 700px)").matches));
+    map.on("zoomend", redrawRoads);
+    redrawRoads(); recompile(emit); syncBar();
+    if (drawing && drawing.roads.length) { const b = L.latLngBounds(drawing.roads.flatMap((r) => r.points.map(ll))); if (b.isValid()) map.fitBounds(b.pad(0.3), { animate: false, maxZoom: 19 }); }
+    return true;
+  }
+  function close() {
+    if (!open) return;
+    open = false; clearTimeout(timer); cancelDraft();
+    map.off(evt); map.off("zoomend", redrawRoads);
+    for (const g of Object.values(layers)) g.clearLayers();
+    const c = map.getContainer(); c.classList.remove("rn-open", "rn-noguide", "rn-drawing"); map.doubleClickZoom.enable();
+    const tp = map.getPane("tilePane"); if (tp) tp.style.opacity = "";
+    document.body.classList.remove("rn-open");
+    for (const el of [chrome.rail, chrome.bar, chrome.legend, panel.root, panelToggle]) el.remove();
+    document.removeEventListener("keydown", onKey);
+    chrome = null; panel = null; d = null; result = null;
+  }
+  function showStart() {
+    if (startEl) return;
+    startEl = buildStart((mode) => { hideStart(); opts.onStart(mode); }, hideStart);
+    mapWrap.append(startEl);
+    const first = startEl.querySelector("button.rn-opt"); if (first) first.focus();
+  }
+  function hideStart() { if (startEl) { startEl.remove(); startEl = null; } }
+
+  return {
+    open: openEditor, close, isOpen: () => open, showStart, hideStart,
+    drawing: () => d, result: () => result, flush: () => { clearTimeout(timer); recompile(true); },
+    _debug: { setTool, finishDraft },
+  };
+}

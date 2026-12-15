@@ -7,6 +7,20 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+### Added
+- **Draw roads (new way to build junctions)**: start from a blank map, or trace over a faint map, and draw the roads
+  yourself. Give each road a level (Ground, Flyover or Underpass), lanes, one-way and speed; ramps climb between levels.
+  IMVT finds the junctions wherever roads meet at the same level, lists them, and asks how each is controlled (Signal,
+  Roundabout, Give way or Uncontrolled). Ramp merges and splits are handled automatically, and roads on different
+  levels pass over each other with no junction. The animation, the numbers, SUMO and the signal plan all work on
+  drawn roads. Start it from **New → Draw roads…**. The junction-by-junction editor is still there.
+- Networks can now have up to 16 junctions (was 4).
+
+### Changed
+- Automatic deployments of the public demo are paused for now.
+
 ## [0.13.2] - 2026-12-10
 
 ### Changed

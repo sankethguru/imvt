@@ -46,11 +46,11 @@ test("import accepts v2 networks, old {baseline, proposed} scenarios and a bare 
   assert.equal(migrateSaved({ junk: true }), null);
 });
 
-test("max four junctions, and delete removes the links", () => {
+test("junction cap, and delete removes the links", () => {
   const net = grid();
-  assert.equal(net.junctions.length, MAX_JUNCTIONS);
   assert.deepEqual(net.junctions.map((j) => j.id), ["J1", "J2", "J3", "J4"]);
-  assert.match(addJunction(net, tmpl).error, /up to 4/);
+  const full = { ...net, junctions: Array.from({ length: MAX_JUNCTIONS }, (_, i) => ({ ...net.junctions[0], id: `J${i + 1}` })) };
+  assert.match(addJunction(full, tmpl).error, new RegExp(`up to ${MAX_JUNCTIONS}`));
   const c = connectArms(net, { junction: "J1", arm: "E" }, { junction: "J2", arm: "W" });
   assert.ok(!c.error, c.error);
   const gone = removeJunction(c.network, "J2");
