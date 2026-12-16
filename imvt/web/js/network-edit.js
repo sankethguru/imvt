@@ -331,6 +331,8 @@ export function aimArmAt(scenario, armId, pt) {
   if (length > E.LIMITS.length[1] + 0.5) return { error: `Too far apart: a road can be at most ${E.LIMITS.length[1]} m long, so the two junctions must be closer.` };
   if (length < E.LIMITS.length[0] - 0.5) return { error: `Too close together to link: each road needs at least ${E.LIMITS.length[0]} m.` };
   if (def.shape && def.shape.length) {
+    const tip = def.shape[def.shape.length - 1];
+    if (Math.hypot(tip[0] - px, tip[1] - py) < 0.05) return { scenario };   // already ends there (a road drawn onto the point)
     const next = E.moveShapePoint(scenario, armId, def.shape.length - 1, [px, py], { free: true, stopDist: g.stopDist, followServices: true });
     return next === scenario ? { error: `Road ${armId} cannot reach that point (it is curved too tightly).` } : { scenario: next };
   }

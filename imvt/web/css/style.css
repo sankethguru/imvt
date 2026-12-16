@@ -1013,3 +1013,19 @@ body.rn-open .empty-hint { display: none; }
   .rn-jc button { min-height: 44px; }
   .rn-steps { grid-template-columns: 1fr; }
 }
+
+/* Draw road (pen) tool, v0.15.2: snap indicators and the preview line. Light and dark: white halo + blue/green marks read on both. */
+.net-tool-pen .leaflet-container, .net-tool-pen.leaflet-container { cursor: crosshair; }
+.net-tool-pen .ime-hit, .net-tool-pen .leaflet-interactive { pointer-events: none !important; }
+.net-pen-wrap { overflow: visible; }
+.net-pen-end, .net-pen-centre { position: absolute; display: block; border-radius: 50%; transform: translate(-50%, -50%); box-sizing: border-box; background: rgba(255, 255, 255, .92); border: 3px solid #2f81f7; box-shadow: 0 0 0 2px rgba(255, 255, 255, .85), 0 2px 8px rgba(0, 0, 0, .4); transition: transform .08s; }
+.net-pen-end { width: 22px; height: 22px; }
+.net-pen-centre { width: 14px; height: 14px; border-color: #f5a623; }
+.net-pen-end.linked { border-color: #8fa2ab; background: rgba(255, 255, 255, .55); border-style: dashed; }
+.net-pen-end.snap, .net-pen-centre.snap { background: #2BB673; border-color: #fff; transform: translate(-50%, -50%) scale(1.35); }
+@media (prefers-color-scheme: dark) {
+  .net-pen-end, .net-pen-centre { background: rgba(21, 35, 43, .92); box-shadow: 0 0 0 2px rgba(255, 255, 255, .7), 0 2px 8px rgba(0, 0, 0, .6); }
+  .net-pen-end.linked { background: rgba(21, 35, 43, .6); }
+  .net-pen-end.snap, .net-pen-centre.snap { background: #2BB673; }
+}
+.net-pen-line { filter: drop-shadow(0 0 2px rgba(255, 255, 255, .9)); }

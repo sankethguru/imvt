@@ -176,8 +176,11 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     return true;
   }
   function live(next) { if (next === scenario()) return false; setScenario(next); render(); syncCard(); return true; }
-  function undo() { const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } }
-  function redo() { const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } }
+  // v0.15.2: opts.extraHistory = { canUndo, canRedo, undo, redo } lets network-level edits (the Draw road pen) share the Undo / Redo buttons;
+  // this editor's own steps come first, then those.
+  const xh = () => opts.extraHistory || null;
+  function undo() { const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } else if (xh() && xh().canUndo()) xh().undo(); }
+  function redo() { const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } else if (xh() && xh().canRedo()) xh().redo(); }
 
   /* ---------- drawing ---------- */
   function render() {
@@ -1030,7 +1033,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       controlBtn.querySelector("svg")?.replaceWith(icon(def[1]));
       controlBtn.title = `Control type: ${def[2]}`;
     }
-    btns.undo.disabled = !history.canUndo(); btns.redo.disabled = !history.canRedo();
+    btns.undo.disabled = !(history.canUndo() || (xh() && xh().canUndo())); btns.redo.disabled = !(history.canRedo() || (xh() && xh().canRedo()));
     syncRbPanel();
   }
 

@@ -7,6 +7,11 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-16
+
+### Added
+- Junction editor: a Draw road pen. Start at a road end to extend that road along your clicks, or at a junction's centre to add a new road. Finish on another junction's free road end to link the two. Double-click or Enter finishes, Esc cancels, and undo works. Flyover and Underpass stay in the road panel.
+
 ## [0.15.1] - 2026-12-16
 
 ### Added

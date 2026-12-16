@@ -20,6 +20,7 @@ import { designHeadline, formatClock } from "./headline.js";
 import * as NE from "./network-edit.js";
 import { linkTapersFor } from "./lane-changes.js";   // v0.11
 import { createNetworkTools } from "./network-tools.js";
+import * as PR from "./pen-road.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
 import { createSignalPlan } from "./signal-plan-view.js";
 import { recentreDrawing } from "./roadnet/index.js";
@@ -550,6 +551,7 @@ function mountEditor(pane) {
         L, toolbarPosition: "left-rail", cardParent: $("road-dock"),
         linkTapers: () => linkTapersFor(state.networks[designFor(pane)], state.activeJ),   // v0.11: link roads taper between differing lane counts
         extraTools: pane === "baseline" ? NETWORK_TOOLS : [],
+        extraHistory: pane === "baseline" ? { canUndo: () => penCanUndo(), canRedo: () => penCanRedo(), undo: () => penStep("undo"), redo: () => penStep("redo") } : null,
         controlExtra: pane === "baseline" ? buildControlExtra() : null,
         onToolChange: (t) => { if (pane === "baseline" && t !== "select" && ws.tools) ws.tools.setMode(null); },
         // one docked panel: selecting a road on one map clears the other map's selection
@@ -569,6 +571,7 @@ function mountEditor(pane) {
 const NETWORK_TOOLS = [
   { key: "addj", label: "Add junction", title: "Add a junction: click the map where it goes", icon: ["M4 4h16v16H4z", "M12 8v8", "M8 12h8"], onClick: (on) => setNetMode(on ? "add" : null) },
   { key: "connect", label: "Connect", title: "Connect two junctions: drag from one road end to another (or tap one, then the other)", icon: ["M5 8a3 3 0 106 0 3 3 0 10-6 0", "M13 16a3 3 0 106 0 3 3 0 10-6 0", "M10.4 10.4l3.2 3.2"], onClick: (on) => setNetMode(on ? "connect" : null) },
+  { key: "pen", label: "Draw road", title: "Draw road: start at a road end or a junction, click to add points, double-click to finish", icon: ["M12 19l7-7 3 3-7 7-3-3z", "M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z", "M2 2l7.6 7.6", "M9 11a2 2 0 104 0 2 2 0 10-4 0"], onClick: (on) => setNetMode(on ? "pen" : null) },
 ];
 /** The design shown on the main map: the one the network tools change. */
 const netKey = () => designFor("baseline");
@@ -583,6 +586,7 @@ function mountNetworkTools() {
       onSelect: (id) => setActiveJunction(id),
       onPlace: (at, how) => addJunctionAt(at, how),
       onConnect: (a, b) => doConnect(a, b),
+      onDraw: (pts, o) => doPenDraw(pts, o),
       onMode: (m) => onNetMode(m),
       toast: (msg) => toast(msg, { kind: "info", key: "net" }),
     });
@@ -598,11 +602,12 @@ function setNetMode(mode) {
 }
 function onNetMode(mode) {
   const ed = ws.editors.baseline;
-  if (ed && ed.setExtraActive) ed.setExtraActive(mode === "add" ? "addj" : mode === "connect" ? "connect" : null);
+  if (ed && ed.setExtraActive) ed.setExtraActive(mode === "add" ? "addj" : mode === "connect" ? "connect" : mode === "pen" ? "pen" : null);
   const add = $("jpicker-add");
   if (add) add.setAttribute("aria-pressed", mode === "add" ? "true" : "false");
   document.querySelectorAll('.toast[data-key="nettool"]').forEach((n) => n.remove());
   if (mode === "add") toast("Click the map where the new junction goes.", { kind: "info", key: "nettool", sticky: true, actions: [{ label: "Cancel", onClick: () => setNetMode(null) }] });
+  if (mode === "pen") toast("Draw road: start at a road end or a junction centre, click to add points, double-click (or Enter) to finish. Esc cancels.", { kind: "info", key: "nettool" });   // not sticky: a toast would cover the road ends at the top of the map
   if (mode === "connect") toast("Drag from one junction's road end to another's. Both ends snap to the middle.", { kind: "info", key: "nettool", sticky: true, actions: [{ label: "Done", onClick: () => setNetMode(null) }] });
 }
 
@@ -803,6 +808,55 @@ function doConnect(a, b) {
   networkChanged(key);
   toast(`Linked ${a.junction}:${a.arm} to ${b.junction}:${b.arm} (${r.link.id}, ${r.length_m} m).`, { kind: "ok", key: "net",
     actions: [{ label: "Undo", onClick: () => { state.networks[key] = prev; networkChanged(key); } }] });
+}
+
+/* ---------- v0.15.2: Draw road (pen) in the junction editor; its own undo stack because one draw can change two junctions ---------- */
+const penHist = { past: [], future: [] };
+const sameNet = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Entries are { key, before, after }; one is usable only while the network still is exactly what it left behind. */
+function penUsable(list, side) {
+  const e = list[list.length - 1];
+  if (!e) return null;
+  const net = state.networks[e.key];
+  if (net && sameNet(net, side === "undo" ? e.after : e.before)) return e;
+  return null;   // the network changed some other way since: this step no longer applies
+}
+const penCanUndo = () => !!penUsable(penHist.past, "undo");
+const penCanRedo = () => !!penUsable(penHist.future, "redo");
+function penStep(side) {
+  const from = side === "undo" ? penHist.past : penHist.future, to = side === "undo" ? penHist.future : penHist.past;
+  const e = penUsable(from, side);
+  if (!e) return false;
+  from.pop(); to.push(e);
+  state.networks[e.key] = NE.cloneNetwork(side === "undo" ? e.before : e.after);
+  networkChanged(e.key);
+  // networkChanged may tidy the traffic numbers: remember the network as it now is, so the opposite step still matches
+  if (side === "undo") e.before = NE.cloneNetwork(state.networks[e.key]); else e.after = NE.cloneNetwork(state.networks[e.key]);
+  refreshEditors();
+  return true;
+}
+
+function doPenDraw(points, o = {}) {
+  const key = netKey(), net = state.networks[key];
+  if (!net) return;
+  setNetMode(null);
+  const r = PR.planDraw(net, points, o);
+  if (r.error) { toast(r.error, { kind: "error", key: "net" }); return; }
+  const prev = NE.cloneNetwork(net);
+  if (!penCanUndo()) penHist.past.length = 0;   // older steps no longer match the network (it was changed some other way)
+  state.networks[key] = r.network;
+  penHist.past.push({ key, before: prev, after: NE.cloneNetwork(r.network) });
+  if (penHist.past.length > 50) penHist.past.shift();
+  penHist.future.length = 0;
+  if (state.activeJ !== r.junction) setActiveJunction(r.junction, { pan: false });
+  networkChanged(key);
+  penHist.past[penHist.past.length - 1].after = NE.cloneNetwork(state.networks[key]);
+  const ed = ws.editors.baseline;
+  if (ed) { try { ed.select(r.arm); } catch { /* ignore */ } }
+  const what = r.kind === "extend" ? `Extended ${r.junction}:${r.arm}` : `Added road ${r.junction}:${r.arm}`;
+  const how = r.link ? ` and linked it to ${r.link.b.junction === r.junction ? `${r.link.a.junction}:${r.link.a.arm}` : `${r.link.b.junction}:${r.link.b.arm}`} (${r.link.id})` : "";
+  toast(`${what}${how}.${r.notes.length ? ` ${r.notes.join(" ")}` : ""} Open the road panel for Flyover / Underpass.`, { kind: r.notes.length ? "info" : "ok", key: "net",
+    actions: [{ label: "Undo", onClick: () => penStep("undo") }] });
 }
 
 async function deleteJunction(id) {
