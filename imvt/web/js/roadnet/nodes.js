@@ -49,6 +49,7 @@ export function buildGraph(d, tol = SNAP_TOL) {
         if (!best || n.dist < best.dist) best = { ...n, s };
       }
       if (best.dist > (isRamp(P) ? Math.max(tol, RAMP_ATTACH_TOL) : tol)) continue;
+      if (best.dist > tol) ev[pe].gap = true;   // attached across a gap: this end does not place the node
       if (nearEnd(Q, best.pt)) {
         union(pe, endEv.get(`${Q.id}:${dist(best.pt, Q.points[0]) < tol ? "start" : "end"}`));
       } else {
@@ -63,9 +64,8 @@ export function buildGraph(d, tol = SNAP_TOL) {
   ev.forEach((e, i) => { const c = find(i); if (!clusters.has(c)) clusters.set(c, []); clusters.get(c).push(e); });
   const nodes = [], nodeOf = new Map(), usedKeys = new Set();
   for (const [c, list] of clusters) {
-    const mids = list.filter((e) => !e.end);
-    const gap = mids.length && list.some((e) => e.end && Math.min(...mids.map((m) => Math.hypot(e.x - m.x, e.y - m.y))) > tol);   // a ramp end attached across a gap: the node sits on the host road
-    const base = gap ? mids : list.some((e) => e.end) ? list.filter((e) => e.end) : list;
+    const solid = list.filter((e) => !e.gap), pool = solid.length ? solid : list;   // a ramp end attached across a gap does not place the node: it sits on the host road
+    const base = pool.some((e) => e.end) ? pool.filter((e) => e.end) : pool;
     const x = base.reduce((a, e) => a + e.x, 0) / base.length, y = base.reduce((a, e) => a + e.y, 0) / base.length;
     let key = nodeKey(x, y, list[0].level);
     for (let n = 2; usedKeys.has(key); n++) key = `${nodeKey(x, y, list[0].level)}#${n}`;

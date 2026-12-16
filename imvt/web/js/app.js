@@ -806,6 +806,7 @@ function doConnect(a, b) {
 }
 
 async function deleteJunction(id) {
+  if (draw && draw.isOpen()) { await draw.deleteJunction(id); return; }   // v0.15.1: in Draw roads the junction comes from the drawing, so its branch roads are removed there
   const key = netKey(), net = state.networks[key];
   if (!net) return;
   if (net.junctions.length <= 1) { toast("A network needs at least one junction.", { kind: "error", key: "net" }); return; }
@@ -2401,6 +2402,7 @@ function drawEditor() {
     onDrawing: (d) => { state.drawing = d; save(); },
     onGuide: (g) => { state.drawGuide = g; },
     onNetwork: applyDrawnNetwork,
+    confirm: (o) => confirmDialog(o),
     isPlaying: () => { const c = anyCore(); return !!(c && c.playing); },
     onTraffic: (id) => { setActiveJunction(id, { pan: false }); const t = $("traffic"); if (t) { t.open = true; renderTrafficIfOpen(); t.scrollIntoView({ block: "nearest" }); } },
     onStart: onDrawStart,

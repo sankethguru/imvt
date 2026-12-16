@@ -7,6 +7,16 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-16
+
+### Added
+- Draw roads: roads are cut into pieces at junctions, so you can delete the stretch before a junction or give one side its own lanes and direction. Where two pieces just meet end to end, they stay one road (with a lane change if the lane counts differ).
+- Draw roads: "Split here" cuts a selected road where you tap, to change lanes partway along.
+- Draw roads: "Delete Jx and its links" removes the road pieces that only lead to that junction, and dragging a junction marker moves all the joined road ends. Both can be undone.
+
+### Fixed
+- Draw roads: ramps join and leave at the kerb edge of the road (left side), run alongside it and taper in, instead of meeting the middle of a flyover. Merging traffic enters the kerb lane.
+
 ## [0.15.0] - 2026-12-16
 
 ### Changed

@@ -58,6 +58,7 @@ export function buildChrome(api) {
   const snap = h("input", { type: "checkbox", id: "rn-snap", checked: true, onchange: (e) => api.patch("snap", e.target.checked) });
   const finish = h("button", { type: "button", className: "primary rn-finish", id: "rn-finish", text: "Finish road", hidden: true, onclick: api.finish });
   const del = h("button", { type: "button", className: "rn-del", id: "rn-del", text: "Delete road", hidden: true, onclick: api.del });
+  const split = h("button", { type: "button", className: "rn-split", id: "rn-split", "aria-pressed": "false", title: "Cut the selected road in two at a point you click, so each side can have its own lanes", text: "Split here", hidden: true, onclick: api.split });
   const bar = h("div", { className: "rn-bar", role: "group", "aria-label": "Road settings" },
     title,
     h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Starts at" }), level.wrap),
@@ -66,7 +67,7 @@ export function buildChrome(api) {
     lf.field, lb.field,
     h("label", { className: "rn-field rn-desk" }, h("span", { className: "rn-lbl", text: "Speed" }), speed),
     h("label", { className: "rn-field rn-chk rn-desk" }, snap, h("span", { text: "Snap to tracing guide" })),
-    finish, del);
+    finish, split, del);
 
   const guideOn = h("input", { type: "checkbox", id: "rn-guide-on", checked: true, onchange: () => api.setGuide() });
   const guideVal = h("b", { id: "rn-guide-val", text: "40%" });
@@ -82,7 +83,7 @@ export function buildChrome(api) {
   } });
   const legend = h("div", { className: "rn-legend" }, legBtn, legBody);
 
-  return { rail, bar, legend, tools, parts: { title, level, levelTo, dir, reverse, lanesFwdVal: lf.val, lanesFwdLbl: lf.lbl, lanesBackVal: lb.val, backField: lb.field, speed, snap, finish, del, undo, redo, guideOn, guideRange, guideVal } };
+  return { rail, bar, legend, tools, parts: { title, level, levelTo, dir, reverse, lanesFwdVal: lf.val, lanesFwdLbl: lf.lbl, lanesBackVal: lb.val, backField: lb.field, speed, snap, finish, split, del, undo, redo, guideOn, guideRange, guideVal } };
 }
 
 /** Junction panel. cb = { choose(key, control), select(key), traffic(id), next() }. */

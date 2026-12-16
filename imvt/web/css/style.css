@@ -934,7 +934,9 @@ body.rn-open .empty-hint { display: none; }
 .rn-lanes-val { min-width: 1.4em; text-align: center; font-weight: 600; }
 .rn-chk input { width: 18px; height: 18px; }
 .rn-bar select { min-height: 34px; }
-.rn-finish, .rn-del { min-height: 34px; }
+.rn-finish, .rn-del, .rn-split { min-height: 34px; }
+.rn-split.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.map.rn-open.rn-splitting { cursor: crosshair; }
 .rn-legend { position: absolute; left: 84px; bottom: 34px; z-index: 900; max-width: max(160px, calc(50% - 300px)); }
 .rn-leg-btn { min-height: 34px; padding: 0 12px; font-size: 12px; font-weight: 600; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 999px; box-shadow: 0 6px 18px rgba(10, 30, 40, .2); }
 .rn-leg-btn[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }

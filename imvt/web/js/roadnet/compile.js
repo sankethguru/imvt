@@ -38,15 +38,17 @@ function cutAt(pts, s) {
 function walk(g, node, e) {
   const seen = new Set();
   let pts = null, end = e, n = node;
+  const segs = [];   // the pieces walked, each with the side it is entered from and its length
   for (;;) {
     const p = end.piece;
     if (seen.has(p.idx)) return null;
     seen.add(p.idx);
     const out = end.side === "a" ? p.pts : [...p.pts].reverse();
+    segs.push({ piece: p, entry: end.side, len: plen(p.pts) });
     pts = pts ? pts.concat(out.slice(1)) : out.slice();
     const farNode = g.nodes[end.side === "a" ? p.b : p.a];
     const farEnd = { piece: p, side: end.side === "a" ? "b" : "a" };
-    if (farNode.ends.length !== 2) return { pts, a: { node, end: e }, b: { node: farNode, end: farEnd } };
+    if (farNode.ends.length !== 2) return { pts, segs, a: { node, end: e }, b: { node: farNode, end: farEnd } };
     n = farNode;
     end = n.ends.find((x) => !(x.piece === p && x.side === farEnd.side));
   }
@@ -66,10 +68,54 @@ function divergeSplit(sc, rampId) {
   }
 }
 
+/** Lane changes along an arm whose chain runs through 2-piece joins: where the next piece has another lane count, the count beyond that point changes. */
+function laneChangesOf(segs, scale, armLen) {
+  const out = [];
+  let s = 0;
+  const lanes = (sg) => { const r = sg.piece.road, into = sg.entry === "b"; return { in: into ? r.lanes_fwd : r.lanes_back, out: into ? r.lanes_back : r.lanes_fwd }; };
+  for (let k = 1; k < segs.length; k++) {
+    s += segs[k - 1].len * scale;
+    const a = lanes(segs[k - 1]), b = lanes(segs[k]);
+    const at = Math.max(5, r2(s));
+    if (at >= armLen - 1) break;
+    for (const dir of ["in", "out"]) if (a[dir] > 0 && b[dir] > 0 && a[dir] !== b[dir]) out.push({ s_m: at, direction: dir, lanes: b[dir], taper_m: null });
+  }
+  return out;
+}
+const DEG = Math.PI / 180;
+const MEDIAN_HALF = 0.75;
+/** Half-width of the host carriageway on the ramp's side, from the kerb to its axis (left-hand traffic: the entering side for a merge, the leaving side for a diverge). */
+function kerbDist(a, merge) {
+  const w = a.lane_width_m;
+  if (a.lanes > 0 && a.exit_lanes > 0) return Math.max(MEDIAN_HALF, (a.median_m || 0) / 2) + (merge ? a.lanes : a.exit_lanes) * w;
+  return (Math.max(a.lanes, a.exit_lanes) * w) / 2;
+}
+/**
+ * v0.15.1: a ramp joins the host at the host carriageway's LEFT kerb edge for its direction of travel (left-hand traffic), not at its centreline.
+ * The ramp arm runs parallel to the host (its bearing) offset to that edge, so for its last ~40 m it rides alongside and tapers in. Edits the arm; returns the
+ * ramp's display points (node outward, absolute metres) for the editor, with the arc length beyond which the drawn ramp is kept as it was.
+ */
+function kerbAttach(R, P, merge, n) {
+  const bP = P.a.bearing_deg * DEG, uP = [Math.sin(bP), Math.cos(bP)], pP = [Math.cos(bP), -Math.sin(bP)], sg = merge ? 1 : -1;
+  const wR = R.a.lane_width_m, rh = R.a.lanes > 0 && R.a.exit_lanes > 0 ? ((R.a.lanes + R.a.exit_lanes) * wR) / 2 + (R.a.median_m || 0) / 2 : (Math.max(R.a.lanes, R.a.exit_lanes) * wR) / 2;
+  const lat = kerbDist(P.a, merge) + rh + 0.4;
+  const k = [sg * pP[0] * lat, sg * pP[1] * lat];
+  const len = R.a.length_m, Lp = clamp(len - 10, 10, 40);
+  const par = [Lp / 2, Lp].map((s) => [k[0] + uP[0] * s, k[1] + uP[1] * s]);
+  const tail = R.half.filter((p) => Math.hypot(p[0] - n.x, p[1] - n.y) >= Lp + 10).map((p) => [p[0] - n.x, p[1] - n.y]);
+  let rest = tail;
+  if (rest.length > 18) { const last = rest[rest.length - 1]; rest = Array.from({ length: 17 }, (_, i) => rest[Math.floor((i * (rest.length - 1)) / 17)]); rest.push(last); }
+  const shape = [...par, ...rest];
+  R.a.attach_offset_m = [r2(k[0]) + 0, r2(k[1]) + 0];
+  R.a.bearing_deg = P.a.bearing_deg;
+  R.a.shape = shape.map((p) => [r2(p[0]), r2(p[1])]);
+  return { pts: [[n.x + k[0], n.y + k[1]], ...par.map((p) => [n.x + p[0], n.y + p[1]])], upto: Lp + 10 };
+}
+
 const endId = (e) => `${e.piece.idx}${e.side}`;
 
 export function compileDrawing(d, { previous = null } = {}) {
-  const none = (warnings, junctions = []) => ({ network: null, junctions, boundaries: [], warnings });
+  const none = (warnings, junctions = []) => ({ network: null, junctions, boundaries: [], ramps: [], warnings });
   const v = validateDrawing(d);
   if (!v.ok) return none(v.errors);
   d = normaliseRoadLevels(d);   // old files: a road whose ends rest on different levels becomes a ramp (a copy; the caller's drawing is untouched)
@@ -112,7 +158,7 @@ export function compileDrawing(d, { previous = null } = {}) {
   }
 
   const net = { name: "Drawn roads", junctions: [], links: [], inflows: {}, turns: {}, green_wave: { enabled: false, route: [], speed_kmh: 30, direction: "both" } };
-  const junctions = [], boundaries = [];
+  const junctions = [], boundaries = [], ramps = [];
   for (const n of jnodes) {
     const jid = ids.get(n), arms = [];
     for (const e of n.ends) {
@@ -133,11 +179,13 @@ export function compileDrawing(d, { previous = null } = {}) {
       const piece = e.piece, r = piece.road, into = e.side === "b";
       const lanesIn = into ? r.lanes_fwd : r.lanes_back, lanesOut = into ? r.lanes_back : r.lanes_fwd;
       const farEnd = side === "a" ? c.b.end : c.a.end;
+      const segs = side === "a" ? c.segs : [...c.segs].reverse().map((q) => ({ ...q, entry: q.entry === "a" ? "b" : "a" }));
+      const lcs = segs.length > 1 ? laneChangesOf(segs, total / (segs.reduce((a, q) => a + q.len, 0) || 1), r2(clamp(len, 40, 2000))) : [];
       arms.push({
-        e, chain: ch, farIsJ, farEnd, road: r.id, ramp: isRamp(r), tan: r2(bearingOfXY(tan20[0] - n.x, tan20[1] - n.y)) % 360,
+        e, chain: ch, farIsJ, half, farEnd, road: r.id, ramp: isRamp(r), tan: r2(bearingOfXY(tan20[0] - n.x, tan20[1] - n.y)) % 360,
         a: {
           id: "", name: r.name || "", bearing_deg: r2(bearingOfXY(tip[0] - n.x, tip[1] - n.y)) % 360, lanes: lanesIn, exit_lanes: lanesOut,
-          lane_width_m: r.lane_width_m, free_left: false, kerb_lane_left_only: false, speed_kmh: r.speed_kmh, parallel_group: null, bus_lane: null,
+          lane_width_m: r.lane_width_m, free_left: false, kerb_lane_left_only: false, speed_kmh: r.speed_kmh, parallel_group: null, bus_lane: null, lane_changes: lcs,
           exit_only: lanesIn === 0, median_m: r.median_m, length_m: r2(clamp(len, 40, 2000)), attach_offset_m: [0, 0], role: "main", service_of: null,
           flyover: false, grade_sep: "none", level: n.level, shape: shape.map((p) => [r2(p[0] - n.x), r2(p[1] - n.y)]),
         },
@@ -148,17 +196,22 @@ export function compileDrawing(d, { previous = null } = {}) {
     for (const m of arms) { m.a.id = uniqueArmId(m.a.bearing_deg, taken); taken.push(m.a.id); }
 
     // merge / diverge (from geometry): 3 road ends, one a one-way road or a ramp that runs within 45 degrees (tangent over ~20 m) of one of the others
-    let kind = "junction";
+    let kind = "junction", rampArm = null, hostArm = null;
     if (arms.length === 3) {
       for (const R of arms.filter((m) => m.ramp || m.a.lanes === 0 || m.a.exit_lanes === 0)) {
         const others = arms.filter((m) => m !== R).sort((p, q) => angleDiff(R.tan, p.tan) - angleDiff(R.tan, q.tan));
         if (angleDiff(R.tan, others[0].tan) > MERGE_ANGLE_DEG) continue;
         const k = R.a.lanes > 0 && R.a.exit_lanes === 0 ? "merge" : R.a.exit_lanes > 0 && R.a.lanes === 0 ? "diverge" : null;
         if (!k) continue;
-        kind = k;
+        kind = k; rampArm = R; hostArm = others[0];
         if (k === "diverge") { R.a.parallel_group = "P1"; others[0].a.parallel_group = "P1"; }
         break;
       }
+    }
+    if (rampArm) {
+      const kr = kerbAttach(rampArm, hostArm, kind === "merge", n), e = rampArm.e;
+      const end = e.side === "a" ? (e.piece.first ? "start" : null) : e.piece.last ? "end" : null;
+      if (end) ramps.push({ road: rampArm.road, end, junction: jid, ...kr });
     }
     const setup = d.junctions?.[n.key] || {};
     const hasRamp = arms.some((m) => m.ramp);
@@ -219,7 +272,7 @@ export function compileDrawing(d, { previous = null } = {}) {
     }
   }
   for (const n of jnodes) { delete n.arms; delete n.kind; }
-  return { network: net, junctions, boundaries, warnings };
+  return { network: net, junctions, boundaries, ramps, warnings };
 }
 
 function boundaryOf(d, m, jid, origin, g, entry) {

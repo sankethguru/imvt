@@ -932,7 +932,8 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
       for (const { to, share } of ds) {
         const aj = armById.get(to);
         if (!aj || aj.nExit < 1) continue;
-        const exitLane = Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
+        // v0.15.1: a one-way entry road (a ramp) feeding a wider carriageway merges into its kerb lane (lane 0 = kerbside), not the middle one
+        const exitLane = ai.oneWay === "entry" && aj.nExit > ai.nEntry ? Math.min(aj.nExit - 1, entryLane) : Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
         let built;
         // v0.11: a grade-separated (flyover / underpass) movement at a roundabout bypasses the ring: it takes the plain crossing path over/under it
         let ringVariants = null;

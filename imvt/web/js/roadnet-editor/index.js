@@ -1,7 +1,7 @@
 // v0.14 draw roads: the editor. Keeps a RoadDrawing (roadnet/), draws it on the app's Leaflet map, and after every edit
 // recompiles it and hands the Network to the host (opts.onNetwork), which feeds the existing simulation/results pipeline.
 import * as RN from "../roadnet/index.js";
-import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin } from "../roadnet/index.js";
+import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin, splitRoadsAtNodes, splitRoadAt, moveNode, junctionBranches, deleteJunction } from "../roadnet/index.js";
 import { toLatLon, toXY } from "../geo.js";
 import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
 import { shouldShowGroundFills, previousJunctions } from "./load.js";
@@ -38,7 +38,7 @@ export function createRoadEditor(opts) {
   const { L, toast } = opts;
   const mapWrap = opts.mapWrap;
   let map = null, open = false, d = null, undo = [], redo = [], result = null, selRoad = null, selJ = null, tool = "draw", draft = null;
-  let timer = 0, cursor = null, firstCompile = true, fillsShown = true;
+  let rampSig = "", splitting = false, timer = 0, cursor = null, firstCompile = true, fillsShown = true;
   const defaults = { level: "ground", level_to: "ground", lanes_fwd: 3, lanes_back: 3, oneway: false, reversed: false, speed_kmh: 50, snap: true };
   const layers = {};
   let chrome = null, panel = null, startEl = null, tip = null, panelToggle = null;
@@ -57,6 +57,8 @@ export function createRoadEditor(opts) {
     if (!keepSel) selRoad = null;
     changed();
   }
+  /** An edit that adds or moves roads: roads are cut into pieces at the junction nodes they now pass through. */
+  const commitGeom = (nd, o) => commit(splitRoadsAtNodes(nd), o);
   function changed({ emit = true } = {}) {
     redrawRoads(); syncBar();
     clearTimeout(timer);
@@ -74,6 +76,7 @@ export function createRoadEditor(opts) {
     firstCompile = false;
     for (const w of res.warnings || []) if (typeof w === "string" && /error|invalid/i.test(w)) console.warn(w);
     drawMarkers(); drawPanel();
+    if (JSON.stringify(res.ramps || []) !== rampSig) { rampSig = JSON.stringify(res.ramps || []); redrawRoads(); }
     if (emit && opts.onNetwork) opts.onNetwork(res.network || null, res);
     opts.onDrawing && opts.onDrawing(d);
   }
@@ -91,13 +94,28 @@ export function createRoadEditor(opts) {
     layers.handles = layers.handles || L.layerGroup().addTo(map);
   }
   const widthPx = (r) => clamp(((r.lanes_fwd + r.lanes_back) * (r.lane_width_m || 3.5) + (r.median_m || 0)) / mpp(), 5, 90);
+  /** The drawn centreline of road `r`: a ramp's ends that join a host road are moved to the host's left kerb edge, with the last ~40 m running alongside (from the compile). */
+  function displayPts(r, sm) {
+    const rs = ((result && result.ramps) || []).filter((q) => q.road === r.id);
+    let out = sm;
+    for (const q of rs) {
+      const pts = q.end === "start" ? out : [...out].reverse();
+      let acc = 0, k = 0;
+      for (; k < pts.length - 1 && acc < q.upto; k++) acc += dist(pts[k], pts[k + 1]);
+      const head = q.pts;   // node outward
+      const rest = pts.slice(Math.min(k, pts.length - 1));
+      const joined = [...head, ...rest];
+      out = q.end === "start" ? joined : joined.reverse();
+    }
+    return out;
+  }
   function redrawRoads() {
     if (!map || !d) return;
     for (const g of Object.values(PANE)) layers[g].clearLayers();
     layers.handles.clearLayers();
     const fills = fillsShown = shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) });
     for (const r of d.roads) {
-      const w = widthPx(r), sm = smooth(r.points), pts = sm.map(ll);
+      const w = widthPx(r), sm = displayPts(r, smooth(r.points)), pts = sm.map(ll);
       const ramp = r.level_to && r.level_to !== r.level;
       const top = (ramp || r.level === "flyover") ? "flyover" : r.level;
       const grp = layers[PANE[ramp ? (r.level === "ground" || r.level_to === "ground" ? "flyover" : r.level) : r.level]];
@@ -119,10 +137,10 @@ export function createRoadEditor(opts) {
       drawArrows(r, sm, pane, grp);
       if (sel) add({ color: "#ff9f1c", opacity: fills || ramp || r.level === "flyover" ? 0.95 : 0.4, weight: w + 6, className: "rn-selected" }).bringToBack();
       L.polyline(pts, { pane, color: "#000", opacity: 0.001, weight: Math.max(w, 18), interactive: true, bubblingMouseEvents: false })
-        .on("click", (e) => { L.DomEvent.stop(e); if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectAt(e.latlng, r.id); }).addTo(grp);
+        .on("click", (e) => { L.DomEvent.stop(e); if (splitting) { doSplit(e.latlng, r.id); return; } if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectAt(e.latlng, r.id); }).addTo(grp);
       if (sel) r.points.forEach((p, i) => {
         L.marker(ll(p), { draggable: true, pane: "markerPane", keyboard: false, icon: L.divIcon({ className: "rn-vtx", iconSize: [16, 16] }) })
-          .on("dragend", (e) => { const q = xy(e.target.getLatLng()); const s = defaults.snap ? snapPoint(d, q, { tol: 12 * mpp(), level: r.level, exclude: r.id }).pt : q; commit(moveVertex(d, r.id, i, s)); })
+          .on("dragend", (e) => { const q = xy(e.target.getLatLng()); const s = defaults.snap ? snapPoint(d, q, { tol: 12 * mpp(), level: r.level, exclude: r.id }).pt : q; commitGeom(moveVertex(d, r.id, i, s)); })
           .on("click", (e) => L.DomEvent.stopPropagation(e)).addTo(layers.handles);
       });
     }
@@ -157,8 +175,9 @@ export function createRoadEditor(opts) {
       const html = auto
         ? `<span class="rn-dia" aria-hidden="true"></span><span class="rn-mt">${j.kind === "merge" ? "Merge" : "Diverge"}</span>`
         : `<span class="rn-badge">${j.id}</span>${setup ? '<span class="rn-setup">Set up</span>' : ""}`;
-      L.marker([j.lat, j.lon], { pane: "markerPane", keyboard: false, icon: L.divIcon({ className: `rn-jm ${auto ? "auto" : ""}`, html, iconSize: [0, 0] }), zIndexOffset: 500 })
-        .on("click", (e) => { L.DomEvent.stopPropagation(e); selJ = j.key; showPanel(true); drawPanel(); }).addTo(layers.mark);
+      L.marker([j.lat, j.lon], { pane: "markerPane", keyboard: false, draggable: tool === "select", icon: L.divIcon({ className: `rn-jm ${auto ? "auto" : ""}`, html, iconSize: [0, 0] }), zIndexOffset: 500 })
+        .on("click", (e) => { L.DomEvent.stopPropagation(e); selJ = j.key; showPanel(true); drawPanel(); })
+        .on("dragend", (e) => moveJunction(j, e.target.getLatLng())).addTo(layers.mark);
     }
     for (const b of result.boundaries || []) {
       const key = `${b.road}:${b.end}`;
@@ -171,6 +190,38 @@ export function createRoadEditor(opts) {
       m.getElement().append(box);
     }
   }
+  /** Select mode: a junction marker was dragged. The node moves and every road end at it moves with it, so the roads stay joined. */
+  function moveJunction(j, latlng) {
+    const node = findNode(j.key);
+    if (!node) { drawMarkers(); return; }
+    const q = xy(latlng), nd = moveNode(d, j.key, q[0] - node.x, q[1] - node.y);
+    if (nd === d) { drawMarkers(); return; }
+    selJ = null; commit(nd);
+  }
+  function findNode(key) { return RN.findNodes(d).find((x) => x.key === key) || null; }
+  /** Delete a junction and the road pieces that only branch off it (a ramp, a link); roads running through it stay. Asks first. Returns true when done. */
+  async function removeJunction(id) {
+    if (!open || !result) return false;
+    const j = result.junctions.find((x) => x.id === id);
+    if (!j) return false;
+    const b = junctionBranches(d, j.key);
+    if (!b.remove.length) { toast(`${id} has no branch road to delete: the roads at it all run through.`, { kind: "info", key: "rn" }); return true; }
+    const text = `${b.remove.length} road piece${b.remove.length === 1 ? "" : "s"} that branch${b.remove.length === 1 ? "es" : ""} off ${id} ${b.remove.length === 1 ? "is" : "are"} removed. Roads that run through it stay, and ${id} disappears.`;
+    if (opts.confirm && !(await opts.confirm({ title: `Delete ${id}?`, text, ok: "Delete" }))) return true;
+    const r = deleteJunction(d, j.key);
+    if (selRoad && r.removed.includes(selRoad)) selRoad = null;
+    selJ = null; commit(r.drawing);
+    toast(`${id} deleted.`, { kind: "info", key: "rn", actions: [{ label: "Undo", onClick: doUndo }] });
+    return true;
+  }
+  function doSplit(latlng, id) {
+    splitting = false; syncBar();
+    const r = splitRoadAt(d, id, xy(latlng));
+    if (r.error) { toast(r.error, { kind: "error", key: "rn" }); return; }
+    selRoad = r.ids[1]; commit(r.drawing);
+    toast("Road split. Each piece now has its own lanes and direction.", { kind: "info", key: "rn" });
+  }
+  function startSplit() { if (!selRoad) return; splitting = !splitting; syncBar(); if (splitting) toast("Click the road where it should split.", { kind: "info", key: "rn" }); }
   function drawPanel() {
     if (!panel) return;
     renderPanel(panel.body, result, selJ, {
@@ -246,7 +297,7 @@ export function createRoadEditor(opts) {
     selRoad = null;   // the bar goes back to the settings of the next new road
     let nd = tidyLevels(addRoad(d, r));
     if (flip) nd = reversed(nd, r.id);
-    commit(nd);
+    commitGeom(nd);
     if (opts.afterDraw) opts.afterDraw(r);
   }
   function cancelDraft() { draft = null; layers.draft.clearLayers(); if (tip) { tip.remove(); tip = null; } syncBar(); }
@@ -260,12 +311,12 @@ export function createRoadEditor(opts) {
     const i = ids.indexOf(selRoad);
     selectRoad(i >= 0 ? ids[(i + 1) % ids.length] : ids[0]);
   }
-  function selectRoad(id) { selRoad = id; redrawRoads(); syncBar(); }
+  function selectRoad(id) { splitting = false; selRoad = id; redrawRoads(); syncBar(); }
   function deleteSel() { if (!selRoad) return; const id = selRoad; selRoad = null; commit(removeRoad(d, id)); }
 
   /* ---------- tools / bar ---------- */
   function setTool(t) {
-    cancelDraft(); tool = t; if (t === "draw") selRoad = null; if (map && d) redrawRoads();
+    cancelDraft(); splitting = false; tool = t; if (t === "draw") selRoad = null; if (map && d) { redrawRoads(); drawMarkers(); }
     if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw"); if (t === "draw") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
     syncBar();
   }
@@ -289,7 +340,7 @@ export function createRoadEditor(opts) {
       else p = { [name]: v };
       let nd = updateRoad(d, r.id, p);
       if (name === "level" || name === "level_to") nd = tidyLevels(nd);
-      commit(nd);
+      if (name === "level" || name === "level_to") commitGeom(nd); else commit(nd);
       return;
     }
     if (name === "lanes_fwd") defaults.lanes_fwd = clamp(defaults.lanes_fwd + v, 1, 6);
@@ -313,6 +364,9 @@ export function createRoadEditor(opts) {
     P.reverse.setAttribute("aria-pressed", src.reversed ? "true" : "false"); P.reverse.classList.toggle("on", !!src.reversed);
     P.speed.value = String(src.speed_kmh);
     P.finish.hidden = !(draft && draft.pts.length); P.del.hidden = !r;
+    P.split.hidden = !r || RN.isRamp(r) || !!draft; P.split.classList.toggle("on", splitting); P.split.setAttribute("aria-pressed", splitting ? "true" : "false");
+    P.split.textContent = splitting ? "Click the road…" : "Split here";
+    if (map) map.getContainer().classList.toggle("rn-splitting", splitting);
     for (const [k, b] of Object.entries(chrome.tools)) { b.classList.toggle("on", tool === k); b.setAttribute("aria-pressed", tool === k ? "true" : "false"); }
     P.undo.disabled = !undo.length; P.redo.disabled = !redo.length;
   }
@@ -327,14 +381,14 @@ export function createRoadEditor(opts) {
   /* ---------- keyboard / map events ---------- */
   const onKey = (e) => {
     if (!open || e.target.closest("input, select, textarea, dialog")) return;
-    if (e.key === "Escape") { if (draft) { e.preventDefault(); cancelDraft(); } else if (selRoad) selectRoad(null); }
+    if (e.key === "Escape") { if (splitting) { splitting = false; syncBar(); } else if (draft) { e.preventDefault(); cancelDraft(); } else if (selRoad) selectRoad(null); }
     else if (e.key === "Enter" && draft) { e.preventDefault(); finishDraft(); }
     else if ((e.key === "Delete" || e.key === "Backspace") && selRoad && !draft) { e.preventDefault(); deleteSel(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); doRedo(); }
   };
   const evt = {
-    click: (e) => { if (!open) return; if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectRoad(null); },
+    click: (e) => { if (!open) return; if (splitting) { splitting = false; syncBar(); return; } if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectRoad(null); },
     dblclick: () => { if (open && draft) finishDraft(); },
     mousemove: (e) => { if (open && draft && draft.pts.length) drawDraft(e.latlng); },
   };
@@ -342,7 +396,7 @@ export function createRoadEditor(opts) {
   /* ---------- open / close ---------- */
   function mount() {
     if (chrome) return;
-    chrome = buildChrome({ setTool, undo: doUndo, redo: doRedo, patch, finish: finishDraft, del: deleteSel, setGuide });
+    chrome = buildChrome({ setTool, undo: doUndo, redo: doRedo, patch, finish: finishDraft, del: deleteSel, split: startSplit, setGuide });
     const pbody = h("div", { className: "rn-pbody" });
     panelToggle = h("button", { type: "button", className: "rn-ptoggle", id: "rn-ptoggle", "aria-expanded": "true", "aria-controls": "rn-panel", text: "Junctions (0)", onclick: () => showPanel(panel.root.hidden) });
     panel = { root: h("aside", { className: "rn-panel", id: "rn-panel", "aria-label": "Junctions IMVT found" }, pbody), body: pbody };
@@ -387,7 +441,7 @@ export function createRoadEditor(opts) {
   function hideStart() { if (startEl) { startEl.remove(); startEl = null; } }
 
   return {
-    open: openEditor, close, isOpen: () => open, showStart, hideStart,
+    open: openEditor, close, deleteJunction: removeJunction, undo: doUndo, redo: doRedo, isOpen: () => open, showStart, hideStart,
     refresh: () => { if (open && d && shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) }) !== fillsShown) redrawRoads(); },
     drawing: () => d, result: () => result, flush: () => { clearTimeout(timer); recompile(true); },
     _debug: { setTool, finishDraft },

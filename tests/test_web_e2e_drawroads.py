@@ -124,7 +124,7 @@ def test_flyover_across_crossing_adds_no_junction(pg):
     cx, cy = draw_crossing(pg)
     set_levels(pg, "flyover")
     road(pg, (cx - 150, cy - 120), (cx + 150, cy + 90))
-    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 3
+    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 5
     assert n_junctions(pg) == 1
     assert not pg.errors
 
@@ -140,7 +140,7 @@ def test_ramp_creates_merge_and_diverge(pg):
     pg.wait_for_timeout(400)
     ramp = pg.evaluate("window.__imvt.state.drawing.roads.filter((r) => r.level_to).length")
     assert ramp == 1
-    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 3
+    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 5
     kinds = pg.evaluate("[...document.querySelectorAll('.rn-j')].map((e) => e.dataset.kind)")
     assert "merge" in kinds or "diverge" in kinds, kinds
 
@@ -155,14 +155,14 @@ def test_export_import_roundtrip_keeps_drawing(pg):
         pg.click("#export-btn")
     path = dl.value.path()
     data = json.load(open(path))
-    assert len(data["drawing"]["roads"]) == 2
+    assert len(data["drawing"]["roads"]) == 4
     pg.click("#fresh-btn")
     pg.wait_for_selector("#fresh-dlg[open]")
     pg.click("#fresh-nosave")
     pg.wait_for_selector(".rn-bar", state="detached")
     pg.set_input_files("#import-file", path)
     pg.wait_for_selector(".rn-bar", timeout=15000)
-    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 2
+    assert pg.evaluate("window.__imvt.state.drawing.roads.length") == 4
     pg.wait_for_selector(".rn-badge")
     assert not pg.errors
 
@@ -334,3 +334,141 @@ def test_no_ramp_tool_and_ramp_from_levels(pg):
     start_blank(pg)
     assert pg.locator(".rn-tool[data-tool=ramp]").count() == 0
     assert pg.locator(".rn-tool", has_text="Ramp").count() == 0
+
+
+def drawing_roads(pg):
+    return pg.evaluate("window.__imvt.state.drawing.roads.map((r) => ({ id: r.id, p: r.points, f: r.lanes_fwd, b: r.lanes_back }))")
+
+
+def verticals(roads):
+    return [r for r in roads if abs(r["p"][0][0] - r["p"][-1][0]) < 2 and abs(r["p"][0][1] - r["p"][-1][1]) > 5]
+
+
+def piece_click(pg, rid, t=0.5):
+    """Select road `rid` (a piece) by clicking its midpoint."""
+    pt = pg.evaluate(
+        """([rid, t]) => {
+          const d = window.__imvt.drawEditor().drawing(), map = window.__imvt.ws.maps.baseline;
+          const r = d.roads.find((x) => x.id === rid), R = 6378137, o = d.origin, rect = map.getContainer().getBoundingClientRect();
+          const a = r.points[0], b = r.points[r.points.length - 1], p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+          const ll = [o.lat + (p[1] / R) * 180 / Math.PI, o.lon + (p[0] / (R * Math.cos(o.lat * Math.PI / 180))) * 180 / Math.PI];
+          const c = map.latLngToContainerPoint(ll); return { x: rect.left + c.x, y: rect.top + c.y };
+        }""",
+        [rid, t],
+    )
+    pg.mouse.click(pt["x"], pt["y"])
+    pg.wait_for_timeout(150)
+    return pt
+
+
+def test_crossing_splits_into_pieces_delete_one_makes_t_and_lanes_per_piece(pg):
+    start_blank(pg)
+    draw_crossing(pg)
+    pg.click(".rn-tool[data-tool=select]")
+    roads = drawing_roads(pg)
+    assert len(roads) == 4 and len({r["id"] for r in roads}) == 4
+    assert n_junctions(pg) == 1
+    # the west piece: leftmost point
+    west = min(roads, key=lambda r: min(p[0] for p in r["p"]))
+    piece_click(pg, west["id"], 0.3)
+    assert pg.inner_text(".rn-title").startswith(f"Road {west['id'][1:]}")
+    assert pg.locator("#rn-split").is_visible()
+    # lanes on this piece only
+    pg.click("#rn-lanes_fwd-dec")
+    pg.wait_for_timeout(500)
+    after = {r["id"]: r for r in drawing_roads(pg)}
+    assert after[west["id"]]["f"] == west["f"] - 1
+    assert all(after[r["id"]]["f"] == r["f"] for r in roads if r["id"] != west["id"])
+    # delete the piece before the junction: the crossing becomes a T (3 road ends)
+    pg.click("#rn-del")
+    pg.wait_for_timeout(700)
+    assert len(drawing_roads(pg)) == 3
+    assert n_junctions(pg) == 1
+    ends = pg.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario.approaches.length")
+    assert ends == 3
+    # undo brings the piece back, redo removes it again
+    pg.keyboard.press("Control+z")
+    pg.wait_for_timeout(700)
+    assert len(drawing_roads(pg)) == 4
+    assert pg.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario.approaches.length") == 4
+    assert not pg.errors
+
+
+def test_split_here_makes_lane_change_not_a_junction(pg):
+    start_blank(pg)
+    cx, cy = centre(pg)
+    road(pg, (cx - 220, cy), (cx + 220, cy))
+    road(pg, (cx, cy - 160), (cx, cy + 160))
+    pg.wait_for_selector(".rn-badge")
+    pg.click(".rn-tool[data-tool=select]")
+    roads = drawing_roads(pg)
+    south = min(verticals(roads), key=lambda r: min(p[1] for p in r["p"]))
+    piece_click(pg, south["id"], 0.25)
+    pg.click("#rn-split")
+    assert pg.locator("#rn-split.on").count() == 1
+    piece_click(pg, south["id"], 0.6)   # the next click on the road splits it there
+    pg.wait_for_timeout(500)
+    roads = drawing_roads(pg)
+    assert len(roads) == 5
+    assert pg.locator("#rn-split.on").count() == 0
+    # change lanes on the outer piece only (the new piece is selected: pick the one farther from the junction)
+    outer = min(verticals(roads), key=lambda r: min(p[1] for p in r["p"]))
+    piece_click(pg, outer["id"], 0.5)
+    pg.click("#rn-lanes_fwd-dec")
+    pg.click("#rn-lanes_back-dec")
+    pg.wait_for_timeout(900)
+    assert n_junctions(pg) == 1, "the split point is not a junction"
+    lcs = pg.evaluate("window.__imvt.state.networks.baseline.junctions[0].scenario.approaches.flatMap((a) => a.lane_changes || []).length")
+    assert lcs == 2
+    assert not pg.errors
+
+
+def test_junction_delete_from_chip_menu_in_draw_mode(pg):
+    start_blank(pg)
+    cx, cy = draw_crossing(pg)
+    road(pg, (cx + 130, cy - 130), (cx + 130, cy + 130))   # a second crossing with the horizontal road
+    pg.wait_for_function("window.__imvt.state.networks.baseline && window.__imvt.state.networks.baseline.junctions.length === 2", timeout=8000)
+    pg.click(".rn-tool[data-tool=select]")
+    n_before = len(drawing_roads(pg))
+    assert n_before == 7
+    jx = pg.evaluate("window.__imvt.state.networks.baseline.junctions.map((j) => [j.id, j.scenario.lat, j.scenario.lon])")
+    far = max(jx, key=lambda j: j[2])[0]   # the eastern junction
+    pg.click(f".jchip-menu[aria-label='{far} menu']")
+    pg.click(f".jchip-pop button:has-text('Delete {far} and its links')")
+    pg.wait_for_selector("#confirm-dlg[open]", timeout=3000)
+    assert "branch" in pg.inner_text("#confirm-text")
+    pg.click("#confirm-ok")
+    pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 1", timeout=8000)
+    assert len(drawing_roads(pg)) == n_before - 2   # the crossing road's two pieces; the road through it stays
+    assert n_junctions(pg) == 1
+    pg.keyboard.press("Control+z")
+    pg.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 2", timeout=8000)
+    assert len(drawing_roads(pg)) == n_before
+    assert not pg.errors
+
+
+def test_drag_junction_marker_moves_the_node(pg):
+    start_blank(pg)
+    cx, cy = draw_crossing(pg)
+    pg.click(".rn-tool[data-tool=select]")
+    pg.wait_for_timeout(300)
+    before = drawing_roads(pg)
+    badge = pg.locator(".rn-badge").first.bounding_box()
+    sx, sy = badge["x"] + badge["width"] / 2, badge["y"] + badge["height"] / 2
+    pg.mouse.move(sx, sy)
+    pg.mouse.down()
+    pg.mouse.move(sx + 25, sy + 15, steps=6)
+    pg.mouse.move(sx + 50, sy + 30, steps=6)
+    pg.mouse.up()
+    pg.wait_for_timeout(900)
+    after = drawing_roads(pg)
+    assert len(after) == 4
+    moved = [p for r in after for p in (r["p"][0], r["p"][-1]) if any(abs(p[0] - q[0]) > 3 or abs(p[1] - q[1]) > 3 for q in [(0, 0)])]
+    assert moved, "road ends moved"
+    nodes = pg.evaluate("window.__imvt.drawEditor().result().junctions.length")
+    assert nodes == 1 and n_junctions(pg) == 1
+    pg.keyboard.press("Control+z")
+    pg.wait_for_timeout(700)
+    back = drawing_roads(pg)
+    assert [r["p"] for r in back] == [r["p"] for r in before]
+    assert not pg.errors
