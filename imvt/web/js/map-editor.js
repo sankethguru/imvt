@@ -14,6 +14,7 @@ import * as LCH from "./lane-changes.js";   // v0.11 lane changes
 import { createLaneChangeUi } from "./lane-changes-ui.js";
 import { createFlareUi } from "./flares-ui.js";   // v0.12 flares + corner radius
 import * as FL from "./flares.js";
+import { armLevels, setArmLevels, LEVEL_LABEL, LEVELS } from "./road-levels.js";   // v0.17 road levels
 
 export const OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 export const ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
@@ -1091,6 +1092,12 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.flyRow = seg("grade", "Through lanes", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]],
       (v) => commit(E.setGradeSep(scenario(), selected, v), "Only a road that traffic enters from can go over or under the junction."));
     ui.flyRow.classList.add("ime-grade");
+    // v0.17: road levels. "Starts at" = the level at the junction end, "Ends at" = the level at the far end; different = a ramp
+    const lvOpts = LEVELS.map((l) => [l, LEVEL_LABEL[l]]);
+    ui.lvFromRow = seg("lvFrom", "Starts at (junction end)", lvOpts, (v) => { const l = armLevels(arm()); commit(setArmLevels(scenario(), selected, v, l.to)); });
+    ui.lvToRow = seg("lvTo", "Ends at (far end)", lvOpts, (v) => { const l = armLevels(arm()); commit(setArmLevels(scenario(), selected, l.from, v)); });
+    for (const r of [ui.lvFromRow, ui.lvToRow]) r.classList.add("ime-level");
+    ui.lvNote = h("div", { class: "ime-note ime-level-note", hidden: true });
     ui.svcBtns = [["left", "Left"], ["right", "Right"], ["both", "Both"]].map(([v, t]) => h("button", { type: "button", class: "ime-seg", "data-val": v, title: `Add a service road on the ${v === "both" ? "left and right" : v}`,
       onclick: () => commit(E.addServiceRoad(scenario(), selected, v), scenario().approaches.length >= E.MAX_ROADS ? `A junction can have up to ${E.MAX_ROADS} roads.` : "There is already a service road on that side.") , text: t }));
     ui.svcRow = h("div", { class: "ime-row col ime-svc" }, h("span", { class: "ime-lbl", text: "Add service road ▾" }), h("div", { class: "ime-segs", role: "group", "aria-label": "Add service road" }, ui.svcBtns));
@@ -1137,6 +1144,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       ui.busCard,
       ui.flare.el,
       ui.lane.el,
+      ui.lvFromRow, ui.lvToRow, ui.lvNote,
       ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
@@ -1343,6 +1351,12 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     for (const b of ui.grade) { b.setAttribute("aria-pressed", String(b.dataset.val === gsep)); b.disabled = b.dataset.val !== "none" && nIn === 0; }
     ui.flyRow.hidden = isSvc;
     ui.svcRow.hidden = isSvc;
+    { const lv = armLevels(a);   // v0.17 levels (Draw roads owns its levels)
+      ui.lvFromRow.hidden = ui.lvToRow.hidden = isSvc || drawn;
+      for (const b of ui.lvFrom) b.setAttribute("aria-pressed", String(b.dataset.val === lv.from));
+      for (const b of ui.lvTo) b.setAttribute("aria-pressed", String(b.dataset.val === lv.to));
+      ui.lvNote.hidden = isSvc || drawn || lv.from === lv.to;
+      ui.lvNote.textContent = lv.from === lv.to ? "" : `A ramp: it climbs or drops from ${LEVEL_LABEL[lv.from].toLowerCase()} to ${LEVEL_LABEL[lv.to].toLowerCase()}. Roads at different levels never make a junction.`; }
     const full = scenario().approaches.length >= E.MAX_ROADS;
     for (const b of ui.svcBtns) b.disabled = full;
     ui.followRow.hidden = isSvc || !svcs.length; ui.follow.checked = followServices;

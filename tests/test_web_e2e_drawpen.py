@@ -146,9 +146,11 @@ def test_draw_from_centre_adds_a_road(page):
     assert not page.errors
 
 
-def test_start_in_empty_space_shows_a_toast_and_changes_nothing(page):
+def test_start_in_empty_space_with_nothing_to_join_explains_and_changes_nothing(page):
+    # v0.17: a road may start in empty space (an open end), but it must meet the network somewhere: here it does not
     pen_on(page)
     x, y = end_px(page, None)
-    page.mouse.click(x + 250, y + 250)
-    page.wait_for_function("document.querySelector('#toasts') && document.querySelector('#toasts').innerText.includes('Start a road from a junction or a road end')", timeout=3000)
+    page.mouse.click(x + 200, y - 120)
+    page.mouse.dblclick(x + 260, y - 160)
+    page.wait_for_function("document.querySelector('#toasts') && document.querySelector('#toasts').innerText.includes('Start at a road end or junction')", timeout=3000)
     assert n_arms(page) == 4

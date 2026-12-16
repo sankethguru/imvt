@@ -1094,3 +1094,6 @@ export function removeLaneChange(scenario, id, index) {
   armOf(s, id).lane_changes.splice(index, 1);
   return s;
 }
+
+/** v0.17: re-derive movements, signal phases, bus lanes and lane changes after an edit made directly on a cloned scenario (used by the pen tool). Mutates and returns `s`. */
+export const finalize = (s) => finish(s);

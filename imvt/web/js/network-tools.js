@@ -4,6 +4,8 @@
 import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm } from "./network-edit.js";
 import { bearingOfXY, toLatLon } from "./geo.js";
 import * as PR from "./pen-road.js";
+import * as PJ from "./pen-junction.js";
+import { LEVELS, LEVEL_LABEL, levelsMeet, levelAtFrac } from "./road-levels.js";
 
 const RING_M = 34;
 const SNAP_PX = 40;
@@ -194,6 +196,46 @@ export function createNetworkTools(L, map, host) {
   const mPerPx = () => { const c = map.getSize(); return map.distance(map.containerPointToLatLng([c.x / 2, c.y / 2]), map.containerPointToLatLng([c.x / 2 + 1, c.y / 2])); };
   const snapOpts = () => { const r = Math.max(4, 20 * mPerPx()); return { endM: r, centreM: r }; };
 
+  /* v0.17: the pen bar (levels the drawn road starts / ends at) and the highlight of the road a click would join */
+  const selOf = (id, label, def) => {
+    const sel = document.createElement("select"); sel.id = id; sel.setAttribute("aria-label", label);
+    for (const l of LEVELS) { const o = document.createElement("option"); o.value = l; o.textContent = LEVEL_LABEL[l]; sel.append(o); }
+    sel.value = def; return sel;
+  };
+  const penStartSel = selOf("pen-start-level", "Road starts at level", "ground"), penEndSel = selOf("pen-end-level", "Road ends at level", "ground");
+  const penBar = document.createElement("div");
+  penBar.className = "net-penbar"; penBar.id = "pen-bar"; penBar.hidden = true; penBar.setAttribute("role", "group"); penBar.setAttribute("aria-label", "Road levels for the road being drawn");
+  const lbl = (t, el) => { const l = document.createElement("label"); l.append(document.createTextNode(t), el); return l; };
+  const penHint = document.createElement("span"); penHint.className = "hint"; penHint.textContent = "Same level = plain road; different = ramp";
+  penBar.append(lbl("Starts at", penStartSel), lbl("Ends at", penEndSel), penHint);
+  (container.parentElement || container).append(penBar);
+  for (const el of [penBar]) { L.DomEvent.disableClickPropagation(el); L.DomEvent.disableScrollPropagation(el); }
+  const penLevels = () => ({ startLevel: penStartSel.value, endLevel: penEndSel.value });
+  let penBodies = null, penBodiesFor = null, penTarget = null;
+  const bodiesNow = () => { if (!net) return []; if (penBodiesFor !== net) { penBodies = PJ.roadBodies(net); penBodiesFor = net; } return penBodies; };
+  /** The road under the cursor (full width + 8 m) whose level meets the level the pen is at (`which`: "start" before the first click, else "end"). */
+  function penRoadHit(latlng, which) {
+    if (!net || !net.junctions.length) return null;
+    const o = PJ.frameOf(net), p = [0, 0];
+    const xy = PJ.toXYOf(o, latlng.lat, latlng.lng);
+    const h = PJ.roadAt(bodiesNow(), xy, { pad: PJ.SNAP_PAD_M, except: penStartKey() ? [penStartKey()] : [] });
+    if (!h) return null;
+    const mine = which === "start" ? penStartSel.value : penEndSel.value;
+    void p;
+    return levelsMeet(mine, levelAtFrac(h.body.def, h.frac)) ? { ...h, o } : null;
+  }
+  function penShowTarget(h) {
+    const key = h ? h.body.key : null;
+    if ((penTarget && penTarget.key) === key) return;
+    if (penTarget && penTarget.layer) penLayer.removeLayer(penTarget.layer);
+    penTarget = null;
+    if (!h) return;
+    const ll = h.body.line.map((q) => { const c = toLatLon(h.o, q[0], q[1]); return [c.lat, c.lon]; });
+    const layer = L.polyline(ll, { pane: paneName, interactive: false, color: "#2f81f7", weight: Math.max(8, h.body.halfW * 2 / mPerPx() + 8), opacity: 0.4, lineCap: "butt", className: "net-pen-target" });
+    penLayer.addLayer(layer);
+    penTarget = { key, layer };
+  }
+
   /** Snap indicators: a ring on every free road end, a dot on every junction centre (linked ends are greyed). */
   function drawPenHandles() {
     penMarks = new Map();
@@ -216,7 +258,7 @@ export function createNetworkTools(L, map, host) {
     penHot = t;
     const b = penEl(t); if (b) b.classList.add("snap");
   }
-  const penStartKey = () => (pen && pen.start.kind === "end" ? `${pen.start.junction}:${pen.start.arm}` : null);
+  const penStartKey = () => (pen && pen.start && pen.start.kind === "end" ? `${pen.start.junction}:${pen.start.arm}` : null);
   /** The snap target a pointer at `at` would pick: the start (road end or centre) before drawing, a free road end of another road after. */
   function penCandidate(at) {
     const o = snapOpts();
@@ -230,13 +272,13 @@ export function createNetworkTools(L, map, host) {
     if (!penLine) { penLine = L.polyline(pts, { pane: paneName, interactive: false, color: "#2f81f7", weight: 5, opacity: 0.95, dashArray: "9 7", className: "net-pen-line" }); penLayer.addLayer(penLine); }
     else penLine.setLatLngs(pts);
   }
-  function penReset() { pen = null; penPreview(null); penLayer.clearLayers(); penLine = null; penHighlight(null); }
+  function penReset() { pen = null; penPreview(null); penLayer.clearLayers(); penLine = null; penTarget = null; penHighlight(null); }
 
   function penFinish() {
     if (!pen) return;
     const pts = PR.dedupeLatLons(pen.pts);
     if (pts.length < 2) { host.toast("Click at least one more point, then double-click to finish."); return; }
-    const o = snapOpts();
+    const o = { ...snapOpts(), ...penLevels() };
     penReset();
     host.onDraw(pts, o);
   }
@@ -251,19 +293,22 @@ export function createNetworkTools(L, map, host) {
     if (!net) return;
     const hit = penCandidate(at);
     if (!pen) {
-      if (!hit) { host.toast(PR.START_MSG); return; }
-      if (hit.kind === "end" && hit.linked) { host.toast(`${hit.junction}:${hit.arm} is already linked: start from a free road end.`); return; }
-      pen = { start: hit, pts: [{ lat: hit.lat, lon: hit.lon }] };
-      host.toast(hit.kind === "end" ? `Extending ${hit.junction}:${hit.arm}. Click to add points; double-click or Enter to finish, Esc to cancel.` : `New road from ${hit.junction}. Click to add points; double-click or Enter to finish, Esc to cancel.`);
+      if (hit && hit.kind === "end" && hit.linked) { host.toast(`${hit.junction}:${hit.arm} is already linked: start from a free road end.`); return; }
+      const body = hit ? null : penRoadHit(at, "start");
+      pen = { start: hit || null, pts: [hit ? { lat: hit.lat, lon: hit.lon } : { lat: at.lat, lon: at.lng }] };
+      penShowTarget(null);
+      host.toast(hit ? (hit.kind === "end" ? `Extending ${hit.junction}:${hit.arm}. Click to add points; double-click or Enter to finish, Esc to cancel.` : `New road from ${hit.junction}. Click to add points; double-click or Enter to finish, Esc to cancel.`)
+        : (body ? `Road starts on ${body.body.key}: a junction is made there. Click to add points; double-click or Enter to finish.` : "Open end: traffic enters here. Click to add points; double-click or Enter to finish. Cross or end on a road to make a junction."));
       penPreview([at.lat, at.lng]);
       return;
     }
+    const rhit = hit ? null : penRoadHit(at, "end");
     const p = hit ? { lat: hit.lat, lon: hit.lon } : { lat: at.lat, lon: at.lng };
     const last = pen.pts[pen.pts.length - 1];
     if (map.distance([last.lat, last.lon], [p.lat, p.lon]) < PR.MIN_NEW_POINT_GAP_M) return;
     pen.pts.push(p);
     penPreview([at.lat, at.lng]);
-    if (hit) penFinish();   // landing on another road end finishes (and links) the road
+    if (hit || rhit) penFinish();   // landing on another road end (links it) or on a road of the same level (makes a junction) finishes the road
   }
   function onPenDbl(e) {
     if (mode !== "pen") return;
@@ -275,6 +320,7 @@ export function createNetworkTools(L, map, host) {
     if (mode !== "pen") return;
     const hit = penCandidate(e.latlng);
     penHighlight(hit);
+    penShowTarget(hit ? null : penRoadHit(e.latlng, pen ? "end" : "start"));
     if (pen) penPreview(hit ? [hit.lat, hit.lon] : [e.latlng.lat, e.latlng.lng]);
   }
   container.addEventListener("click", onPenClick, true);
@@ -289,6 +335,7 @@ export function createNetworkTools(L, map, host) {
     container.classList.toggle("net-tool-connect", mode === "connect");
     container.classList.toggle("net-tool-pen", mode === "pen");
     penReset();
+    penBar.hidden = mode !== "pen";
     if (mode === "pen") { dblZoomWas = map.doubleClickZoom.enabled(); map.doubleClickZoom.disable(); }
     else if (dblZoomWas) { map.doubleClickZoom.enable(); dblZoomWas = false; }
     if (mode !== "add" && ghost) { map.removeLayer(ghost); ghost = null; }
@@ -311,6 +358,9 @@ export function createNetworkTools(L, map, host) {
     closePlaceMenu: closePopup,
     /** Pen tool: true while a road is being drawn. */
     isDrawing: () => !!pen,
+    /** Pen bar levels: { startLevel, endLevel } (tests and the host read them; setLevels changes them). */
+    getLevels: penLevels,
+    setLevels(start, end) { if (start) penStartSel.value = start; if (end) penEndSel.value = end; },
     destroy() {
       container.removeEventListener("click", onClickCapture, true);
       document.removeEventListener("keydown", onKey);
@@ -320,6 +370,7 @@ export function createNetworkTools(L, map, host) {
       container.removeEventListener("dblclick", onPenDbl, true);
       if (dblZoomWas) map.doubleClickZoom.enable();
       map.removeLayer(penLayer);
+      penBar.remove();
       closePopup();
       for (const g of [group, handles]) map.removeLayer(g);
       if (ghost) map.removeLayer(ghost);

@@ -249,3 +249,14 @@ def test_link_geometry_helpers():
     assert network.link_between(n, "J2", "J1")[1:] == ("W", "E")
     assert network.heading_word(90) == "eastbound" and network.heading_word(359) == "northbound"
     assert Link(id="x", a=ArmRef(junction="J1", arm="E"), b=ArmRef(junction="J2", arm="W")).a.key() == "J1:E"
+
+
+def test_approach_level_to_defaults_and_normalises():
+    """v0.17: `level_to` is optional; equal to `level` it is dropped (a plain road), different it is a ramp."""
+    from imvt.models import Approach
+
+    a = Approach(id="N", bearing_deg=0)
+    assert a.level == "ground" and a.level_to is None
+    assert Approach(id="N", bearing_deg=0, level="flyover", level_to="flyover").level_to is None
+    ramp = Approach(id="N", bearing_deg=0, level="ground", level_to="flyover")
+    assert ramp.level_to == "flyover"

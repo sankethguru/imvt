@@ -16,6 +16,7 @@ import { createSimClock } from "./sim-view.js";
 import { createDebouncer, toLatLon, DEFAULT_DEBOUNCE_MS, MAX_WAIT_MS, armTravelS } from "./sim-layer.js";
 import { createNetworkSim } from "./network-sim.js";
 import * as DR from "./draw-roads.js";
+import { topLevel, isLayered } from "./road-levels.js";
 
 export { createNetworkSim };
 const DEG = Math.PI / 180;
@@ -157,7 +158,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
   };
   const extras = { underpass: mkExtra("imvt-sim-under", 407), flyover: mkExtra("imvt-sim-fly", 440) };
   /** "ground" | "flyover" | "underpass" for a vehicle of junction `j`: the highest level of the road it comes from and the one it goes to. */
-  const levelsOf = (j) => new Map(j.scenario.approaches.map((a) => [a.id, a.level || "ground"]));
+  const levelsOf = (j) => new Map(j.scenario.approaches.map((a) => [a.id, topLevel(a)]));
   const vehLevel = (lv, v) => { const a = lv.get(v.from) || "ground", b = lv.get(v.to) || "ground"; return a === "flyover" || b === "flyover" ? "flyover" : a === "underpass" || b === "underpass" ? "underpass" : "ground"; };
 
   /** Per-junction transform (metres of that junction -> device pixels). */
@@ -242,7 +243,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       DR.drawSignals(ctx, g, (k) => sim.signalState(k), tf, { palette: cl });
       if (state.heat) DR.drawHeat(ctx, sim.vehicles, tf);
       const tv0 = performance.now();
-      const layered = j.scenario.approaches.some((a) => a.level && a.level !== "ground");
+      const layered = j.scenario.approaches.some(isLayered);
       let vehs = sim.vehicles;
       if (layered) {
         const lv = levelsOf(j), by = { ground: [], flyover: [], underpass: [] };

@@ -90,10 +90,20 @@ function laneChangesOf(segs, scale, armLen) {
 const DEG = Math.PI / 180;
 const MEDIAN_HALF = 0.75;
 /** Half-width of the host carriageway on the ramp's side, from the kerb to its axis (left-hand traffic: the entering side for a merge, the leaving side for a diverge). */
-function kerbDist(a, merge) {
+export function kerbDist(a, merge) {
   const w = a.lane_width_m;
   if (a.lanes > 0 && a.exit_lanes > 0) return Math.max(MEDIAN_HALF, (a.median_m || 0) / 2) + (merge ? a.lanes : a.exit_lanes) * w;
   return (Math.max(a.lanes, a.exit_lanes) * w) / 2;
+}
+/**
+ * v0.17: lateral distance (m) from a host arm's axis to the axis of a ramp / slip road that attaches at the host's LEFT kerb edge for its
+ * direction of travel (left-hand traffic): host half-width on that side + ramp half-width + 0.4 m. Shared by Draw roads and the template editor.
+ * `host` / `ramp` are Approach-like ({lanes, exit_lanes, lane_width_m, median_m}); merge = the ramp enters the host (else it leaves it).
+ */
+export function kerbEdgeOffset(host, ramp, merge) {
+  const wR = ramp.lane_width_m || 3.5;
+  const rh = ramp.lanes > 0 && ramp.exit_lanes > 0 ? ((ramp.lanes + ramp.exit_lanes) * wR) / 2 + (ramp.median_m || 0) / 2 : (Math.max(ramp.lanes, ramp.exit_lanes) * wR) / 2;
+  return kerbDist({ ...host, lane_width_m: host.lane_width_m || 3.5 }, merge) + rh + 0.4;
 }
 /**
  * v0.15.1: a ramp joins the host at the host carriageway's LEFT kerb edge for its direction of travel (left-hand traffic), not at its centreline.
@@ -102,8 +112,7 @@ function kerbDist(a, merge) {
  */
 function kerbAttach(R, P, merge, n) {
   const bP = P.a.bearing_deg * DEG, uP = [Math.sin(bP), Math.cos(bP)], pP = [Math.cos(bP), -Math.sin(bP)], sg = merge ? 1 : -1;
-  const wR = R.a.lane_width_m, rh = R.a.lanes > 0 && R.a.exit_lanes > 0 ? ((R.a.lanes + R.a.exit_lanes) * wR) / 2 + (R.a.median_m || 0) / 2 : (Math.max(R.a.lanes, R.a.exit_lanes) * wR) / 2;
-  const lat = kerbDist(P.a, merge) + rh + 0.4;
+  const lat = kerbEdgeOffset(P.a, R.a, merge);
   const k = [sg * pP[0] * lat, sg * pP[1] * lat];
   const len = R.a.length_m, Lp = clamp(len - 10, 10, 40);
   const par = [Lp / 2, Lp].map((s) => [k[0] + uP[0] * s, k[1] + uP[1] * s]);

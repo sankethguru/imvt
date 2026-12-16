@@ -7,6 +7,14 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-16
+
+### Added
+- Junction editor: the Draw road pen now creates junctions. Where a drawn road meets or crosses a road at the same level, IMVT adds a full junction there. Roads can start in empty space, snap anywhere across a road's width, and the road you will join lights up.
+- Junction editor: road levels. "Starts at" and "Ends at" (Ground, Flyover, Underpass) in the road panel and pen bar; different levels make a ramp. Roads on different levels cross without a junction.
+- Junction editor: flyovers are drawn as raised decks with their traffic on top; ramps are shaded between levels. A ramp joining a flyover at a shallow angle merges at the kerb edge and gives way.
+- Junction editor: tracing guide (faint map with an opacity slider) and a "Levels" key.
+
 ## [0.16.0] - 2026-12-16
 
 ### Changed

@@ -142,6 +142,10 @@ class Approach(BaseModel):
         default="ground",
         description="Level this road runs at (v0.14.1, drawn roads): sets the draw order of its vehicles",
     )
+    level_to: Literal["ground", "flyover", "underpass"] | None = Field(
+        default=None,
+        description="Level at the far end (v0.17): None or equal to `level` = plain road, different = ramp",
+    )
 
     @model_validator(mode="after")
     def _sync_grade_sep(self) -> Approach:
@@ -149,6 +153,8 @@ class Approach(BaseModel):
         if self.grade_sep == "none" and self.flyover:
             self.grade_sep = "flyover"
         self.flyover = self.grade_sep != "none"
+        if self.level_to == self.level:
+            self.level_to = None
         return self
 
     @model_validator(mode="after")

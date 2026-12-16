@@ -1,0 +1,70 @@
+// Road levels on the template editor's map (v0.17): flyover decks, underpass tints and ramp gradients over the simulation's road drawing, as Leaflet
+// polylines on their own pane (above the ground vehicles' canvas, below the flyover vehicles' canvas "imvt-sim-fly"). The look follows Draw roads
+// (roadnet-editor/index.js): a flyover is a shadowed, lighter deck; a ramp fades between the colours of its two levels.
+import { roadBodies, frameOf } from "./pen-junction.js";
+import { toLatLon } from "./geo.js";
+import { armLevels, topLevel, LEVEL_COL, levelColour } from "./road-levels.js";
+
+export const DECK_PANE = "imvt-deck";
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+/** Sub-polyline between fractions a and b (0..1) of the arc length. */
+export function sliceLine(pts, a, b) {
+  const total = pts.slice(1).reduce((s, p, i) => s + dist(p, pts[i]), 0);
+  const [s0, s1] = [a * total, b * total], out = [];
+  let acc = 0;
+  const at = (i, t) => [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const l = dist(pts[i], pts[i + 1]), lo = acc, hi = acc + l;
+    if (hi >= s0 && lo <= s1 && l > 0) {
+      const t0 = clamp((s0 - lo) / l, 0, 1), t1 = clamp((s1 - lo) / l, 0, 1);
+      if (!out.length) out.push(at(i, t0));
+      out.push(at(i, t1));
+    }
+    acc = hi;
+  }
+  return out;
+}
+
+export function createLevelLayer(L, map) {
+  if (!map.getPane(DECK_PANE)) { const p = map.createPane(DECK_PANE); p.style.zIndex = 432; p.style.pointerEvents = "none"; }
+  const group = L.layerGroup().addTo(map);
+  let net = null;
+  const mpp = () => { const c = map.getSize(); return Math.max(0.01, map.distance(map.containerPointToLatLng([c.x / 2, c.y / 2]), map.containerPointToLatLng([c.x / 2 + 1, c.y / 2]))); };
+
+  function draw() {
+    group.clearLayers();
+    if (!net || !net.junctions.length) return;
+    const o = frameOf(net), k = mpp();
+    for (const b of roadBodies(net, o)) {
+      if (b.def.role === "service" || topLevel(b.def) === "ground") continue;
+      const lv = armLevels(b.def), ramp = lv.from !== lv.to;
+      const width = clamp(((b.def.lanes + b.def.exit_lanes) * (b.def.lane_width_m || 3.5) + (b.def.median_m || 0)) / k, 5, 90);
+      const ll = (pts) => pts.map((p) => { const q = toLatLon(o, p[0], p[1]); return [q.lat, q.lon]; });
+      const line = (pts, opt) => L.polyline(ll(pts), { pane: DECK_PANE, interactive: false, lineCap: "butt", lineJoin: "round", ...opt }).addTo(group);
+      const cls = `imvt-lv imvt-lv-${ramp ? "ramp" : lv.from}`;
+      const over = lv.from === "flyover" || lv.to === "flyover";
+      if (over) line(b.line, { color: "#000", opacity: 0.28, weight: width + 10, className: `${cls} imvt-lv-shadow` });
+      if (!ramp && lv.from === "flyover") {
+        line(b.line, { color: "#43535b", opacity: 1, weight: width + 4, className: `${cls} imvt-lv-edge` });
+        line(b.line, { color: "#b9c5cb", opacity: 0.96, weight: width, className: `${cls} imvt-lv-deck` });
+        line(b.line, { color: "#fff", opacity: 0.85, weight: 1.5, dashArray: "8 8", className: `${cls} imvt-lv-mark` });
+      } else if (!ramp) {
+        line(b.line, { color: "#cfd8dc", opacity: 0.9, weight: width + 3, dashArray: "6 5", className: `${cls} imvt-lv-edge` });
+        line(b.line, { color: LEVEL_COL.underpass, opacity: 0.5, weight: width, className: `${cls} imvt-lv-deck` });
+      } else {
+        line(b.line, { color: "#43535b", opacity: 0.9, weight: width + 4, className: `${cls} imvt-lv-edge` });
+        const n = 10;
+        for (let i = 0; i < n; i++) line(sliceLine(b.line, i / n, (i + 1) / n), { color: levelColour(lv.from, lv.to, (i + 0.5) / n), opacity: 0.88, weight: width, className: `${cls} imvt-lv-grad` });
+        line(b.line, { color: "#fff", opacity: 0.8, weight: 1.5, dashArray: "8 8", className: `${cls} imvt-lv-mark` });
+      }
+    }
+  }
+  map.on("zoomend viewreset", draw);
+  return {
+    setNetwork(n) { net = n; draw(); },
+    redraw: draw,
+    destroy() { map.off("zoomend viewreset", draw); map.removeLayer(group); },
+  };
+}
