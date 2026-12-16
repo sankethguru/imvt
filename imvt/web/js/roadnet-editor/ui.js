@@ -13,7 +13,7 @@ export function h(tag, attrs = {}, ...kids) {
 }
 
 const ICONS = {
-  select: "M5 3l12 8-5 1.5L9.5 18z", draw: "M3 17l4-1 9-9-3-3-9 9zM12 4l3 3", ramp: "M3 16c6 0 5-9 14-9M14 4l3 3-3 3",
+  select: "M5 3l12 8-5 1.5L9.5 18z", draw: "M3 17l4-1 9-9-3-3-9 9zM12 4l3 3",
   pan: "M10 3v14M3 10h14M10 3l-2 2M10 3l2 2M10 17l-2-2M10 17l2-2M3 10l2-2M3 10l2 2M17 10l-2-2M17 10l-2 2",
   undo: "M7 5L3 9l4 4M3 9h8a5 5 0 010 10", redo: "M13 5l4 4-4 4M17 9H9a5 5 0 000 10",
 };
@@ -27,7 +27,7 @@ export const CONTROL_LABEL = Object.fromEntries(CONTROLS);
 export function buildChrome(api) {
   const tools = {};
   const rail = h("div", { className: "rn-rail", role: "toolbar", "aria-label": "Draw roads tools" });
-  for (const [k, label] of [["select", "Select"], ["draw", "Draw road"], ["ramp", "Ramp"], ["pan", "Pan"]]) {
+  for (const [k, label] of [["select", "Select"], ["draw", "Draw road"], ["pan", "Pan"]]) {
     tools[k] = h("button", { type: "button", className: "rn-tool", "data-tool": k, "aria-label": label, title: label, onclick: () => api.setTool(k) }, icon(k), h("span", { text: label }));
     rail.append(tools[k]);
   }
@@ -35,30 +35,35 @@ export function buildChrome(api) {
   const redo = h("button", { type: "button", className: "rn-tool", id: "rn-redo", "aria-label": "Redo", title: "Redo (Ctrl+Y)", onclick: api.redo }, icon("redo"), h("span", { text: "Redo" }));
   rail.append(h("hr"), undo, redo);
 
-  const seg = (name, label, opts) => {
+  const seg = (name, label, opts, map = (v) => v) => {
     const wrap = h("div", { className: "rn-seg", role: "group", "aria-label": label });
     const btns = {};
-    for (const [v, t] of opts) { btns[v] = h("button", { type: "button", "data-v": v, text: t, onclick: () => api.patch(name, v) }); wrap.append(btns[v]); }
+    for (const [v, t] of opts) { btns[v] = h("button", { type: "button", "data-v": v, text: t, onclick: () => api.patch(name, map(v)) }); wrap.append(btns[v]); }
     return { wrap, btns };
   };
   const title = h("strong", { className: "rn-title", text: "New road" });
-  const level = seg("level", "Level", LEVELS);
-  const levelTo = seg("level_to", "Ramp ends at level", LEVELS);
-  const lanesVal = h("span", { className: "rn-lanes-val", text: "3" });
-  const stepper = h("div", { className: "rn-step", role: "group", "aria-label": "Lanes each way" },
-    h("button", { type: "button", id: "rn-lanes-dec", "aria-label": "Fewer lanes", text: "−", onclick: () => api.patch("lanes", -1) }), lanesVal,
-    h("button", { type: "button", id: "rn-lanes-inc", "aria-label": "More lanes", text: "+", onclick: () => api.patch("lanes", +1) }));
-  const oneway = h("input", { type: "checkbox", id: "rn-oneway", onchange: (e) => api.patch("oneway", e.target.checked) });
+  const level = seg("level", "Starts at", LEVELS);
+  const levelTo = seg("level_to", "Ends at", LEVELS);
+  const dir = seg("oneway", "Direction", [["two", "Two-way"], ["one", "One-way"]], (v) => v === "one");
+  const stepper = (field, label, lblText) => {
+    const val = h("span", { className: "rn-lanes-val", text: "3" }), lbl = h("span", { className: "rn-lbl", text: lblText });
+    const box = h("div", { className: "rn-step", role: "group", "aria-label": label },
+      h("button", { type: "button", id: `rn-${field}-dec`, "aria-label": `Fewer ${label.toLowerCase()}`, text: "−", onclick: () => api.patch(field, -1) }), val,
+      h("button", { type: "button", id: `rn-${field}-inc`, "aria-label": `More ${label.toLowerCase()}`, text: "+", onclick: () => api.patch(field, +1) }));
+    return { val, lbl, field: h("div", { className: "rn-field" }, lbl, box) };
+  };
+  const lf = stepper("lanes_fwd", "Lanes forward", "Lanes →"), lb = stepper("lanes_back", "Lanes back", "Lanes ←");
+  const reverse = h("button", { type: "button", className: "rn-rev", id: "rn-reverse", "aria-pressed": "false", title: "Reverse the direction of this road", text: "⇄ Reverse", onclick: () => api.patch("reverse", true) });
   const speed = h("select", { id: "rn-speed", "aria-label": "Speed", onchange: (e) => api.patch("speed_kmh", Number(e.target.value)) }, [30, 40, 50, 60, 80].map((v) => h("option", { value: v, text: `${v} km/h` })));
   const snap = h("input", { type: "checkbox", id: "rn-snap", checked: true, onchange: (e) => api.patch("snap", e.target.checked) });
   const finish = h("button", { type: "button", className: "primary rn-finish", id: "rn-finish", text: "Finish road", hidden: true, onclick: api.finish });
   const del = h("button", { type: "button", className: "rn-del", id: "rn-del", text: "Delete road", hidden: true, onclick: api.del });
-  const toLabel = h("div", { className: "rn-field rn-to", hidden: true }, h("span", { className: "rn-lbl", text: "Ends at" }), levelTo.wrap);
   const bar = h("div", { className: "rn-bar", role: "group", "aria-label": "Road settings" },
     title,
-    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Level" }), level.wrap), toLabel,
-    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Lanes each way" }), stepper),
-    h("label", { className: "rn-field rn-chk" }, oneway, h("span", { text: "One-way" })),
+    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Starts at" }), level.wrap),
+    h("div", { className: "rn-field" }, h("span", { className: "rn-lbl", text: "Ends at" }), levelTo.wrap),
+    h("div", { className: "rn-field" }, dir.wrap, reverse),
+    lf.field, lb.field,
     h("label", { className: "rn-field rn-desk" }, h("span", { className: "rn-lbl", text: "Speed" }), speed),
     h("label", { className: "rn-field rn-chk rn-desk" }, snap, h("span", { text: "Snap to tracing guide" })),
     finish, del);
@@ -77,7 +82,7 @@ export function buildChrome(api) {
   } });
   const legend = h("div", { className: "rn-legend" }, legBtn, legBody);
 
-  return { rail, bar, legend, tools, parts: { title, level, levelTo, toLabel, lanesVal, oneway, speed, snap, finish, del, undo, redo, guideOn, guideRange, guideVal } };
+  return { rail, bar, legend, tools, parts: { title, level, levelTo, dir, reverse, lanesFwdVal: lf.val, lanesFwdLbl: lf.lbl, lanesBackVal: lb.val, backField: lb.field, speed, snap, finish, del, undo, redo, guideOn, guideRange, guideVal } };
 }
 
 /** Junction panel. cb = { choose(key, control), select(key), traffic(id), next() }. */
@@ -86,7 +91,7 @@ export function renderPanel(root, result, selKey, cb) {
   const real = js.filter((j) => j.kind === "junction");
   const todo = real.filter((j) => j.needsSetup);
   root.replaceChildren(
-    h("h2", { className: "rn-ph", text: `Junctions IMVT found (${js.length})` }),
+    h("div", { className: "rn-phr" }, h("h2", { className: "rn-ph", text: `Junctions IMVT found (${js.length})` }), h("button", { type: "button", className: "rn-pclose", id: "rn-pclose", "aria-label": "Collapse junctions panel", title: "Collapse", text: "×", onclick: cb.keep })),
     h("p", { className: "rn-pl", text: "Wherever two roads meet at the same level, IMVT adds a junction and asks how it’s controlled." }),
     ...(js.length ? js.map((j) => {
       const auto = j.kind !== "junction";

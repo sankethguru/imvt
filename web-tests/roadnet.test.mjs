@@ -60,8 +60,8 @@ test("two ends continue as one road (bend kept); a link joins two junctions", ()
   assert.equal(c.network.links.length, 1);
   const { a, b } = c.network.links[0];
   const arms = [a, b].map((e) => c.network.junctions.find((j) => j.id === e.junction).scenario.approaches.find((x) => x.id === e.arm));
-  assert.ok(Math.abs(arms[0].length_m + arms[1].length_m - 361.8) < 0.5);
-  assert.equal(Math.max(...arms.map((x) => x.shape.length)), 3);
+  assert.ok(Math.abs(arms[0].length_m + arms[1].length_m - 361.8) < 5);   // v0.15: the smoothed curve rounds the bend
+  assert.ok(Math.max(...arms.map((x) => x.shape.length)) >= 3 && Math.max(...arms.map((x) => x.shape.length)) <= 20);   // v0.15: a smoothed curve, capped at 20 points
   ok(c);
 });
 

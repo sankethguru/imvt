@@ -7,7 +7,6 @@ const fx = JSON.parse(readFileSync(new URL("./fixtures/drawn-interchange.json", 
 
 test("ground fills show only with a draw tool and a paused sim", () => {
   assert.equal(shouldShowGroundFills({ tool: "draw", playing: false }), true);
-  assert.equal(shouldShowGroundFills({ tool: "ramp", playing: false }), true);
   assert.equal(shouldShowGroundFills({ tool: "draw", playing: true }), false);
   assert.equal(shouldShowGroundFills({ tool: "select", playing: false }), false);
   assert.equal(shouldShowGroundFills({ tool: "pan" }), false);

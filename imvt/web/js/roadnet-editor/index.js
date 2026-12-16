@@ -1,5 +1,6 @@
 // v0.14 draw roads: the editor. Keeps a RoadDrawing (roadnet/), draws it on the app's Leaflet map, and after every edit
 // recompiles it and hands the Network to the host (opts.onNetwork), which feeds the existing simulation/results pipeline.
+import * as RN from "../roadnet/index.js";
 import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin } from "../roadnet/index.js";
 import { toLatLon, toXY } from "../geo.js";
 import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
@@ -10,6 +11,27 @@ const PANE = { underpass: "rn-under", ground: "rn-ground", flyover: "rn-fly" };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const plen = (pts) => pts.reduce((s, p, i) => (i ? s + dist(pts[i - 1], p) : 0), 0);
+const LEVEL_KEYS = ["ground", "flyover", "underpass"];
+// helpers from the roadnet core, with guarded fallbacks while they are not exported
+const smooth = (pts) => { if (typeof RN.smoothPolyline === "function") { try { const s = RN.smoothPolyline(pts); if (Array.isArray(s) && s.length >= 2) return s; } catch { /* fall through */ } } return pts; };
+const reversed = (d, id) => {
+  if (typeof RN.reverseRoad === "function") return RN.reverseRoad(d, id);
+  const r = d.roads.find((x) => x.id === id);
+  return r ? updateRoad(d, id, { points: r.points.slice().reverse(), lanes_fwd: r.lanes_back, lanes_back: r.lanes_fwd, level: r.level_to || r.level, level_to: r.level_to ? r.level : null }) : d;
+};
+const tidyLevels = (d) => { if (typeof RN.normaliseRoadLevels === "function") { const n = RN.normaliseRoadLevels(d); if (n && Array.isArray(n.roads)) return n; } return d; };
+/** Points `step` metres apart along a polyline, each with the unit direction of travel there. */
+export function samplesAlong(pts, step, first = step / 2) {
+  const out = []; let next = first, acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], s = dist(a, b);
+    if (!s) continue;
+    const ux = (b[0] - a[0]) / s, uy = (b[1] - a[1]) / s;
+    while (next <= acc + s) { const t = next - acc; out.push({ p: [a[0] + ux * t, a[1] + uy * t], u: [ux, uy] }); next += step; }
+    acc += s;
+  }
+  return out;
+}
 const lerpCol = (a, b, t) => { const p = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)); const x = p(a), y = p(b); return `rgb(${x.map((v, i) => Math.round(v + (y[i] - v) * t)).join(",")})`; };
 
 export function createRoadEditor(opts) {
@@ -17,7 +39,7 @@ export function createRoadEditor(opts) {
   const mapWrap = opts.mapWrap;
   let map = null, open = false, d = null, undo = [], redo = [], result = null, selRoad = null, selJ = null, tool = "draw", draft = null;
   let timer = 0, cursor = null, firstCompile = true, fillsShown = true;
-  const defaults = { level: "ground", level_to: "flyover", lanes: 3, oneway: false, speed_kmh: 50, snap: true };
+  const defaults = { level: "ground", level_to: "ground", lanes_fwd: 3, lanes_back: 3, oneway: false, reversed: false, speed_kmh: 50, snap: true };
   const layers = {};
   let chrome = null, panel = null, startEl = null, tip = null, panelToggle = null;
 
@@ -75,7 +97,7 @@ export function createRoadEditor(opts) {
     layers.handles.clearLayers();
     const fills = fillsShown = shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) });
     for (const r of d.roads) {
-      const w = widthPx(r), pts = r.points.map(ll);
+      const w = widthPx(r), sm = smooth(r.points), pts = sm.map(ll);
       const ramp = r.level_to && r.level_to !== r.level;
       const top = (ramp || r.level === "flyover") ? "flyover" : r.level;
       const grp = layers[PANE[ramp ? (r.level === "ground" || r.level_to === "ground" ? "flyover" : r.level) : r.level]];
@@ -89,19 +111,35 @@ export function createRoadEditor(opts) {
         add({ color: "#43535b", opacity: 0.9, weight: w + 4 });
         const n = 10;
         for (let i = 0; i < n; i++) {
-          const a = i / n, b = (i + 1) / n, seg = sliceLine(r.points, a, b).map(ll);
+          const a = i / n, b = (i + 1) / n, seg = sliceLine(sm, a, b).map(ll);
           L.polyline(seg, { pane, color: lerpCol(LEVEL_COL[r.level], LEVEL_COL[r.level_to], (a + b) / 2), opacity: 0.8, weight: w, lineCap: "butt", interactive: false }).addTo(grp);
         }
       } else { add({ color: "#e9eef0", opacity: 0.5, weight: w + 2 }); add({ color: LEVEL_COL.ground, opacity: 0.45, weight: w }); }
       if (fills || ramp || r.level === "flyover") add({ color: "#fff", opacity: 0.8, weight: 1.5, dashArray: r.lanes_back > 0 ? "8 8" : "2 10" });
+      drawArrows(r, sm, pane, grp);
       if (sel) add({ color: "#ff9f1c", opacity: fills || ramp || r.level === "flyover" ? 0.95 : 0.4, weight: w + 6, className: "rn-selected" }).bringToBack();
       L.polyline(pts, { pane, color: "#000", opacity: 0.001, weight: Math.max(w, 18), interactive: true, bubblingMouseEvents: false })
-        .on("click", (e) => { if (tool === "draw" || tool === "ramp") { L.DomEvent.stop(e); addPoint(e.latlng); return; } L.DomEvent.stop(e); selectRoad(r.id); }).addTo(grp);
+        .on("click", (e) => { L.DomEvent.stop(e); if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectAt(e.latlng, r.id); }).addTo(grp);
       if (sel) r.points.forEach((p, i) => {
         L.marker(ll(p), { draggable: true, pane: "markerPane", keyboard: false, icon: L.divIcon({ className: "rn-vtx", iconSize: [16, 16] }) })
           .on("dragend", (e) => { const q = xy(e.target.getLatLng()); const s = defaults.snap ? snapPoint(d, q, { tol: 12 * mpp(), level: r.level, exclude: r.id }).pt : q; commit(moveVertex(d, r.id, i, s)); })
           .on("click", (e) => L.DomEvent.stopPropagation(e)).addTo(layers.handles);
       });
+    }
+  }
+  /** Small chevrons every ~60 m along each carriageway (two-way: one row per side, left-hand traffic), on the road's own pane, never interactive. */
+  function drawArrows(r, sm, pane, grp) {
+    const m = mpp(), lw = r.lane_width_m || 3.5, med = r.median_m || 0;
+    const rows = r.lanes_back > 0 ? [{ side: 1, dir: 1, off: med / 2 + (r.lanes_fwd * lw) / 2 }, { side: -1, dir: -1, off: med / 2 + (r.lanes_back * lw) / 2 }] : [{ side: 0, dir: 1, off: 0 }];
+    const size = clamp(5 * m, 1.2, 6), step = Math.max(60, 46 * m);
+    for (const row of rows) {
+      for (const { p, u } of samplesAlong(sm, step)) {
+        const nx = -u[1] * row.side, ny = u[0] * row.side, c = [p[0] + nx * row.off, p[1] + ny * row.off], v = [u[0] * row.dir, u[1] * row.dir];
+        const tip = [c[0] + v[0] * size, c[1] + v[1] * size], wing = (sg) => [c[0] - v[0] * size * 0.2 - v[1] * sg * size * 0.8, c[1] - v[1] * size * 0.2 + v[0] * sg * size * 0.8];
+        const pl = [ll(wing(1)), ll(tip), ll(wing(-1))];
+        L.polyline(pl, { pane, color: "#15232b", opacity: 0.55, weight: 4.5, lineCap: "round", lineJoin: "round", interactive: false, className: "rn-arrow-halo" }).addTo(grp);
+        L.polyline(pl, { pane, color: "#fff", opacity: 0.95, weight: 2, lineCap: "round", lineJoin: "round", interactive: false, className: "rn-arrow" }).addTo(grp);
+      }
     }
   }
   function sliceLine(pts, a, b) {
@@ -143,19 +181,32 @@ export function createRoadEditor(opts) {
     });
     panelToggle.textContent = `Junctions (${result ? result.junctions.length : 0})`;
   }
-  function showPanel(on) { panel.root.hidden = !on; panelToggle.setAttribute("aria-expanded", on ? "true" : "false"); }
+  const narrow = (px) => typeof matchMedia !== "undefined" && matchMedia(`(max-width: ${px}px)`).matches;
+  /** Keep the junctions panel (and its collapsed button) below Leaflet's top-right zoom / layers / satellite controls. */
+  function placePanel() {
+    if (!map || !panel) return;
+    let top = "";
+    if (!narrow(700)) {
+      top = "70px";
+      const tr = map.getContainer().querySelector(".leaflet-top.leaflet-right"), wr = mapWrap.getBoundingClientRect();
+      if (tr) { const r = tr.getBoundingClientRect(); if (r.height) top = `${Math.max(70, Math.round(r.bottom - wr.top + 8))}px`; }
+    }
+    panel.root.style.top = top; panelToggle.style.top = top;
+  }
+  function showPanel(on) { panel.root.hidden = !on; panelToggle.setAttribute("aria-expanded", on ? "true" : "false"); placePanel(); }
 
   /* ---------- drawing a road ---------- */
-  function startDraft(kind) { draft = { pts: [], kind, level: defaults.level, level_to: kind === "ramp" ? defaults.level_to : null }; syncBar(); }
+  function startDraft() { draft = { pts: [], level: defaults.level, level_to: defaults.level_to }; syncBar(); }
   function snapped(latlng) {
     let p = xy(latlng);
-    // a ramp's later points can join a road at the level it climbs to (its first point joins at its start level); snaps to road ends, vertices and segment interiors
-    const lv = draft ? (draft.kind === "ramp" && draft.pts.length && draft.level_to ? draft.level_to : draft.level) : "ground";
-    if (defaults.snap) p = snapPoint(d, p, { tol: 12 * mpp(), level: lv }).pt;
+    if (!defaults.snap) return p;
+    // the first point joins a road at the "Starts at" level, later points at "Ends at"; failing that, a road at any other level (that is how a ramp is found)
+    const want = draft ? (draft.pts.length ? draft.level_to : draft.level) : "ground", tol = 12 * mpp();
+    for (const lv of [want, ...LEVEL_KEYS.filter((x) => x !== want)]) { const s = snapPoint(d, p, { tol, level: lv }); if (s.snappedTo) return s.pt; }
     return p;
   }
   function addPoint(latlng) {
-    if (!draft) startDraft(tool === "ramp" ? "ramp" : "road");
+    if (!draft) startDraft();
     if (!d.roads.length && !draft.pts.length) { d = setOrigin(d, { lat: latlng.lat, lon: latlng.lng }); opts.onDrawing && opts.onDrawing(d); }   // v0.14.1: a new drawing is anchored at the first click
     const p = snapped(latlng), last = draft.pts[draft.pts.length - 1];
     if (last && dist(last, p) < 1.5) return;
@@ -181,40 +232,68 @@ export function createRoadEditor(opts) {
     const pts = draft.pts;
     if (pts.length < 2) { cancelDraft(); return; }
     const n = d.roads.reduce((m, r) => Math.max(m, Number(String(r.id).replace(/\D/g, "")) || 0), 0) + 1;
-    const ramp = draft.kind === "ramp";
-    const lanes = ramp ? 1 : defaults.lanes;
-    const r = { id: `R${n}`, name: "", points: pts, level: draft.level, level_to: ramp ? (draft.level_to === draft.level ? (draft.level === "ground" ? "flyover" : "ground") : draft.level_to) : null,
-      lanes_fwd: lanes, lanes_back: ramp || defaults.oneway ? 0 : lanes, speed_kmh: defaults.speed_kmh, median_m: 0, lane_width_m: 3.5 };
+    // a road whose ends rest on different levels is a ramp; otherwise the bar's Starts at / Ends at decide (equal = plain road)
+    const e = typeof RN.endLevels === "function" ? RN.endLevels(d, pts, { tol: 12 * mpp() }) : null;
+    let level = draft.level, to = draft.level_to;
+    if (e && e.start && e.end && e.start !== e.end) { level = e.start; to = e.end; }
+    const isRamp = !!to && to !== level;
+    // a new ramp is one-way with one lane (an on/off slip) unless the bar already says one-way; edit it afterwards like any road
+    const lanes_back = isRamp || defaults.oneway ? 0 : defaults.lanes_back, lanes_fwd = isRamp && !defaults.oneway ? 1 : defaults.lanes_fwd;
+    const r = { id: `R${n}`, name: "", points: pts, level, level_to: isRamp ? to : null,
+      lanes_fwd, lanes_back, speed_kmh: defaults.speed_kmh, median_m: 0, lane_width_m: 3.5 };
+    const flip = defaults.reversed; defaults.reversed = false;
     draft = null; layers.draft.clearLayers(); if (tip) { tip.remove(); tip = null; }
     selRoad = null;   // the bar goes back to the settings of the next new road
-    commit(addRoad(d, r));
+    let nd = tidyLevels(addRoad(d, r));
+    if (flip) nd = reversed(nd, r.id);
+    commit(nd);
     if (opts.afterDraw) opts.afterDraw(r);
   }
   function cancelDraft() { draft = null; layers.draft.clearLayers(); if (tip) { tip.remove(); tip = null; } syncBar(); }
+  const segDist = (p, a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy, t = l2 ? clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2, 0, 1) : 0; return Math.hypot(p[0] - a[0] - dx * t, p[1] - a[1] - dy * t); };
+  /** Roads stacked under a click (a flyover above a ground road, a ramp over its carriageway): clicking the same spot again selects the next one down. */
+  function selectAt(latlng, hitId) {
+    const p = xy(latlng), rank = { flyover: 0, ground: 1, underpass: 2 };
+    const under = d.roads.filter((r) => { const sm = smooth(r.points), tol = Math.max(widthPx(r) / 2, 9) * mpp(); return sm.some((q, i) => i && segDist(p, sm[i - 1], q) <= tol); })
+      .sort((a, b) => (rank[a.level_to || a.level] - rank[b.level_to || b.level]) || a.id.localeCompare(b.id));
+    const ids = under.map((r) => r.id); if (!ids.includes(hitId)) ids.unshift(hitId);
+    const i = ids.indexOf(selRoad);
+    selectRoad(i >= 0 ? ids[(i + 1) % ids.length] : ids[0]);
+  }
   function selectRoad(id) { selRoad = id; redrawRoads(); syncBar(); }
   function deleteSel() { if (!selRoad) return; const id = selRoad; selRoad = null; commit(removeRoad(d, id)); }
 
   /* ---------- tools / bar ---------- */
   function setTool(t) {
-    cancelDraft(); tool = t; if (map && d) redrawRoads();
-    if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw" || t === "ramp"); if (t === "draw" || t === "ramp") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
+    cancelDraft(); tool = t; if (t === "draw") selRoad = null; if (map && d) redrawRoads();
+    if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw"); if (t === "draw") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
     syncBar();
   }
+  const isOne = (r) => r.lanes_back === 0;
   function patch(name, v) {
     if (name === "snap") { defaults.snap = v; return; }
     const r = selRoad && road(selRoad);
-    if (draft && (name === "level" || name === "level_to")) { draft[name] = v; if (name === "level") defaults.level = v; else defaults.level_to = v; syncBar(); return; }
+    if (draft && (name === "level" || name === "level_to")) { draft[name] = v; defaults[name] = v; syncBar(); return; }
+    if (name === "reverse") {
+      if (r) { commit(reversed(d, r.id)); return; }
+      defaults.reversed = !defaults.reversed; syncBar(); return;
+    }
     if (r) {
       let p = {};
-      if (name === "lanes") { const n = clamp(r.lanes_fwd + v, 1, 6); p = { lanes_fwd: n, lanes_back: r.lanes_back > 0 ? n : 0 }; }
-      else if (name === "oneway") p = { lanes_back: v ? 0 : r.lanes_fwd };
-      else if (name === "level") p = { level: v, level_to: r.level_to ? (r.level_to === v ? null : r.level_to) : null };
+      const to = r.level_to || r.level;
+      if (name === "lanes_fwd") p = { lanes_fwd: clamp(r.lanes_fwd + v, 1, 6) };
+      else if (name === "lanes_back") p = { lanes_back: clamp(r.lanes_back + v, 1, 6) };
+      else if (name === "oneway") p = v ? { lanes_back: 0 } : { lanes_back: Math.max(1, r.lanes_fwd) };
+      else if (name === "level") p = { level: v, level_to: to === v ? null : to };
       else if (name === "level_to") p = { level_to: v === r.level ? null : v };
       else p = { [name]: v };
-      commit(updateRoad(d, r.id, p));
+      let nd = updateRoad(d, r.id, p);
+      if (name === "level" || name === "level_to") nd = tidyLevels(nd);
+      commit(nd);
       return;
     }
-    if (name === "lanes") defaults.lanes = clamp(defaults.lanes + v, 1, 6);
+    if (name === "lanes_fwd") defaults.lanes_fwd = clamp(defaults.lanes_fwd + v, 1, 6);
+    else if (name === "lanes_back") defaults.lanes_back = clamp(defaults.lanes_back + v, 1, 6);
     else if (name === "oneway") defaults.oneway = v;
     else defaults[name] = v;
     syncBar();
@@ -222,12 +301,17 @@ export function createRoadEditor(opts) {
   function syncBar() {
     if (!chrome) return;
     const P = chrome.parts, r = selRoad && road(selRoad);
-    const src = r ? { level: r.level, level_to: r.level_to || defaults.level_to, lanes: r.lanes_fwd, oneway: r.lanes_back === 0, speed_kmh: r.speed_kmh } : (draft ? { ...defaults, level: draft.level, level_to: draft.level_to || defaults.level_to } : defaults);
-    P.title.textContent = r ? `${label(r)}${r.level_to ? " · ramp" : r.level === "flyover" ? " · flyover" : ""}` : (tool === "ramp" ? "New ramp" : "New road");
-    for (const [v, b] of Object.entries(P.level.btns)) { b.classList.toggle("on", src.level === v); b.setAttribute("aria-pressed", src.level === v ? "true" : "false"); }
-    for (const [v, b] of Object.entries(P.levelTo.btns)) { b.classList.toggle("on", src.level_to === v); b.setAttribute("aria-pressed", src.level_to === v ? "true" : "false"); }
-    P.toLabel.hidden = !((r && r.level_to) || (!r && tool === "ramp"));
-    P.lanesVal.textContent = String(src.lanes); P.oneway.checked = !!src.oneway; P.speed.value = String(src.speed_kmh);
+    const dl = draft || defaults;
+    const src = r ? { level: r.level, level_to: r.level_to || r.level, lanes_fwd: r.lanes_fwd, lanes_back: r.lanes_back, oneway: isOne(r), speed_kmh: r.speed_kmh, reversed: false }
+      : { ...defaults, level: dl.level, level_to: dl.level_to };
+    const ramp = src.level_to !== src.level;
+    P.title.textContent = r ? `${label(r)}${ramp ? " · ramp" : r.level === "flyover" ? " · flyover" : ""}` : "New road";
+    const lit = (btns, val) => { for (const [v, b] of Object.entries(btns)) { b.classList.toggle("on", val === v); b.setAttribute("aria-pressed", val === v ? "true" : "false"); } };
+    lit(P.level.btns, src.level); lit(P.levelTo.btns, src.level_to); lit(P.dir.btns, src.oneway ? "one" : "two");
+    P.lanesFwdVal.textContent = String(src.lanes_fwd); P.lanesBackVal.textContent = String(src.lanes_back);
+    P.lanesFwdLbl.textContent = src.oneway ? "Lanes" : "Lanes →"; P.backField.hidden = !!src.oneway;
+    P.reverse.setAttribute("aria-pressed", src.reversed ? "true" : "false"); P.reverse.classList.toggle("on", !!src.reversed);
+    P.speed.value = String(src.speed_kmh);
     P.finish.hidden = !(draft && draft.pts.length); P.del.hidden = !r;
     for (const [k, b] of Object.entries(chrome.tools)) { b.classList.toggle("on", tool === k); b.setAttribute("aria-pressed", tool === k ? "true" : "false"); }
     P.undo.disabled = !undo.length; P.redo.disabled = !redo.length;
@@ -250,7 +334,7 @@ export function createRoadEditor(opts) {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); doRedo(); }
   };
   const evt = {
-    click: (e) => { if (!open) return; if (tool === "draw" || tool === "ramp") addPoint(e.latlng); else if (tool === "select") selectRoad(null); },
+    click: (e) => { if (!open) return; if (tool === "draw") addPoint(e.latlng); else if (tool === "select") selectRoad(null); },
     dblclick: () => { if (open && draft) finishDraft(); },
     mousemove: (e) => { if (open && draft && draft.pts.length) drawDraft(e.latlng); },
   };
@@ -276,7 +360,7 @@ export function createRoadEditor(opts) {
     map.on(evt);
     if (!drawing && origin) map.setView([origin.lat, origin.lon], 18, { animate: false });
     chrome.parts.guideOn.checked = guide.on; chrome.parts.guideRange.value = String(Math.round(guide.opacity * 100));
-    setGuide(); setTool(t); showPanel(!(typeof matchMedia !== "undefined" && matchMedia("(max-width: 700px)").matches));
+    setGuide(); setTool(t); showPanel(!narrow(1100)); window.addEventListener("resize", placePanel); setTimeout(placePanel, 300);
     map.on("zoomend", redrawRoads);
     redrawRoads(); recompile(emit); syncBar();
     if (drawing && drawing.roads.length) { const b = L.latLngBounds(drawing.roads.flatMap((r) => r.points.map(ll))); if (b.isValid()) map.fitBounds(b.pad(0.3), { animate: false, maxZoom: 19 }); }
@@ -291,7 +375,7 @@ export function createRoadEditor(opts) {
     const tp = map.getPane("tilePane"); if (tp) tp.style.opacity = "";
     document.body.classList.remove("rn-open");
     for (const el of [chrome.rail, chrome.bar, chrome.legend, panel.root, panelToggle]) el.remove();
-    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onKey); window.removeEventListener("resize", placePanel);
     chrome = null; panel = null; d = null; result = null;
   }
   function showStart() {

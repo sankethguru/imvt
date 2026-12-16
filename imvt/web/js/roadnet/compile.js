@@ -1,13 +1,15 @@
 // Compile a RoadDrawing into the existing Network (junctions + links + inflows + turns). See docs/SPEC-v14.md.
 import { validateDrawing, isRamp } from "./drawing.js";
 import { buildGraph } from "./nodes.js";
+import { normaliseRoadLevels } from "./levels.js";
+import { smoothPolyline } from "./smooth.js";
 import { toLatLon, toXY, bearingOfXY } from "../geo.js";
 import { destination } from "../destinations.js";
 import { uniqueArmId } from "../scenario-edit.js";
 import { defaultShares } from "../network-edit.js";
 import { destinations } from "../destinations.js";
 
-export const MAX_JUNCTIONS = 16, MAX_ROADS_PER_JUNCTION = 12, MERGE_ANGLE_DEG = 35, KEEP_ID_M = 15, DEFAULT_VPH_PER_LANE = 600;
+export const MAX_JUNCTIONS = 16, MAX_ROADS_PER_JUNCTION = 12, MERGE_ANGLE_DEG = 45, KEEP_ID_M = 15, DEFAULT_VPH_PER_LANE = 600;
 const MIX = { two_wheeler: 0.2727, car: 0.4545, taxi: 0.0364, auto: 0.0909, bus: 0.0909, truck: 0.0455, bicycle: 0.0091 };
 const PCU = { two_wheeler: 0.5, auto: 1.2, car: 1, taxi: 1, bus: 2.2, truck: 3, bicycle: 0.3 };
 const angleDiff = (a, b) => Math.abs((((b - a) % 360) + 540) % 360 - 180);
@@ -70,6 +72,7 @@ export function compileDrawing(d, { previous = null } = {}) {
   const none = (warnings, junctions = []) => ({ network: null, junctions, boundaries: [], warnings });
   const v = validateDrawing(d);
   if (!v.ok) return none(v.errors);
+  d = normaliseRoadLevels(d);   // old files: a road whose ends rest on different levels becomes a ramp (a copy; the caller's drawing is untouched)
   const g = buildGraph(d);
   const jnodes = g.nodes.filter((n) => n.ends.length >= 3).sort((a, b) => a.x - b.x || a.y - b.y);
   const origin = d.origin;
@@ -116,20 +119,22 @@ export function compileDrawing(d, { previous = null } = {}) {
       const ch = chainOf.get(endId(e));
       if (!ch || ch.loop) continue;
       const { c, side } = ch;
-      const pts = side === "a" ? c.pts : [...c.pts].reverse();
+      c.sm = c.sm || smoothPolyline(c.pts);   // centripetal curve through the clicked points (ends exact)
+      const pts = side === "a" ? c.sm : [...c.sm].reverse();
       const farIsJ = (side === "a" ? c.b.node : c.a.node).ends.length >= 3;
       const total = plen(pts);
       const half = cutAt(pts, farIsJ ? total / 2 : Math.min(total, 2000));
       const len = plen(half);
       const hb = cutAt(pts, Math.min(25, len));
       const tip = hb[hb.length - 1];
+      const t20 = cutAt(pts, Math.min(20, len)), tan20 = t20[t20.length - 1];   // tangent over the first ~20 m (not just the first segment)
       let shape = half.slice(1).filter((p, i, a) => i === a.length - 1 || Math.hypot(p[0] - n.x, p[1] - n.y) >= 4);
       if (shape.length > 20) { const last = shape[shape.length - 1]; shape = Array.from({ length: 19 }, (_, i) => shape[Math.floor((i * (shape.length - 1)) / 19)]); shape.push(last); }
       const piece = e.piece, r = piece.road, into = e.side === "b";
       const lanesIn = into ? r.lanes_fwd : r.lanes_back, lanesOut = into ? r.lanes_back : r.lanes_fwd;
       const farEnd = side === "a" ? c.b.end : c.a.end;
       arms.push({
-        e, chain: ch, farIsJ, farEnd, road: r.id, ramp: isRamp(r),
+        e, chain: ch, farIsJ, farEnd, road: r.id, ramp: isRamp(r), tan: r2(bearingOfXY(tan20[0] - n.x, tan20[1] - n.y)) % 360,
         a: {
           id: "", name: r.name || "", bearing_deg: r2(bearingOfXY(tip[0] - n.x, tip[1] - n.y)) % 360, lanes: lanesIn, exit_lanes: lanesOut,
           lane_width_m: r.lane_width_m, free_left: false, kerb_lane_left_only: false, speed_kmh: r.speed_kmh, parallel_group: null, bus_lane: null,
@@ -142,12 +147,12 @@ export function compileDrawing(d, { previous = null } = {}) {
     const taken = [];
     for (const m of arms) { m.a.id = uniqueArmId(m.a.bearing_deg, taken); taken.push(m.a.id); }
 
-    // merge / diverge: 3 road ends, one a ramp that runs within 35 degrees of one of the others
+    // merge / diverge (from geometry): 3 road ends, one a one-way road or a ramp that runs within 45 degrees (tangent over ~20 m) of one of the others
     let kind = "junction";
     if (arms.length === 3) {
-      for (const R of arms.filter((m) => m.ramp)) {
-        const others = arms.filter((m) => m !== R).sort((p, q) => angleDiff(R.a.bearing_deg, p.a.bearing_deg) - angleDiff(R.a.bearing_deg, q.a.bearing_deg));
-        if (angleDiff(R.a.bearing_deg, others[0].a.bearing_deg) > MERGE_ANGLE_DEG) continue;
+      for (const R of arms.filter((m) => m.ramp || m.a.lanes === 0 || m.a.exit_lanes === 0)) {
+        const others = arms.filter((m) => m !== R).sort((p, q) => angleDiff(R.tan, p.tan) - angleDiff(R.tan, q.tan));
+        if (angleDiff(R.tan, others[0].tan) > MERGE_ANGLE_DEG) continue;
         const k = R.a.lanes > 0 && R.a.exit_lanes === 0 ? "merge" : R.a.exit_lanes > 0 && R.a.lanes === 0 ? "diverge" : null;
         if (!k) continue;
         kind = k;
@@ -176,7 +181,7 @@ export function compileDrawing(d, { previous = null } = {}) {
         if (refs.length) sc.control.phases.push({ name: `${a.id} approach`, green_s: 30, movements: refs });
       }
     }
-    if (kind === "diverge") divergeSplit(sc, arms.find((m) => m.ramp && m.a.exit_lanes > 0 && m.a.lanes === 0).a.id);
+    if (kind === "diverge") divergeSplit(sc, arms.find((m) => m.a.exit_lanes > 0 && m.a.lanes === 0).a.id);
     net.junctions.push({ id: jid, scenario: sc, offset_s: 0 });
     const { lat, lon } = sc;
     junctions.push({

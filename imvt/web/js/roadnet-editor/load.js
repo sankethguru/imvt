@@ -3,7 +3,7 @@ import { compileDrawing } from "../roadnet/index.js";
 
 /** The grey ground/underpass fills duplicate the simulation's own roads, so they only show while a draw tool is active and the sim is paused. */
 export function shouldShowGroundFills({ tool, playing = false } = {}) {
-  return (tool === "draw" || tool === "ramp") && !playing;
+  return tool === "draw" && !playing;
 }
 
 /** A stored Network's junctions in the shape compileDrawing's `previous` expects ({id, level, lat, lon}), so ids stay stable. */

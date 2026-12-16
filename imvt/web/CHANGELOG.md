@@ -7,6 +7,20 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-16
+
+### Changed
+- Draw roads: one Draw road tool. Each end of a road takes the level of the road it snaps to, so a road from a flyover down to a ground road becomes a ramp by itself. "Starts at" and "Ends at" let you change either end.
+- Draw roads: merges and splits are found from the road's shape (a one-way road or ramp joining at a shallow angle), whichever tool drew it.
+- Draw roads: roads are drawn and simulated as smooth curves through the points you click.
+- Draw roads: the Junctions panel sits below the map buttons and folds down to a "Junctions (n)" button.
+
+### Added
+- Draw roads: Two-way / One-way switch, a Reverse button, lanes for each direction, and direction arrows on the road.
+
+### Fixed
+- Draw roads: any road can be selected and edited (lanes, direction, levels) after IMVT has found the junctions; tap again to reach a road under a flyover.
+
 ## [0.14.2] - 2026-12-15
 
 ### Fixed

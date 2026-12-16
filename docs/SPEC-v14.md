@@ -74,3 +74,10 @@ choose Signal → vehicles animate; draw a flyover across it → no new junction
 ## Release
 PM bumps to 0.14.0 and writes the CHANGELOG. Vercel git deployments are paused (`vercel.json`
 `git.deploymentEnabled = false`, user's request 2026-12-15); the home Docker server is unaffected.
+
+## v0.15 additions (roadnet core)
+- `endLevels(d, points, {tol=15, exclude})` -> `{start, end}`: level of the road each end lies on (nearest within `tol`; a ramp counts by its end vertices; a host farther than 3 m only counts if the road points at it), else null. One "Draw road" tool uses it to make ramps.
+- `normaliseRoadLevels(d, {tol=15})` -> new drawing: ends on different levels make a ramp (`level` -> `level_to`); a free end keeps the road's own level; both ends on one level set the road to it. Two-way roads that are not already ramps are left alone. `compileDrawing` applies it to a copy, so old files upgrade.
+- Merge / diverge come from geometry: 3 road ends, one a ramp or one-way, whose tangent over the first ~20 m is within 45 degrees (was a ramp-only check at 35 degrees on a 25 m chord) of another arm. Give way, 20% diverge split, as before.
+- `reverseRoad(d, id)`: points reversed, lanes swapped, ramp levels swapped, `inflows` start/end keys swapped.
+- `smoothPolyline(points, {spacing=5})`: centripetal Catmull-Rom through the clicked points, ends exact. Compile uses it for arm shapes and lengths (shape still capped at 20 points, length 40 to 2000 m); stored points are unchanged.
