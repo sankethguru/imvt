@@ -7,6 +7,17 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
+### Changed
+- Draw roads: junctions IMVT finds get the same shape as the 3-arm and 4-arm templates: zebra crossings, automatic corner radius and clockwise roads.
+- Draw roads: two one-way roads drawn side by side in opposite directions become one divided road with a median.
+- Draw roads: a ramp that comes down near a junction now joins at least 60 m before it, not inside the junction.
+- Draw roads: junctions with three or more roads start as signals with automatic timing (you can change this).
+
+### Added
+- Draw roads: pick a junction, then a road, to open the same road panel as the template editor (free left, bus lane, flare, zebra, dividers, corner radius, flyover). Your settings and the junction's control are kept when IMVT rebuilds the junctions.
+
 ## [0.15.2] - 2026-12-16
 
 ### Added

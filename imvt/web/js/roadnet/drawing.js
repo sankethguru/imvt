@@ -63,6 +63,7 @@ export function removeRoad(d, id) {
   const n = clone(d);
   n.roads = n.roads.filter((r) => r.id !== id);
   for (const k of Object.keys(n.inflows || {})) if (k.startsWith(`${id}:`)) delete n.inflows[k];
+  for (const j of Object.values(n.junctions || {})) if (j && j.arms) delete j.arms[id];   // v0.16: the road's junction settings go with it
   return n;
 }
 export function moveVertex(d, id, idx, pt) {

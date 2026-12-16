@@ -102,10 +102,13 @@ export function renderPanel(root, result, selKey, cb) {
         h("div", { className: "rn-jh" }, h("span", { className: `rn-jb ${auto ? "auto" : ""}`, text: j.id }), h("span", { className: "rn-jt", text: `${j.id} · ${sub}` })),
         auto ? h("p", { className: "rn-jn", text: j.kind === "merge" ? "The ramp gives way to the main road. No signal needed." : "Traffic leaves onto the ramp (20% by default). No signal needed." })
           : h("div", {},
-            j.needsSetup ? h("p", { className: "rn-jn warn", text: "Not set up yet" }) : null,
+            j.controlAuto ? h("p", { className: "rn-jn rn-auto", text: "Signal · automatic timing. Pick a control below to confirm or change it." }) : j.needsSetup ? h("p", { className: "rn-jn warn", text: "Not set up yet" }) : null,
             h("div", { className: "rn-jc", role: "group", "aria-label": `How is ${j.id} controlled?` },
               CONTROLS.map(([v, t]) => h("button", { type: "button", "data-control": v, className: j.control === v && !j.needsSetup ? "on" : "", "aria-pressed": j.control === v && !j.needsSetup ? "true" : "false", text: t, onclick: (e) => { e.stopPropagation(); cb.choose(j.key, v); } }))),
-            !j.needsSetup ? h("button", { type: "button", className: "rn-jlink", text: "Turn percentages…", onclick: (e) => { e.stopPropagation(); cb.traffic(j.id); } }) : null));
+            !j.needsSetup ? h("button", { type: "button", className: "rn-jlink", text: "Turn percentages…", onclick: (e) => { e.stopPropagation(); cb.traffic(j.id); } }) : null,
+            j.key === selKey && cb.arm ? h("div", { className: "rn-arms", role: "group", "aria-label": `Roads at ${j.id}` },
+              h("span", { className: "rn-arms-l", text: "Road settings:" }),
+              Object.keys(j.armRoads || {}).map((id) => h("button", { type: "button", className: `rn-arm${cb.armSel === id ? " on" : ""}`, "data-arm": id, "aria-pressed": cb.armSel === id ? "true" : "false", title: `Open the road panel for ${id}: free left, bus lane, flare, zebra, divider, lanes, flyover`, text: id, onclick: (e) => { e.stopPropagation(); cb.arm(id); } }))) : null));
     }) : [h("p", { className: "rn-jn", text: "None yet. Draw two roads that cross to see one." })]),
     h("p", { className: "rn-pl", text: "Roads on different levels pass over or under each other without a junction." }),
     h("div", { className: "rn-pf" },

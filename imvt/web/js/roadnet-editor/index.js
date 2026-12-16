@@ -1,10 +1,12 @@
 // v0.14 draw roads: the editor. Keeps a RoadDrawing (roadnet/), draws it on the app's Leaflet map, and after every edit
 // recompiles it and hands the Network to the host (opts.onNetwork), which feeds the existing simulation/results pipeline.
 import * as RN from "../roadnet/index.js";
-import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin, splitRoadsAtNodes, splitRoadAt, moveNode, junctionBranches, deleteJunction } from "../roadnet/index.js";
+import { emptyDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint, compileDrawing, setOrigin, splitRoadsAtNodes, splitRoadAt, moveNode, junctionBranches, deleteJunction, spaceRamps } from "../roadnet/index.js";
 import { toLatLon, toXY } from "../geo.js";
 import { h, buildChrome, renderPanel, buildStart } from "./ui.js";
 import { shouldShowGroundFills, previousJunctions } from "./load.js";
+import { ARM_OVERRIDE_FIELDS } from "../roadnet/compile.js";
+import { getGradeSep } from "../scenario-edit.js";
 
 const LEVEL_COL = { ground: "#5b6b73", flyover: "#dfe7ea", underpass: "#27343b" };
 const PANE = { underpass: "rn-under", ground: "rn-ground", flyover: "rn-fly" };
@@ -42,6 +44,8 @@ export function createRoadEditor(opts) {
   const defaults = { level: "ground", level_to: "ground", lanes_fwd: 3, lanes_back: 3, oneway: false, reversed: false, speed_kmh: 50, snap: true };
   const layers = {};
   let chrome = null, panel = null, startEl = null, tip = null, panelToggle = null;
+  // v0.16: the template road panel for the selected junction (map-editor.js with opts.drawn); its edits become drawing.junctions[key].arms[roadId]
+  let jEd = null, pend = null, jArm = null, ctlSnaps = {};
 
   const levels = () => ((selRoad && road(selRoad)) || defaults);
   const road = (id) => (d ? d.roads.find((r) => r.id === id) : null);
@@ -58,7 +62,7 @@ export function createRoadEditor(opts) {
     changed();
   }
   /** An edit that adds or moves roads: roads are cut into pieces at the junction nodes they now pass through. */
-  const commitGeom = (nd, o) => commit(splitRoadsAtNodes(nd), o);
+  const commitGeom = (nd, o) => commit(spaceRamps(splitRoadsAtNodes(nd)), o);   // v0.16: and ramps that merge within 60 m of a junction slide upstream
   function changed({ emit = true } = {}) {
     redrawRoads(); syncBar();
     clearTimeout(timer);
@@ -70,18 +74,18 @@ export function createRoadEditor(opts) {
     let res;
     try { res = compileDrawing(d, { previous: result }); } catch (e) { console.warn("compile failed", e); toast("Could not read this drawing: " + e.message, { kind: "error", key: "rn" }); return; }
     const before = new Set(((result && result.junctions) || []).filter((j) => j.kind === "junction").map((j) => j.key));
-    result = res;
+    result = res; pend = null; ctlSnaps = ctlSnapsOf(res);
     const fresh = res.junctions.filter((j) => j.kind === "junction" && !before.has(j.key));
-    if (!firstCompile && emit) for (const j of fresh) toast(`Found a new junction ${j.id}. Choose how it’s controlled.`, { kind: "info", key: "rn-new", actions: [{ label: "Choose", onClick: () => { selJ = j.key; showPanel(true); drawPanel(); } }] });
+    if (!firstCompile && emit) for (const j of fresh) toast(`Found a new junction ${j.id}. Choose how it’s controlled.`, { kind: "info", key: "rn-new", actions: [{ label: "Choose", onClick: () => { chooseJ(j.key); showPanel(true); } }] });
     firstCompile = false;
     for (const w of res.warnings || []) if (typeof w === "string" && /error|invalid/i.test(w)) console.warn(w);
-    drawMarkers(); drawPanel();
+    drawMarkers(); drawPanel(); syncJunctionEditor();
     if (JSON.stringify(res.ramps || []) !== rampSig) { rampSig = JSON.stringify(res.ramps || []); redrawRoads(); }
     if (emit && opts.onNetwork) opts.onNetwork(res.network || null, res);
     opts.onDrawing && opts.onDrawing(d);
   }
-  const doUndo = () => { if (!undo.length) return; redo.push(d); d = undo.pop(); selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
-  const doRedo = () => { if (!redo.length) return; undo.push(d); d = redo.pop(); selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
+  const doUndo = () => { if (!undo.length) return; redo.push(d); d = undo.pop(); pend = null; selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
+  const doRedo = () => { if (!redo.length) return; undo.push(d); d = redo.pop(); pend = null; selRoad = selRoad && road(selRoad) ? selRoad : null; changed(); };
 
   /* ---------- map layers ---------- */
   function ensureLayers() {
@@ -176,7 +180,7 @@ export function createRoadEditor(opts) {
         ? `<span class="rn-dia" aria-hidden="true"></span><span class="rn-mt">${j.kind === "merge" ? "Merge" : "Diverge"}</span>`
         : `<span class="rn-badge">${j.id}</span>${setup ? '<span class="rn-setup">Set up</span>' : ""}`;
       L.marker([j.lat, j.lon], { pane: "markerPane", keyboard: false, draggable: tool === "select", icon: L.divIcon({ className: `rn-jm ${auto ? "auto" : ""}`, html, iconSize: [0, 0] }), zIndexOffset: 500 })
-        .on("click", (e) => { L.DomEvent.stopPropagation(e); selJ = j.key; showPanel(true); drawPanel(); })
+        .on("click", (e) => { L.DomEvent.stopPropagation(e); chooseJ(j.key); showPanel(true); })
         .on("dragend", (e) => moveJunction(j, e.target.getLatLng())).addTo(layers.mark);
     }
     for (const b of result.boundaries || []) {
@@ -222,11 +226,80 @@ export function createRoadEditor(opts) {
     toast("Road split. Each piece now has its own lanes and direction.", { kind: "info", key: "rn" });
   }
   function startSplit() { if (!selRoad) return; splitting = !splitting; syncBar(); if (splitting) toast("Click the road where it should split.", { kind: "info", key: "rn" }); }
+  /* ---------- v0.16: the template road panel for the selected junction ---------- */
+  const ctlSnap = (c) => JSON.stringify({ t: c && c.type, p: c && c.phases, a: c && c.amber_s, r: c && c.all_red_s, u: !!(c && c.auto_timing) });
+  const ctlSnapsOf = (res) => Object.fromEntries(((res && res.network && res.network.junctions) || []).map((j) => [j.id, ctlSnap(j.scenario.control)]));
+  const jInfo = () => (selJ && result && result.junctions ? result.junctions.find((x) => x.key === selJ) || null : null);
+  const compiledSc = () => { const j = jInfo(); const nj = j && result.network && result.network.junctions.find((x) => x.id === j.id); return nj ? nj.scenario : null; };
+  const edScenario = () => pend || compiledSc();
+  const norm = (f, v) => (f === "zebra" ? v !== false : v === undefined ? null : v);
+  const armField = (a, f) => norm(f, f === "grade_sep" ? getGradeSep(a) : a[f]);
+  /** Edits made in the template panel -> the drawing: per-road overrides (whitelisted fields that changed) and the junction's control. One undo step. */
+  function onArmEdit(sc) {
+    let j = jInfo();
+    const base = edScenario();
+    if (!j || !base || !sc || sc === base) return;
+    pend = sc;
+    let dd = d;
+    const ids = Object.values(j.armRoads || {});
+    if (new Set(ids).size !== ids.length) {   // a road that runs through the junction is one road object: cut it first so each arm has its own id
+      dd = splitRoadsAtNodes(d);
+      const again = compileDrawing(dd, { previous: result });
+      j = (again.junctions || []).find((x) => x.key === j.key) || j;
+    }
+    const setup = { ...((dd.junctions || {})[j.key] || {}) }, arms = { ...(setup.arms || {}) };
+    let touched = false;
+    for (const a of sc.approaches || []) {
+      const b = (base.approaches || []).find((x) => x.id === a.id), rid = j.armRoads && j.armRoads[a.id];
+      if (!b || !rid) continue;
+      const patch = {};
+      for (const f of ARM_OVERRIDE_FIELDS) if (JSON.stringify(armField(a, f)) !== JSON.stringify(armField(b, f))) patch[f] = f === "zebra" ? a.zebra !== false : f === "grade_sep" ? getGradeSep(a) : (a[f] === undefined ? null : JSON.parse(JSON.stringify(a[f])));
+      if (Object.keys(patch).length) { arms[rid] = { ...(arms[rid] || {}), ...patch }; touched = true; }
+    }
+    const c = sc.control || {}, c0 = base.control || {};
+    if (ctlSnap(c) !== ctlSnap(c0)) {
+      setup.control = c.type;
+      if (c.type === "signal") { setup.phases = JSON.parse(JSON.stringify(c.phases || [])); setup.amber_s = c.amber_s; setup.all_red_s = c.all_red_s; setup.auto_timing = !!c.auto_timing; }
+      touched = true;
+    }
+    if (!touched) { drawPanel(); return; }
+    setup.arms = arms;
+    commit({ ...dd, junctions: { ...(dd.junctions || {}), [j.key]: setup } });
+  }
+  function ensureJunctionEditor() {
+    if (jEd || !opts.createJunctionEditor || !map) return jEd;
+    try {
+      jEd = opts.createJunctionEditor(map, edScenario, onArmEdit, {
+        extraHistory: { canUndo: () => undo.length > 0, canRedo: () => redo.length > 0, undo: doUndo, redo: doRedo },
+        onSelect: (id) => { jArm = id || null; if (id) { selRoad = null; redrawRoads(); syncBar(); } drawPanel(); },
+      }) || null;
+    } catch (e) { console.warn("junction road panel unavailable", e); jEd = null; }
+    return jEd;
+  }
+  /** Show the template road panel while a real junction is selected and the Select tool is active; hide it otherwise. */
+  function syncJunctionEditor() {
+    const j = jInfo(), want = !!(j && j.kind === "junction" && result.network && tool === "select" && open && opts.createJunctionEditor);
+    if (want) { if (!ensureJunctionEditor()) return; jEd.setVisible(true); jEd.refresh(); }
+    else if (jEd) { jEd.select(null); jEd.setVisible(false); jArm = null; }
+  }
+  function chooseJ(key) { if (jEd && selJ !== key) jEd.select(null); selJ = key; if (tool !== "select") setTool("select"); drawPanel(); syncJunctionEditor(); }   // choosing a junction to edit switches to the Select tool
+  /** The host reports a junction's control after the signal plan or control was edited elsewhere: keep it in the drawing. */
+  function noteControl(jid, ctl) {
+    if (!open || !result || !ctl) return;
+    const j = (result.junctions || []).find((x) => x.id === jid);
+    if (!j || j.kind !== "junction" || ctlSnap(ctl) === ctlSnaps[jid]) return;
+    const setup = { ...((d.junctions || {})[j.key] || {}), control: ctl.type };
+    if (ctl.type === "signal") { setup.phases = JSON.parse(JSON.stringify(ctl.phases || [])); setup.amber_s = ctl.amber_s; setup.all_red_s = ctl.all_red_s; setup.auto_timing = !!ctl.auto_timing; }
+    ctlSnaps[jid] = ctlSnap(ctl);
+    commit({ ...d, junctions: { ...(d.junctions || {}), [j.key]: setup } });
+  }
   function drawPanel() {
     if (!panel) return;
     renderPanel(panel.body, result, selJ, {
       choose: (key, control) => { const nd = { ...d, junctions: { ...(d.junctions || {}), [key]: { ...((d.junctions || {})[key] || {}), control } } }; commit(nd); },
-      select: (key) => { selJ = key; drawPanel(); const j = result.junctions.find((x) => x.key === key); if (j) map.panTo([j.lat, j.lon], { animate: false }); },
+      select: (key) => { chooseJ(key); const j = result.junctions.find((x) => x.key === key); if (j) map.panTo([j.lat, j.lon], { animate: false }); },
+      arm: (id) => { if (jEd) { jEd.select(null); jEd.select(id); } },
+      armSel: jArm,
       traffic: (id) => opts.onTraffic && opts.onTraffic(id),
       keep: () => showPanel(false),
     });
@@ -311,12 +384,12 @@ export function createRoadEditor(opts) {
     const i = ids.indexOf(selRoad);
     selectRoad(i >= 0 ? ids[(i + 1) % ids.length] : ids[0]);
   }
-  function selectRoad(id) { splitting = false; selRoad = id; redrawRoads(); syncBar(); }
+  function selectRoad(id) { splitting = false; selRoad = id; if (id && jEd && jEd.getSelected()) jEd.select(null); redrawRoads(); syncBar(); }
   function deleteSel() { if (!selRoad) return; const id = selRoad; selRoad = null; commit(removeRoad(d, id)); }
 
   /* ---------- tools / bar ---------- */
   function setTool(t) {
-    cancelDraft(); splitting = false; tool = t; if (t === "draw") selRoad = null; if (map && d) { redrawRoads(); drawMarkers(); }
+    cancelDraft(); splitting = false; tool = t; if (t === "draw") selRoad = null; if (map && d) { redrawRoads(); drawMarkers(); syncJunctionEditor(); }
     if (map) { const c = map.getContainer(); c.classList.toggle("rn-drawing", t === "draw"); if (t === "draw") map.doubleClickZoom.disable(); else map.doubleClickZoom.enable(); }
     syncBar();
   }
@@ -423,6 +496,7 @@ export function createRoadEditor(opts) {
   function close() {
     if (!open) return;
     open = false; clearTimeout(timer); cancelDraft();
+    if (jEd) { try { jEd.destroy(); } catch { /* ignore */ } jEd = null; } pend = null; jArm = null;
     map.off(evt); map.off("zoomend", redrawRoads);
     for (const g of Object.values(layers)) g.clearLayers();
     const c = map.getContainer(); c.classList.remove("rn-open", "rn-noguide", "rn-drawing"); map.doubleClickZoom.enable();
@@ -443,7 +517,7 @@ export function createRoadEditor(opts) {
   return {
     open: openEditor, close, deleteJunction: removeJunction, undo: doUndo, redo: doRedo, isOpen: () => open, showStart, hideStart,
     refresh: () => { if (open && d && shouldShowGroundFills({ tool, playing: !!(opts.isPlaying && opts.isPlaying()) }) !== fillsShown) redrawRoads(); },
-    drawing: () => d, result: () => result, flush: () => { clearTimeout(timer); recompile(true); },
-    _debug: { setTool, finishDraft },
+    drawing: () => d, result: () => result, noteControl, junctionEditor: () => jEd, flush: () => { clearTimeout(timer); recompile(true); },
+    _debug: { setTool, finishDraft, setRoad: (id, patch) => commit(updateRoad(d, id, patch)) },
   };
 }

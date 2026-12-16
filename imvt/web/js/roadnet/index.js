@@ -11,7 +11,7 @@
 export { emptyDrawing, validateDrawing, addRoad, updateRoad, removeRoad, moveVertex, snapPoint } from './drawing.js';
 export { findNodes, nodeKey } from './nodes.js';
 export { isRamp } from "./drawing.js";
-export { compileDrawing } from './compile.js';
+export { compileDrawing, spaceRamps } from './compile.js';
 export { MAX_JUNCTIONS } from './compile.js';
 export { setOrigin, recentreDrawing, ORIGIN_FAR_M } from "./origin.js";
 export { endLevels, normaliseRoadLevels, reverseRoad, LEVEL_TOL } from "./levels.js";

@@ -1029,3 +1029,11 @@ body.rn-open .empty-hint { display: none; }
   .net-pen-end.snap, .net-pen-centre.snap { background: #2BB673; }
 }
 .net-pen-line { filter: drop-shadow(0 0 2px rgba(255, 255, 255, .9)); }
+
+/* v0.16 draw roads: the selected junction's road buttons (they open the template road panel) */
+.rn-arms { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px; }
+.rn-arms-l { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.rn-arm { min-width: 36px; min-height: 32px; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.rn-arm.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.rn-arm:focus-visible { outline: 3px solid #f5a623; outline-offset: 1px; }
+.rn-auto { color: var(--text); }

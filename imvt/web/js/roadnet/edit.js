@@ -21,6 +21,24 @@ function remapInflows(n, oldId, firstId, lastId) {
   }
 }
 
+/** v0.16: per-road junction settings (junctions[key].arms[roadId]) follow a road that was cut: they go to the piece that ends at that junction's node. */
+function remapArmOverrides(n, oldId, pieces) {
+  for (const [key, setup] of Object.entries(n.junctions || {})) {
+    const ov = setup && setup.arms && setup.arms[oldId];
+    if (!ov) continue;
+    const m = /^\w+@(-?\d+),(-?\d+)/.exec(key);
+    delete setup.arms[oldId];
+    if (!m) continue;
+    const at = [Number(m[1]), Number(m[2])];
+    let best = null;
+    for (const p of pieces) {
+      const dd = Math.min(dist(at, p.points[0]), dist(at, p.points[p.points.length - 1]));
+      if (!best || dd < best.dd) best = { dd, id: p.id };
+    }
+    if (best && best.dd <= 8) setup.arms[best.id] = ov;   // a setting for a road that no longer reaches the node is dropped
+  }
+}
+
 /**
  * Cut every road at the junction nodes on its interior (crossings, T joins, merges, diverges) into separate roads with new ids and the
  * same properties. Inflow keys follow the road ends. Returns `d` itself when nothing needs cutting; otherwise a new drawing. Idempotent.
@@ -49,6 +67,7 @@ export function splitRoadsAtNodes(d) {
     const ids = parts.map(() => next());
     parts.forEach((points, i) => n.roads.push({ ...clone(r), id: ids[i], points }));
     remapInflows(n, r.id, ids[0], ids[ids.length - 1]);
+    remapArmOverrides(n, r.id, parts.map((points, i) => ({ id: ids[i], points })));
   }
   return n;
 }
@@ -72,6 +91,7 @@ export function splitRoadAt(d, id, pt, { minEnd = 5 } = {}) {
   const k = n.roads.findIndex((x) => x.id === id);
   n.roads.splice(k, 1, { ...clone(r), id: ia, points: A }, { ...clone(r), id: ib, points: B });
   remapInflows(n, id, ia, ib);
+  remapArmOverrides(n, id, [{ id: ia, points: A }, { id: ib, points: B }]);
   return { drawing: n, ids: [ia, ib] };
 }
 

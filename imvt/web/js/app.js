@@ -220,6 +220,7 @@ function syncCore(key) {
 function commit(key, sc, { table = false, rerender = false, traffic = false } = {}) {
   if (sc) { pruneSplits(sc); PG.ensureExplicit(sc); }   // a split may not name a road that was deleted; grouping stays explicit
   state.scenarios[key] = sc;
+  if (state.drawing && key === "baseline" && draw && draw.isOpen() && sc && sc.control) draw.noteControl(state.activeJ, sc.control);   // v0.16: a signal plan / control edit stays in the drawing
   const net = state.networks[key];
   if (net && !traffic) reconcileTraffic(net);
   syncCore(key);
@@ -2456,6 +2457,8 @@ function drawEditor() {
     onDrawing: (d) => { state.drawing = d; save(); },
     onGuide: (g) => { state.drawGuide = g; },
     onNetwork: applyDrawnNetwork,
+    // v0.16: the template road panel (map-editor.js) for the selected junction; its edits become per-road settings in the drawing
+    createJunctionEditor: (map, getSc, setSc, extra) => (mods.mapEditor && mods.mapEditor.createMapEditor ? mods.mapEditor.createMapEditor(map, getSc, setSc, { L, drawn: true, cardParent: $("road-dock"), ...extra }) : null),
     confirm: (o) => confirmDialog(o),
     isPlaying: () => { const c = anyCore(); return !!(c && c.playing); },
     onTraffic: (id) => { setActiveJunction(id, { pan: false }); const t = $("traffic"); if (t) { t.open = true; renderTrafficIfOpen(); t.scrollIntoView({ block: "nearest" }); } },

@@ -117,6 +117,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   let centreMarker = null, ringMarker = null, ringCircle = null;
   let ghost = null;
   let build = null;            // Build palette (build.js), created below
+  // v0.16: opts.drawn = this editor serves a junction of Draw roads: only the road card is used (no tool rail, no geometry handles, no delete);
+  // geometry comes from the drawing, undo / redo are the drawing's (opts.extraHistory).
+  const drawn = !!opts.drawn;
 
   const paneStyle = (name, z, events) => { const p = map.getPane(name) || map.createPane(name); p.style.zIndex = z; p.style.pointerEvents = events; return p; };
   paneStyle("imvt-roads", 385, "none");
@@ -179,8 +182,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   // v0.15.2: opts.extraHistory = { canUndo, canRedo, undo, redo } lets network-level edits (the Draw road pen) share the Undo / Redo buttons;
   // this editor's own steps come first, then those.
   const xh = () => opts.extraHistory || null;
-  function undo() { const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } else if (xh() && xh().canUndo()) xh().undo(); }
-  function redo() { const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } else if (xh() && xh().canRedo()) xh().redo(); }
+  function undo() { if (drawn) { if (xh() && xh().canUndo()) xh().undo(); return; } const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } else if (xh() && xh().canUndo()) xh().undo(); }
+  function redo() { if (drawn) { if (xh() && xh().canRedo()) xh().redo(); return; } const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } else if (xh() && xh().canRedo()) xh().redo(); }
 
   /* ---------- drawing ---------- */
   function render() {
@@ -287,7 +290,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   function placeHandles() {
     if (!geom) return clearHandles();
     const o = origin();
-    const showJoin = (a) => !geom.roundabout && (tool === "move" || tool === "rotate" || (tool === "select" && a.id === selected));
+    const showJoin = (a) => !drawn && !geom.roundabout && (tool === "move" || tool === "rotate" || (tool === "select" && a.id === selected));
     const key = `${tool}|${selected}|${geom.arms.map((a) => a.id).join(",")}|${centreMode}|${selected && tool === "select" && geom.arms.some((a) => a.id === selected && a.busLane) ? "bus" : ""}|${geom.roundabout && tool === "select" ? "rb" : ""}|${selected && tool === "select" ? laneChangeKey() : ""}`;
     if (key !== handleKey && !gesture) {
       clearHandles();
@@ -296,10 +299,10 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         if (tool === "move" || tool === "rotate" || tool === "build") continue;
         const isSel = a.id === selected;
         const m = L.marker([0, 0], {
-          draggable: isSel && tool === "select", keyboard: false, autoPan: false, zIndexOffset: isSel ? 1000 : 0,
+          draggable: isSel && tool === "select" && !drawn, keyboard: false, autoPan: false, zIndexOffset: isSel ? 1000 : 0,
           icon: L.divIcon({ className: "ime-end-wrap", html: `<div class="ime-end${isSel ? " ime-handle" : ""}" title="${isSel ? "Drag to move the end of the road (turn and resize). Arrow keys turn it 0.5°, Shift 0.1°; Alt+arrows move it 1 m." : "Select road " + esc(a.id)}"><span>${isSel ? arrowSvg : ""}</span></div>`, iconSize: [48, 48], iconAnchor: [24, 24] }),
         });
-        if (isSel) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
+        if (isSel && !drawn) wireEndHandle(m, a.id); else m.on("click", () => { if (tool === "select") select(a.id); });
         markers.set(a.id, m);
         gHandles.addLayer(m);
       }
@@ -489,7 +492,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const armDef = () => scenario()?.approaches.find((x) => x.id === selected);
 
   function placeBreakpoints() {
-    const def = selected && tool === "select" && geom ? armDef() : null;
+    const def = selected && tool === "select" && geom && !drawn ? armDef() : null;
     const a = def && geom.arms.find((x) => x.id === selected);
     if (!a) { if (bpKey) { gBp.clearLayers(); bpKey = ""; } return; }
     if (gesture) return;
@@ -1018,6 +1021,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     h("span", { class: "ime-sep" }),
     mkBtn("undo", ICONS.undo, "Undo", "Undo (Ctrl+Z)", undo),
     mkBtn("redo", ICONS.redo, "Redo", "Redo (Ctrl+Shift+Z)", redo));
+  if (drawn) toolbarEl.style.display = "none";
   L.DomEvent.disableClickPropagation(toolbarEl);
   L.DomEvent.disableScrollPropagation(toolbarEl);
   const ToolbarCtl = L.Control.extend({ onAdd() { return toolbarEl; } });
@@ -1038,7 +1042,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
 
   /* ---------- road card ---------- */
-  const cardEl = h("div", { class: "ime-card", role: "dialog", "aria-label": "Road settings", hidden: true });
+  const cardEl = h("div", { class: `ime-card${drawn ? " ime-drawn" : ""}`, role: "dialog", "aria-label": "Road settings", hidden: true });
   (opts.cardParent || container).append(cardEl);
   L.DomEvent.disableClickPropagation(cardEl);
   L.DomEvent.disableScrollPropagation(cardEl);
@@ -1053,6 +1057,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui[key] = options.map(([val, text]) => h("button", { type: "button", class: "ime-seg", "data-val": val, "aria-pressed": "false", onclick: () => onPick(val), text }));
     return h("div", { class: "ime-row col" }, h("span", { class: "ime-lbl", text: label }), h("div", { class: "ime-segs", role: "group", "aria-label": label }, ui[key]));
   };
+  const tagged = (el, cls) => { el.classList.add(cls); return el; };
   const arm = () => scenario()?.approaches.find((a) => a.id === selected);
   const entryN = (a) => (a.exit_only ? 0 : a.lanes);
 
@@ -1122,7 +1127,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
         stepper("in", "Lanes in", () => lanes("entry", -1), () => lanes("entry", 1)),
         stepper("out", "Lanes out", () => lanes("exit", -1), () => lanes("exit", 1))),
       medianRow,
-      seg("way", "Traffic", [["both", "Two-way"], ["entry", "Entry only"], ["exit", "Exit only"]], (v) => commit(E.setOneWay(scenario(), selected, v), "Another road must still allow entry.")),
+      tagged(seg("way", "Traffic", [["both", "Two-way"], ["entry", "Entry only"], ["exit", "Exit only"]], (v) => commit(E.setOneWay(scenario(), selected, v), "Another road must still allow entry.")), "ime-way-row"),
       h("label", { class: "ime-row ime-switch ime-free-left-row", title: "The left turn may go without waiting for the signal, giving way to conflicting traffic, through the normal junction corner (no slip road)" },
         h("span", { class: "ime-lbl", text: "Free left (turn without waiting for the signal)" }), ui.freeLeft),
       ui.kerbRow = h("label", { class: "ime-row ime-switch ime-kerb-row", title: "The kerbside entry lane carries only left turns; through and right traffic use the other lanes" },
@@ -1300,7 +1305,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     if (document.activeElement !== ui.name) ui.name.value = a.name || "";
     const way = E.getOneWay(a);
     const curved = !!(a.shape && a.shape.length);
-    ui.sub.textContent = `${compassLabel(a.bearing_deg)} · ` + (curved ? `${a.length_m} m long · ${a.shape.length} bend point${a.shape.length === 1 ? "" : "s"} · drag the blue handle to move the end` : "drag the blue handle to turn or resize; arrow keys turn it 0.5°");
+    ui.sub.textContent = drawn ? `${compassLabel(a.bearing_deg)} · ${Math.round(a.length_m)} m from the junction · the shape comes from the drawn road` : `${compassLabel(a.bearing_deg)} · ` + (curved ? `${a.length_m} m long · ${a.shape.length} bend point${a.shape.length === 1 ? "" : "s"} · drag the blue handle to move the end` : "drag the blue handle to turn or resize; arrow keys turn it 0.5°");
     ui.straighten.hidden = !curved; ui.lenRow.hidden = curved;
     if (document.activeElement !== ui.bearing) ui.bearing.value = fmtBearing(a.bearing_deg);
     if (document.activeElement !== ui.speed) ui.speed.value = String(Math.round(a.speed_kmh ?? E.DEFAULT_SPEED_KMH));
@@ -1373,8 +1378,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
-    else if ((e.key === "Delete" || e.key === "Backspace") && selected) { e.preventDefault(); requestDelete(); }
-    else if (e.key.startsWith("Arrow") && nudge(e)) e.preventDefault();
+    else if ((e.key === "Delete" || e.key === "Backspace") && selected && !drawn) { e.preventDefault(); requestDelete(); }
+    else if (e.key.startsWith("Arrow") && !drawn && nudge(e)) e.preventDefault();
     else if (e.key === "Escape") { if (tool !== "select") setTool("select"); else select(null); }
   }
   document.addEventListener("keydown", onKey);
@@ -1430,7 +1435,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     refresh() { render(); syncCard(); updateToolbar(); },
     /** Forget undo history (call when a different junction is loaded). */
     resetHistory() { history.clear(); updateToolbar(); },
-    setVisible(v) { visible = !!v; toolbarEl.style.display = v ? "" : "none"; if (!v) { hideCard(); if (tool === "build") setTool("select"); if (build) build.clearSelection(); } render(); if (v && selected) buildCard(); updateHint(); },
+    setVisible(v) { visible = !!v; toolbarEl.style.display = v && !drawn ? "" : "none"; if (!v) { hideCard(); if (tool === "build") setTool("select"); if (build) build.clearSelection(); } render(); if (v && selected) buildCard(); updateHint(); },
     toolbarEl, cardEl, setExtraActive,
     /** Snap angles: 0 (Off, default), 1 or 5 degrees. */
     setSnap, getSnap: () => snapMode,

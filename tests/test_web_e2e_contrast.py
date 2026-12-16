@@ -394,6 +394,13 @@ def drive_draw_roads(pg, au, mobile):
     pg.click(".rn-j[data-kind=junction] [data-control=signal]")
     pg.wait_for_timeout(600)
     au.check("draw-roads-signal")
+    # v0.16: the junction's road buttons and the template road panel docked beside the map
+    pg.click(".rn-j[data-kind=junction] .rn-jh")
+    pg.wait_for_selector(".rn-arm", timeout=5000)
+    pg.click(".rn-arm >> nth=0")
+    pg.wait_for_selector(".road-dock .ime-card:not([hidden])", timeout=5000)
+    pg.wait_for_timeout(300)
+    au.check("draw-roads-road-panel")
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])

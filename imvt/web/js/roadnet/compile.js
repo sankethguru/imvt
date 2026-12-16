@@ -5,10 +5,15 @@ import { normaliseRoadLevels } from "./levels.js";
 import { smoothPolyline } from "./smooth.js";
 import { toLatLon, toXY, bearingOfXY } from "../geo.js";
 import { destination } from "../destinations.js";
-import { uniqueArmId } from "../scenario-edit.js";
+import { uniqueArmId, setGradeSep } from "../scenario-edit.js";
+import { presetPhases } from "../signal-plan.js";
+import { splitRoadsAtNodes } from "./edit.js";
 import { defaultShares } from "../network-edit.js";
 import { destinations } from "../destinations.js";
 
+/** Approach fields a user can set on a drawn junction's arm with the template road panel (v0.16); stored per road in drawing.junctions[key].arms[roadId]. */
+export const ARM_OVERRIDE_FIELDS = ["free_left", "kerb_lane_left_only", "bus_lane", "corner_radius_m", "zebra", "lane_changes", "median_m", "lane_width_m", "lanes", "exit_lanes", "speed_kmh", "grade_sep", "name", "parallel_group"];
+export const DIVIDED_ANGLE_DEG = 20, DIVIDED_GAP_M = 40, RAMP_CLEAR_M = 60;
 export const MAX_JUNCTIONS = 16, MAX_ROADS_PER_JUNCTION = 12, MERGE_ANGLE_DEG = 45, KEEP_ID_M = 15, DEFAULT_VPH_PER_LANE = 600;
 const MIX = { two_wheeler: 0.2727, car: 0.4545, taxi: 0.0364, auto: 0.0909, bus: 0.0909, truck: 0.0455, bicycle: 0.0091 };
 const PCU = { two_wheeler: 0.5, auto: 1.2, car: 1, taxi: 1, bus: 2.2, truck: 3, bicycle: 0.3 };
@@ -112,13 +117,180 @@ function kerbAttach(R, P, merge, n) {
   return { pts: [[n.x + k[0], n.y + k[1]], ...par.map((p) => [n.x + p[0], n.y + p[1]])], upto: Lp + 10 };
 }
 
+/* ---------- v0.16: divided roads (two one-way carriageways side by side = ONE two-way arm with a median) ---------- */
+const oneWayDir = (m) => (m.a.lanes > 0 && m.a.exit_lanes === 0 ? "in" : m.a.lanes === 0 && m.a.exit_lanes > 0 ? "out" : null);
+const lastOf = (a) => a[a.length - 1];
+const SAMPLE_S = 30;   // where the two carriageways are compared (m from the junction centre)
+/** Bearing from the node to the point 40 m along an arm (steadier than the first segment, which two carriageways snapped to one node bend away from). */
+function chordBearing(n, m) {
+  const p = lastOf(cutAt(m.half, Math.min(40, plen(m.half))));
+  return bearingOfXY(p[0] - n.x, p[1] - n.y);
+}
+function dividedGap(x, y) {
+  const s = Math.min(SAMPLE_S, plen(x.half), plen(y.half));
+  const px = lastOf(cutAt(x.half, s)), py = lastOf(cutAt(y.half, s));
+  return Math.hypot(px[0] - py[0], px[1] - py[1]);
+}
+/** Pairs of one-way arms at node `n` that are one divided road: opposite directions, bearings within DIVIDED_ANGLE_DEG, centre lines within DIVIDED_GAP_M. */
+function dividedPairs(n) {
+  const ins = n.raw.filter((m) => !m.ramp && oneWayDir(m) === "in"), outs = n.raw.filter((m) => !m.ramp && oneWayDir(m) === "out");
+  const cand = [];
+  for (const x of ins) for (const y of outs) {
+    const ang = angleDiff(chordBearing(n, x), chordBearing(n, y)), gap = dividedGap(x, y);
+    if (ang <= DIVIDED_ANGLE_DEG && gap <= DIVIDED_GAP_M && x.farIsJ === y.farIsJ) cand.push({ x, y, score: ang + gap * 0.1 });
+  }
+  cand.sort((p, q) => p.score - q.score);
+  const used = new Set(), out = [];
+  for (const c of cand) if (!used.has(c.x) && !used.has(c.y)) { used.add(c.x); used.add(c.y); out.push({ x: c.x, y: c.y }); }
+  return out;
+}
+function mergeDivided(n, x, y) {
+  const L = Math.min(plen(x.half), plen(y.half)), K = Math.max(2, Math.min(19, Math.round(L / 10)));
+  const mid = (sv) => { const px = lastOf(cutAt(x.half, sv)), py = lastOf(cutAt(y.half, sv)); return [(px[0] + py[0]) / 2, (px[1] + py[1]) / 2]; };
+  let shape = Array.from({ length: K }, (_, i) => mid((L * (i + 1)) / K)).filter((p, i, a) => i === a.length - 1 || Math.hypot(p[0] - n.x, p[1] - n.y) >= 4);
+  const tip = mid(Math.min(25, L));
+  const gap = dividedGap(x, y), wx = x.a.lanes * x.a.lane_width_m, wy = y.a.exit_lanes * y.a.lane_width_m;
+  const len = r2(clamp(L, 40, 2000));
+  const lcs = [...x.a.lane_changes, ...y.a.lane_changes].filter((c) => c.s_m < len);
+  const a = {
+    ...x.a, id: "", name: x.a.name || y.a.name, bearing_deg: r2(bearingOfXY(tip[0] - n.x, tip[1] - n.y)) % 360, lanes: x.a.lanes, exit_lanes: y.a.exit_lanes, exit_only: false,
+    median_m: r2(clamp(gap - (wx + wy) / 2, 0, 30)), length_m: len, lane_changes: lcs, shape: shape.map((p) => [r2(p[0] - n.x), r2(p[1] - n.y)]),
+  };
+  return { e: x.e, chain: x.chain, farIsJ: x.farIsJ, half: x.half, farEnd: x.farEnd, road: x.road, ramp: false, tan: x.tan, a, parts: [x, y] };
+}
+/** Replace each divided pair of raw arms (`n.raw`) by one arm with `parts: [entering, leaving]`. Pairs that run to junctions are kept only when both ends agree. */
+function groupDividedRoads(jnodes) {
+  for (const n of jnodes) n.pairs = dividedPairs(n);
+  const nodeOfEnd = (id) => jnodes.find((q) => q.raw.some((o) => endId(o.e) === id));
+  const has = (q, a, b) => q.pairs.some((p) => (endId(p.x.e) === a && endId(p.y.e) === b) || (endId(p.x.e) === b && endId(p.y.e) === a));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const n of jnodes) n.pairs = n.pairs.filter((p) => {
+      let keep = true;
+      if (p.x.farIsJ) {
+        const fx = nodeOfEnd(endId(p.x.farEnd)), fy = nodeOfEnd(endId(p.y.farEnd));
+        keep = !!fx && fx === fy && has(fx, endId(p.x.farEnd), endId(p.y.farEnd));
+      }
+      if (!keep) changed = true;
+      return keep;
+    });
+  }
+  for (const n of jnodes) {
+    const gone = new Set(n.pairs.flatMap((p) => [p.x, p.y]));
+    n.raw = [...n.raw.filter((m) => !gone.has(m)), ...n.pairs.map((p) => mergeDivided(n, p.x, p.y))];
+    delete n.pairs;
+  }
+}
+
+/** v0.16: the user's per-road settings (free left, bus lane, flare, zebra, corner, median, lanes, ...) land on the compiled arm. Unknown roads and bad values are ignored. */
+function applyArmOverrides(arms, ov) {
+  for (const m of arms) {
+    const o = ov[m.road] || (m.parts && ov[m.parts[1].road]);
+    if (!o || typeof o !== "object") continue;
+    const a = m.a;
+    for (const f of ARM_OVERRIDE_FIELDS) if (f in o && f !== "grade_sep" && o[f] !== undefined) a[f] = JSON.parse(JSON.stringify(o[f]));
+    if (Number.isInteger(o.lanes) || Number.isInteger(o.exit_lanes)) {
+      a.lanes = clamp(a.lanes, 0, 8); a.exit_lanes = clamp(a.exit_lanes, 0, 8);
+      if (a.lanes + a.exit_lanes < 1) { a.lanes = 1; }
+      a.exit_only = a.lanes === 0;
+    }
+    if (a.bus_lane && a.lanes < 2) a.bus_lane = null;
+    if (Array.isArray(a.lane_changes)) a.lane_changes = a.lane_changes.filter((c) => c && c.s_m < a.length_m && !(c.direction === "in" && a.exit_only) && !(c.direction === "out" && a.exit_lanes === 0));
+    if (a.free_left && a.lanes === 0) a.free_left = false;
+  }
+}
+
+/* ---------- v0.16: ramps land before junctions ---------- */
+/**
+ * New drawing in which every ramp / one-way road that merges into (or diverges from) a road does so at least `clear` m (60) from any junction
+ * on that road: the merge node slides along the host, away from the junction, and the ramp's last stretch moves with it. Pieces are cut at
+ * nodes first when something has to move. Returns `d` itself when nothing moves. Pure; the editor calls it after geometry edits, compile calls it too.
+ */
+export function spaceRamps(d, { clear = RAMP_CLEAR_M } = {}) {
+  let cur = d, res = compileOnce(cur, {});
+  for (let it = 0; it < 12 && res.network; it++) {
+    let nd = shiftOnce(cur, res, clear);
+    if (!nd) {
+      const sp = splitRoadsAtNodes(cur);
+      if (sp === cur) break;
+      const r2s = compileOnce(sp, {});
+      nd = r2s.network ? shiftOnce(sp, r2s, clear) : null;
+      if (!nd) break;
+      res = r2s;
+    }
+    cur = nd; res = compileOnce(cur, {});
+  }
+  return cur;
+}
+function shiftOnce(d, res, clear) {
+  const g = buildGraph(d), jkeys = new Set(res.junctions.filter((j) => j.kind === "junction").map((j) => j.key));
+  for (const M of g.nodes) {
+    const j = res.junctions.find((x) => x.key === M.key);
+    if (!j || j.kind === "junction" || M.ends.length !== 3) continue;
+    const q = (res.ramps || []).find((x) => x.junction === j.id);
+    if (!q) continue;
+    const host = M.ends.filter((e) => e.piece.road.id !== q.road);
+    if (host.length !== 2 || host[0].piece.road === host[1].piece.road) continue;
+    for (let i = 0; i < 2; i++) {
+      const hA = host[i], hB = host[1 - i], cA = walk(g, M, hA);
+      if (!cA || !jkeys.has(cA.b.node.key)) continue;
+      const lenA = plen(cA.pts);
+      if (lenA >= clear - 0.5) continue;
+      const s = clear - lenA, pB = hB.piece;
+      if (!(pB.first && pB.last && hA.piece.first && hA.piece.last) || plen(pB.pts) < s + 10) continue;
+      const cB = walk(g, M, hB);
+      if (cB && jkeys.has(cB.b.node.key) && plen(cB.pts) - s < clear - 0.5) continue;   // no room: it would sit too close to the junction on the other side
+      return slideNode(d, M, q, hA, hB, s);
+    }
+  }
+  return null;
+}
+function slideNode(d, M, q, hA, hB, s) {
+  const n = JSON.parse(JSON.stringify(d));
+  const rA = n.roads.find((r) => r.id === hA.piece.road.id), rB = n.roads.find((r) => r.id === hB.piece.road.id), rR = n.roads.find((r) => r.id === q.road);
+  const away = (r, atStart) => (atStart ? r.points.map((p) => [...p]) : r.points.map((p) => [...p]).reverse());   // points ordered away from M
+  const startsAtM = (r, side) => side === "a";
+  const ptsB = away(rB, startsAtM(rB, hB.side));
+  const consumed = [ptsB[0]];
+  let acc = 0, k = 1, P = null;
+  for (; k < ptsB.length; k++) {
+    const l = dist2(ptsB[k - 1], ptsB[k]);
+    if (acc + l >= s) { const f = l > 0 ? (s - acc) / l : 0; P = [ptsB[k - 1][0] + f * (ptsB[k][0] - ptsB[k - 1][0]), ptsB[k - 1][1] + f * (ptsB[k][1] - ptsB[k - 1][1])]; break; }
+    acc += l; consumed.push(ptsB[k]);
+  }
+  if (!P) return null;
+  consumed.push(P);
+  const restB = [P, ...ptsB.slice(k)];
+  rB.points = hB.side === "a" ? restB : restB.reverse();
+  const ext = consumed.slice(1);   // away from M, ending at P
+  rA.points = hA.side === "b" ? [...rA.points, ...ext] : [...ext.slice().reverse(), ...rA.points];
+  const delta = [P[0] - consumed[0][0], P[1] - consumed[0][1]];
+  const atStart = q.end === "start", rp = rR.points.map((p) => [...p]);
+  const ordered = atStart ? rp : rp.reverse();
+  let a2 = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    if (i > 0) a2 += dist2(ordered[i - 1], ordered[i]);
+    if (a2 > 40) break;
+    ordered[i] = [ordered[i][0] + delta[0], ordered[i][1] + delta[1]];
+  }
+  rR.points = atStart ? ordered : ordered.reverse();
+  return n;
+}
+const dist2 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
 const endId = (e) => `${e.piece.idx}${e.side}`;
 
-export function compileDrawing(d, { previous = null } = {}) {
+/** v0.16: normalise old files, move ramp merges >= 60 m away from junctions, then compile. See docs/SPEC-v14.md (v0.16). */
+export function compileDrawing(d, opts = {}) {
+  const v = validateDrawing(d);
+  if (!v.ok) return compileOnce(d, opts);
+  return compileOnce(spaceRamps(normaliseRoadLevels(d)), opts);
+}
+
+function compileOnce(d, { previous = null } = {}) {
   const none = (warnings, junctions = []) => ({ network: null, junctions, boundaries: [], ramps: [], warnings });
   const v = validateDrawing(d);
   if (!v.ok) return none(v.errors);
-  d = normaliseRoadLevels(d);   // old files: a road whose ends rest on different levels becomes a ramp (a copy; the caller's drawing is untouched)
   const g = buildGraph(d);
   const jnodes = g.nodes.filter((n) => n.ends.length >= 3).sort((a, b) => a.x - b.x || a.y - b.y);
   const origin = d.origin;
@@ -160,7 +332,7 @@ export function compileDrawing(d, { previous = null } = {}) {
   const net = { name: "Drawn roads", junctions: [], links: [], inflows: {}, turns: {}, green_wave: { enabled: false, route: [], speed_kmh: 30, direction: "both" } };
   const junctions = [], boundaries = [], ramps = [];
   for (const n of jnodes) {
-    const jid = ids.get(n), arms = [];
+    const arms = [];
     for (const e of n.ends) {
       const ch = chainOf.get(endId(e));
       if (!ch || ch.loop) continue;
@@ -188,12 +360,20 @@ export function compileDrawing(d, { previous = null } = {}) {
           lane_width_m: r.lane_width_m, free_left: false, kerb_lane_left_only: false, speed_kmh: r.speed_kmh, parallel_group: null, bus_lane: null, lane_changes: lcs,
           exit_only: lanesIn === 0, median_m: r.median_m, length_m: r2(clamp(len, 40, 2000)), attach_offset_m: [0, 0], role: "main", service_of: null,
           flyover: false, grade_sep: "none", level: n.level, shape: shape.map((p) => [r2(p[0] - n.x), r2(p[1] - n.y)]),
+          zebra: true, corner_radius_m: null,   // the template defaults (Approach model): zebra on, automatic kerb corner radius
         },
       });
     }
+    n.raw = arms;
+  }
+  groupDividedRoads(jnodes);
+  for (const n of jnodes) {
+    const jid = ids.get(n), arms = n.raw;
     arms.sort((x, y) => x.a.bearing_deg - y.a.bearing_deg);
     const taken = [];
     for (const m of arms) { m.a.id = uniqueArmId(m.a.bearing_deg, taken); taken.push(m.a.id); }
+    const armOv = d.junctions?.[n.key]?.arms || {};
+    applyArmOverrides(arms, armOv);
 
     // merge / diverge (from geometry): 3 road ends, one a one-way road or a ramp that runs within 45 degrees (tangent over ~20 m) of one of the others
     let kind = "junction", rampArm = null, hostArm = null;
@@ -214,12 +394,13 @@ export function compileDrawing(d, { previous = null } = {}) {
       if (end) ramps.push({ road: rampArm.road, end, junction: jid, ...kr });
     }
     const setup = d.junctions?.[n.key] || {};
-    const hasRamp = arms.some((m) => m.ramp);
-    const ctl = kind !== "junction" ? "give_way" : setup.control || (hasRamp && arms.length < 4 ? "uncontrolled" : "signal");
+    // v0.16: 3+ arms (after divided roads are one arm) default to a signal with automatic timing; 2 arms run continuously; merge / diverge give way
+    const ctl = kind !== "junction" ? "give_way" : setup.control || (arms.length >= 3 ? "signal" : "uncontrolled");
     const type = ctl === "give_way" ? "uncontrolled" : ctl;
-    const sc = {
+    const autoControl = kind === "junction" && !setup.control && type === "signal";
+    let sc = {
       name: jid, junction_name: setup.name || jid, ...toLatLon(origin, n.x, n.y), approaches: arms.map((m) => m.a), movements: [],
-      control: { type, phases: [], amber_s: 3, all_red_s: 2, auto_timing: false, inscribed_diameter_m: 40, circulating_lanes: 2 },
+      control: { type, phases: [], amber_s: setup.amber_s ?? 3, all_red_s: setup.all_red_s ?? 2, auto_timing: type === "signal" && (setup.auto_timing ?? true), inscribed_diameter_m: 40, circulating_lanes: 2 },
       vehicle_mix: { ...MIX }, pcu_factors: { ...PCU }, analysis_period_h: 0.25, objects: [], lane_discipline: 0,
     };
     for (const a of sc.approaches) {
@@ -228,22 +409,35 @@ export function compileDrawing(d, { previous = null } = {}) {
         if (destination(sc, a.id, t) != null) sc.movements.push({ from_approach: a.id, turn: t, volume_vph: 0, allowed: true, grade_separated: false, volume_source: "estimated", split: null });
       }
     }
+    for (const m of arms) {   // flyover / underpass through lanes: also sets the through movement's grade_separated flag (the template's own edit)
+      const gs = armOv[m.road]?.grade_sep ?? (m.parts ? armOv[m.parts[1].road]?.grade_sep : null);
+      if (gs && gs !== "none") sc = setGradeSep(sc, m.a.id, gs);
+    }
     if (type === "signal") {
-      for (const a of sc.approaches) {
-        const refs = sc.movements.filter((m) => m.from_approach === a.id).map((m) => ({ from_approach: a.id, turn: m.turn }));
-        if (refs.length) sc.control.phases.push({ name: `${a.id} approach`, green_s: 30, movements: refs });
-      }
+      const keep = Array.isArray(setup.phases) ? setup.phases.filter((p) => p && Array.isArray(p.movements)) : [];
+      if (keep.length) sc.control.phases = JSON.parse(JSON.stringify(keep));   // the user's own plan survives recompiles
+      else sc.control.phases = presetPhases(sc, "one_road");   // the template's default: one phase per road, 30 s (free lefts have no signal)
+      if (!sc.control.phases.length) sc.control.phases = sc.approaches.filter((a) => !a.exit_only && a.lanes > 0).map((a) => ({ name: `${a.id} approach`, green_s: 30, movements: sc.movements.filter((m) => m.from_approach === a.id).map((m) => ({ from_approach: a.id, turn: m.turn })) })).filter((p) => p.movements.length);
     }
     if (kind === "diverge") divergeSplit(sc, arms.find((m) => m.a.exit_lanes > 0 && m.a.lanes === 0).a.id);
     net.junctions.push({ id: jid, scenario: sc, offset_s: 0 });
     const { lat, lon } = sc;
     junctions.push({
       id: jid, key: n.key, kind, level: n.level, lat, lon, roads: [...new Set(arms.map((m) => m.road))], control: ctl,
-      needsSetup: kind === "junction" && !setup.control,
+      needsSetup: kind === "junction" && !setup.control && arms.length >= 3, controlAuto: autoControl, autoTiming: !!sc.control.auto_timing, arms: arms.length,
+      armRoads: Object.fromEntries(arms.map((m) => [m.a.id, m.road])),
     });
     for (const m of arms) {
       const key = `${jid}:${m.a.id}`;
       if (m.farIsJ) continue;
+      if (m.parts) {   // a divided road: the entering carriageway brings the inflow, the leaving one is a plain boundary
+        const [pin, pout] = m.parts;
+        boundaries.push(boundaryOf(d, { chain: pout.chain, a: m.a }, jid, origin, g, false));
+        const b = boundaryOf(d, { chain: pin.chain, a: m.a }, jid, origin, g, true);
+        boundaries.push(b);
+        net.inflows[key] = d.inflows?.[`${b.road}:${b.end}`] ?? DEFAULT_VPH_PER_LANE * m.a.lanes;
+        continue;
+      }
       if (!(m.a.lanes > 0)) { boundaries.push(boundaryOf(d, m, jid, origin, g, false)); continue; }
       const b = boundaryOf(d, m, jid, origin, g, true);
       boundaries.push(b);
@@ -255,11 +449,13 @@ export function compileDrawing(d, { previous = null } = {}) {
   // links: one per chain between two junctions; arm ids of the far side are looked up after all arms exist
   let li = 1;
   const done = new Set();
+  const partsOf = (m) => m.parts || [m];
   for (const n of jnodes) for (const m of n.arms) {
-    if (!m.farIsJ || done.has(endId(m.e))) continue;
-    const far = jnodes.find((x) => x.arms.some((o) => endId(o.e) === endId(m.farEnd)));
-    const fm = far.arms.find((o) => endId(o.e) === endId(m.farEnd));
-    done.add(endId(m.e)); done.add(endId(fm.e));
+    if (!m.farIsJ || done.has(m)) continue;
+    const want = endId(partsOf(m)[0].farEnd);
+    const far = jnodes.find((x) => x.arms.some((o) => partsOf(o).some((q) => endId(q.e) === want)));
+    const fm = far.arms.find((o) => partsOf(o).some((q) => endId(q.e) === want));
+    done.add(m); done.add(fm);
     net.links.push({ id: `L${li++}`, a: { junction: ids.get(n), arm: m.a.id }, b: { junction: ids.get(far), arm: fm.a.id } });
   }
   // turns: defaults per entry arm (merge / diverge: straight on), user overrides from drawing.turns
@@ -271,7 +467,7 @@ export function compileDrawing(d, { previous = null } = {}) {
       net.turns[key] = d.turns?.[key] || (node.kind === "junction" ? defaultShares(j.scenario, a.id) : { left: 0, through: 100, right: 0, u_turn: 0 });
     }
   }
-  for (const n of jnodes) { delete n.arms; delete n.kind; }
+  for (const n of jnodes) { delete n.arms; delete n.kind; delete n.raw; }
   return { network: net, junctions, boundaries, ramps, warnings };
 }
 

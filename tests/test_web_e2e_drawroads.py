@@ -472,3 +472,33 @@ def test_drag_junction_marker_moves_the_node(pg):
     back = drawing_roads(pg)
     assert [r["p"] for r in back] == [r["p"] for r in before]
     assert not pg.errors
+
+
+def test_junction_road_panel_free_left_survives_recompile(pg):
+    """v0.16: the template road panel opens for a drawn junction's road; a setting stays when the drawing is recompiled."""
+    start_blank(pg)
+    cx, cy = draw_crossing(pg)
+    pg.click(".rn-j[data-kind=junction]")                     # select the junction (card)
+    pg.wait_for_selector(".rn-arm", timeout=5000)
+    pg.click(".rn-arm[data-arm=N]")                           # open the road panel for arm N
+    pg.wait_for_selector(".road-dock .ime-card:not([hidden]) [data-field=free_left]", timeout=5000)
+    assert pg.locator(".road-dock .ime-card .ime-delete").is_hidden()   # geometry belongs to the drawing
+    pg.locator(".road-dock .ime-card [data-field=free_left]").check()
+    pg.wait_for_function("window.__imvt.state.drawing.junctions && Object.values(window.__imvt.state.drawing.junctions).some((j) => j.arms && Object.values(j.arms).some((a) => a.free_left === true))", timeout=5000)
+    # edit a road elsewhere: widen the horizontal road's lanes (selects it with the Select tool), which recompiles the drawing
+    pg.wait_for_timeout(600)
+    pg.evaluate("window.__imvt.drawEditor().flush()")
+    free = "() => { const j = window.__imvt.drawEditor().result().network.junctions[0].scenario.approaches.find((a) => a.id === 'N'); return j && j.free_left === true; }"
+    assert pg.evaluate(f"({free})()")
+    d = pg.evaluate("window.__imvt.drawEditor().drawing()")
+    rid = next(r["id"] for r in d["roads"] if abs(r["points"][-1][0] - r["points"][0][0]) > abs(r["points"][-1][1] - r["points"][0][1]))   # a piece of the horizontal road
+    pg.evaluate(f"window.__imvt.drawEditor()._debug.setRoad('{rid}', {{ speed_kmh: 60 }})")
+    pg.wait_for_timeout(500)
+    pg.evaluate("window.__imvt.drawEditor().flush()")
+    assert pg.evaluate(f"({free})()"), "free left is still on after the recompile"
+    # undo covers the setting: undo twice (speed, then free left)
+    pg.evaluate("window.__imvt.drawEditor().undo()")
+    pg.evaluate("window.__imvt.drawEditor().undo()")
+    pg.evaluate("window.__imvt.drawEditor().flush()")
+    assert not pg.evaluate(f"({free})()")
+    assert not pg.errors

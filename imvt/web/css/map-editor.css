@@ -316,3 +316,8 @@
 .fl-card .fl-corner .ime-seg { min-height: 44px; }
 .fl-card .fl-corner-custom { margin-top: 2px; }
 @media (max-width: 640px) { .fl-card .fl-row { flex-direction: column; align-items: stretch; } .fl-card .fl-ctl { margin-left: 0; justify-content: space-between; } }
+
+/* v0.16 Draw roads: the junction's road card hides what the drawing owns (geometry, direction, delete) */
+.ime-card.ime-drawn .ime-bearing-row, .ime-card.ime-drawn .ime-length-row, .ime-card.ime-drawn .ime-svc, .ime-card.ime-drawn .ime-switch:has([aria-label="Service roads follow this road"]),
+.ime-card.ime-drawn .ime-curve, .ime-card.ime-drawn .ime-way-row, .ime-card.ime-drawn .ime-delete, .ime-card.ime-drawn .ime-confirm, .ime-card.ime-drawn .ime-note,
+.ime-card.ime-drawn .ime-row:has(.ime-join-text) { display: none !important; }
