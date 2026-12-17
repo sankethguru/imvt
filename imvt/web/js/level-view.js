@@ -4,6 +4,8 @@
 import { roadBodies, frameOf } from "./pen-junction.js";
 import { toLatLon } from "./geo.js";
 import { armLevels, topLevel, LEVEL_COL, levelColour } from "./road-levels.js";
+import { buildGeometry } from "./geom.js";
+import { gradeSepSpines } from "./deck.js";
 
 export const DECK_PANE = "imvt-deck";
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -33,10 +35,35 @@ export function createLevelLayer(L, map) {
   let net = null;
   const mpp = () => { const c = map.getSize(); return Math.max(0.01, map.distance(map.containerPointToLatLng([c.x / 2, c.y / 2]), map.containerPointToLatLng([c.x / 2 + 1, c.y / 2]))); };
 
+  /** v0.17.2: the through lanes of a road set to Flyover / Underpass at its junction: a raised deck from that road across the junction box to the road the through traffic leaves by. */
+  function drawGradeSep(k) {
+    for (const j of net.junctions) {
+      const sc = j.scenario;
+      if (!sc || j.kind === "road" || !Number.isFinite(sc.lat) || !Number.isFinite(sc.lon) || !(sc.approaches || []).some((a) => a.grade_sep && a.grade_sep !== "none")) continue;
+      let g; try { g = buildGeometry(sc); } catch { continue; }
+      const o = { lat: sc.lat, lon: sc.lon };
+      const ll = (pts) => pts.map((p) => { const q = toLatLon(o, p[0], p[1]); return [q.lat, q.lon]; });
+      const line = (pts, opt) => L.polyline(ll(pts), { pane: DECK_PANE, interactive: false, lineCap: "butt", lineJoin: "round", ...opt }).addTo(group);
+      for (const d of gradeSepSpines(g, "flyover")) {
+        const width = clamp((2 * d.half) / k, 5, 90), cls = `imvt-lv imvt-lv-flyover imvt-gs imvt-gs-${d.from}-${d.to}`;
+        line(d.spine, { color: "#000", opacity: 0.28, weight: width + 10, className: `${cls} imvt-lv-shadow` });
+        line(d.spine, { color: "#43535b", opacity: 1, weight: width + 4, className: `${cls} imvt-lv-edge` });
+        line(d.spine, { color: "#b9c5cb", opacity: 0.96, weight: width, className: `${cls} imvt-lv-deck` });
+        line(d.spine, { color: "#fff", opacity: 0.85, weight: 1.5, dashArray: "8 8", className: `${cls} imvt-lv-mark` });
+      }
+      for (const d of gradeSepSpines(g, "underpass")) {
+        const width = clamp((2 * d.half) / k, 5, 90), cls = `imvt-lv imvt-lv-underpass imvt-gs imvt-gs-${d.from}-${d.to}`;
+        line(d.spine, { color: "#cfd8dc", opacity: 0.9, weight: width + 3, dashArray: "6 5", className: `${cls} imvt-lv-edge` });
+        line(d.spine, { color: LEVEL_COL.underpass, opacity: 0.5, weight: width, className: `${cls} imvt-lv-deck` });
+      }
+    }
+  }
+
   function draw() {
     group.clearLayers();
     if (!net || !net.junctions.length) return;
     const o = frameOf(net), k = mpp();
+    drawGradeSep(k);
     for (const b of roadBodies(net, o)) {
       if (b.def.role === "service" || topLevel(b.def) === "ground") continue;
       const lv = armLevels(b.def), ramp = lv.from !== lv.to;

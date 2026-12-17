@@ -7,6 +7,18 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-17
+
+### Changed
+- Road card: one clear "Level at this junction: At grade / Flyover / Underpass" control. The ramp settings (Starts at / Ends at) are under "Make this a ramp…".
+
+### Added
+- Putting a road on a flyover or underpass offers to do the same for the opposite road, so both directions go over (one undo step).
+- Flyovers over a junction are drawn as a raised deck with the through traffic on top; underpasses are shown tinted beneath.
+
+### Fixed
+- Ctrl+Z / Ctrl+Y now work while the road card has focus.
+
 ## [0.17.1] - 2026-12-17
 
 ### Added

@@ -183,8 +183,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   // v0.15.2: opts.extraHistory = { canUndo, canRedo, undo, redo } lets network-level edits (the Draw road pen) share the Undo / Redo buttons;
   // this editor's own steps come first, then those.
   const xh = () => opts.extraHistory || null;
-  function undo() { if (drawn) { if (xh() && xh().canUndo()) xh().undo(); return; } const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } else if (xh() && xh().canUndo()) xh().undo(); }
-  function redo() { if (drawn) { if (xh() && xh().canRedo()) xh().redo(); return; } const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } else if (xh() && xh().canRedo()) xh().redo(); }
+  function undo() { const prev = history.undo(scenario()); if (prev) { setScenario(prev); after(); } else if (xh() && xh().canUndo()) xh().undo(); }
+  function redo() { const nxt = history.redo(scenario()); if (nxt) { setScenario(nxt); after(); } else if (xh() && xh().canRedo()) xh().redo(); }
 
   /* ---------- drawing ---------- */
   function render() {
@@ -1062,6 +1062,35 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const arm = () => scenario()?.approaches.find((a) => a.id === selected);
   const entryN = (a) => (a.exit_only ? 0 : a.lanes);
 
+  /* ---------- level at this junction (grade_sep) + "also the opposite road?" ---------- */
+  let gradeAsk = null;   // { armId, partnerId, mode, ref }: the prompt is live only while the scenario is still exactly `ref` (the result of the edit that raised it)
+  const roadLabel = (a) => (a.name ? `${a.name} (${a.id})` : `road ${a.id}`);
+  function pickGradeSep(v) {
+    const sel = selected;
+    if (!commit(E.setGradeSep(scenario(), sel, v), "Only a road that traffic enters from can go over or under the junction.")) return;
+    gradeAsk = null;
+    if (v !== "none") {
+      const p = E.gradePartner(scenario(), sel), pa = p && scenario().approaches.find((x) => x.id === p.id);
+      if (pa && E.getGradeSep(pa) !== v && E.setGradeSep(scenario(), pa.id, v) !== scenario()) gradeAsk = { armId: sel, partnerId: pa.id, mode: v, ref: scenario() };
+    }
+    syncCard();
+  }
+  /** Yes: the partner takes the same level in the SAME undo step (the edit just made is amended, no new history entry). No: dismiss. */
+  function applyGradePartner(yes) {
+    const g = gradeAsk; gradeAsk = null;
+    if (yes && g && g.ref === scenario()) {
+      const next = E.setGradeSep(scenario(), g.partnerId, g.mode);
+      if (next !== scenario()) { lastMerge = { key: "", t: 0 }; setScenario(next); after(); return; }
+    }
+    syncCard();
+  }
+  function syncGradeAsk() {
+    const live = gradeAsk && gradeAsk.ref === scenario() && gradeAsk.armId === selected;
+    if (!live) gradeAsk = null;
+    ui.gradeAsk.hidden = !live;
+    if (live) { const pa = scenario().approaches.find((x) => x.id === gradeAsk.partnerId); ui.gradeAskText.textContent = `Also put ${pa ? roadLabel(pa) : gradeAsk.partnerId} on the ${gradeAsk.mode}?`; }
+  }
+
   function buildCard() {
     if (!selected || tool !== "select") return hideCard();
     ui.chip = h("span", { class: "ime-id" });
@@ -1089,15 +1118,21 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.speed = h("input", { type: "number", min: 10, max: 120, step: 5, class: "ime-num ime-speed", "data-field": "speed_kmh", "aria-label": "Speed limit in km/h",
       onchange: () => { const v = Number(ui.speed.value); if (ui.speed.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setSpeed(scenario(), selected, v)); syncCard(); } });
     ui.note = h("div", { class: "ime-note", hidden: true });
-    ui.flyRow = seg("grade", "Through lanes", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]],
-      (v) => commit(E.setGradeSep(scenario(), selected, v), "Only a road that traffic enters from can go over or under the junction."));
+    // v0.17.2: ONE level control: "Level at this junction" = grade_sep (the through traffic goes over / under the junction; the road itself stays level).
+    // The ramp rows (Starts at / Ends at, below) are a collapsed disclosure: they change the road's own level along its length.
+    ui.flyRow = seg("grade", "Level at this junction", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]], (v) => pickGradeSep(v));
     ui.flyRow.classList.add("ime-grade");
+    ui.gradeYes = h("button", { type: "button", class: "ime-seg", "data-action": "grade-partner-yes", text: "Yes", onclick: () => applyGradePartner(true) });
+    ui.gradeNo = h("button", { type: "button", class: "ime-seg", "data-action": "grade-partner-no", text: "No", onclick: () => applyGradePartner(false) });
+    ui.gradeAsk = h("div", { class: "ime-row col ime-grade-ask", role: "group", "aria-label": "Put the opposite road at the same level too", hidden: true },
+      ui.gradeAskText = h("span", { class: "ime-lbl" }), h("div", { class: "ime-segs" }, ui.gradeYes, ui.gradeNo));
     // v0.17: road levels. "Starts at" = the level at the junction end, "Ends at" = the level at the far end; different = a ramp
     const lvOpts = LEVELS.map((l) => [l, LEVEL_LABEL[l]]);
     ui.lvFromRow = seg("lvFrom", "Starts at (junction end)", lvOpts, (v) => { const l = armLevels(arm()); commit(setArmLevels(scenario(), selected, v, l.to)); });
     ui.lvToRow = seg("lvTo", "Ends at (far end)", lvOpts, (v) => { const l = armLevels(arm()); commit(setArmLevels(scenario(), selected, l.from, v)); });
     for (const r of [ui.lvFromRow, ui.lvToRow]) r.classList.add("ime-level");
     ui.lvNote = h("div", { class: "ime-note ime-level-note", hidden: true });
+    ui.ramp = h("details", { class: "ime-ramp" }, h("summary", { text: "Make this a ramp…" }), ui.lvFromRow, ui.lvToRow, ui.lvNote);
     ui.svcBtns = [["left", "Left"], ["right", "Right"], ["both", "Both"]].map(([v, t]) => h("button", { type: "button", class: "ime-seg", "data-val": v, title: `Add a service road on the ${v === "both" ? "left and right" : v}`,
       onclick: () => commit(E.addServiceRoad(scenario(), selected, v), scenario().approaches.length >= E.MAX_ROADS ? `A junction can have up to ${E.MAX_ROADS} roads.` : "There is already a service road on that side.") , text: t }));
     ui.svcRow = h("div", { class: "ime-row col ime-svc" }, h("span", { class: "ime-lbl", text: "Add service road ▾" }), h("div", { class: "ime-segs", role: "group", "aria-label": "Add service road" }, ui.svcBtns));
@@ -1144,8 +1179,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       ui.busCard,
       ui.flare.el,
       ui.lane.el,
-      ui.lvFromRow, ui.lvToRow, ui.lvNote,
-      ui.flyRow, ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
+      ui.flyRow, ui.gradeAsk, ui.ramp,
+      ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
         h("div", { class: "ime-curve-hint", text: "Tap a + on the road to add a bend point, drag points to curve it. Double-click or long-press a point to remove it." }),
@@ -1351,9 +1386,11 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const gsep = E.getGradeSep(a);
     for (const b of ui.grade) { b.setAttribute("aria-pressed", String(b.dataset.val === gsep)); b.disabled = b.dataset.val !== "none" && nIn === 0; }
     ui.flyRow.hidden = isSvc;
+    syncGradeAsk();
     ui.svcRow.hidden = isSvc;
     { const lv = armLevels(a);   // v0.17 levels (Draw roads owns its levels)
-      ui.lvFromRow.hidden = ui.lvToRow.hidden = isSvc || drawn;
+      ui.ramp.hidden = isSvc || drawn;
+      if (lv.from !== "ground" || lv.to !== "ground") ui.ramp.open = true;   // a road that already has a level / ramp shows its rows
       for (const b of ui.lvFrom) b.setAttribute("aria-pressed", String(b.dataset.val === lv.from));
       for (const b of ui.lvTo) b.setAttribute("aria-pressed", String(b.dataset.val === lv.to));
       ui.lvNote.hidden = isSvc || drawn || lv.from === lv.to;
@@ -1388,7 +1425,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   function onKey(e) {
     const t = e.target;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-    if (!(container.matches(":hover") || container.contains(document.activeElement))) return;
+    if (!(container.matches(":hover") || container.contains(document.activeElement) || cardEl.matches(":hover") || cardEl.contains(document.activeElement))) return;   // the road card lives in a dock outside the map
     if (build && build.onKey(e)) { e.preventDefault(); return; }
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }

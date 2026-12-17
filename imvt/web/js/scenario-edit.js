@@ -791,6 +791,37 @@ export function setGradeSep(scenario, id, mode) {
   return finish(s);
 }
 
+export const PARTNER_OPPOSITE_TOL_DEG = 25;   // an arm within this many degrees of exactly opposite counts as the road's other half
+
+/**
+ * The road that carries the opposite direction of the same through route at this junction, or null: the arm whose bearing is about 180 degrees away
+ * (the other half of a divided road, or the straight-on continuation of a plain crossing), preferring one in the same `parallel_group`; failing that
+ * another main road of the same parallel group. Service roads and roads that cannot be grade separated (exit only, no entry lane) never qualify.
+ * Returns { id, reason: "opposite" | "group" } or null.
+ */
+export function gradePartner(scenario, id) {
+  const me = armOf(scenario, id);
+  if (!me || isService(me)) return null;
+  const ok = (a) => a.id !== id && !isService(a) && !a.exit_only && a.lanes > 0;
+  const off = (a) => Math.abs((((a.bearing_deg - me.bearing_deg - 180) % 360) + 540) % 360 - 180);   // 0 = exactly opposite
+  const cands = (scenario.approaches || []).filter(ok);
+  const opp = cands.filter((a) => off(a) <= PARTNER_OPPOSITE_TOL_DEG)
+    .sort((a, b) => (me.parallel_group && b.parallel_group === me.parallel_group ? 1 : 0) - (me.parallel_group && a.parallel_group === me.parallel_group ? 1 : 0) || off(a) - off(b));
+  if (opp.length) return { id: opp[0].id, reason: "opposite" };
+  if (me.parallel_group) {
+    const grp = cands.filter((a) => a.parallel_group === me.parallel_group).sort((a, b) => off(a) - off(b));
+    if (grp.length) return { id: grp[0].id, reason: "group" };
+  }
+  return null;
+}
+
+/** Set `mode` on road `id` and on its partner (see gradePartner) in one new scenario, so one undo step reverts both. Unchanged scenario when nothing applies. */
+export function setGradeSepWithPartner(scenario, id, mode) {
+  const first = setGradeSep(scenario, id, mode);
+  const p = gradePartner(first, id);
+  return p ? setGradeSep(first, p.id, mode) : first;
+}
+
 /** Turn a main road's flyover on or off (kept for older callers: on = "flyover", or the current mode when already grade separated). Service roads keep running beside it. */
 export function setFlyover(scenario, id, on) {
   const arm = armOf(scenario, id);

@@ -209,6 +209,12 @@ export function createSimLayer(L, map, opts = {}) {
   canvas.setAttribute("aria-hidden", "true");
   canvas.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;";
   const ctx = canvas.getContext("2d");
+  // v0.17.2: vehicles on a flyover deck ride their own canvas above the ground traffic (and above the editor's deck drawing)
+  const flyPane = map.getPane("imvt-sim-fly") || map.createPane("imvt-sim-fly");
+  flyPane.style.zIndex = 440; flyPane.style.pointerEvents = "none";
+  const flyCanvas = document.createElement("canvas");
+  flyCanvas.className = "imvt-sim-fly-canvas"; flyCanvas.setAttribute("aria-hidden", "true"); flyCanvas.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;";
+  const flyCtx = flyCanvas.getContext("2d");
 
   const origin = () => {
     const sc = core.scenario;
@@ -233,6 +239,9 @@ export function createSimLayer(L, map, opts = {}) {
     if (canvas.width !== tf.width || canvas.height !== tf.height) { canvas.width = tf.width; canvas.height = tf.height; state.staticKey = ""; state.deckKey = ""; }
     canvas.style.width = tf.cssW + "px"; canvas.style.height = tf.cssH + "px";
     L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+    if (flyCanvas.width !== tf.width || flyCanvas.height !== tf.height) { flyCanvas.width = tf.width; flyCanvas.height = tf.height; }
+    flyCanvas.style.width = tf.cssW + "px"; flyCanvas.style.height = tf.cssH + "px";
+    L.DomUtil.setPosition(flyCanvas, map.containerPointToLayerPoint([0, 0]));
   }
   const newCanvas = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
 
@@ -258,6 +267,7 @@ export function createSimLayer(L, map, opts = {}) {
     const cl = roadPalette("map");
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    flyCtx.setTransform(1, 0, 0, 1, 0, 0); flyCtx.clearRect(0, 0, flyCanvas.width, flyCanvas.height);
     ctx.drawImage(state.staticCanvas, 0, 0);
     if (hasObjects() && typeof DR.drawObjects === "function") DR.drawObjects(ctx, geometry, core.scenario, { tf, palette: cl, layer: "live", time: sim.time });
     drawSignals(ctx, geometry, (k) => sim.signalState(k), tf, { palette: cl });
@@ -272,7 +282,7 @@ export function createSimLayer(L, map, opts = {}) {
         state.deckCanvas = off; state.deckKey = key;
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(state.deckCanvas, 0, 0);
-      drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, lod });
+      drawVehicles(flyCtx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, lod });
     }
     if (state.badges) drawQueueBadges(ctx, geometry, sim.live(), tf, cl);
     state.lastDraw = performance.now();
@@ -305,12 +315,12 @@ export function createSimLayer(L, map, opts = {}) {
   }
 
   const redraw = () => draw();
-  const onZoomAnim = () => { canvas.style.opacity = "0"; };
-  const onZoomEnd = () => { canvas.style.opacity = ""; draw(); };
+  const onZoomAnim = () => { canvas.style.opacity = "0"; flyCanvas.style.opacity = "0"; };
+  const onZoomEnd = () => { canvas.style.opacity = ""; flyCanvas.style.opacity = ""; draw(); };
   const Layer = L.Layer.extend({
     onAdd(m) {
       state.added = true;
-      pane.appendChild(canvas);
+      pane.appendChild(canvas); flyPane.appendChild(flyCanvas);
       m.on("move zoom viewreset resize moveend zoomend", redraw);
       m.on("zoomanim", onZoomAnim); m.on("zoomend", onZoomEnd);
       draw();
@@ -320,6 +330,7 @@ export function createSimLayer(L, map, opts = {}) {
       m.off("move zoom viewreset resize moveend zoomend", redraw);
       m.off("zoomanim", onZoomAnim); m.off("zoomend", onZoomEnd);
       if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+      if (flyCanvas.parentNode) flyCanvas.parentNode.removeChild(flyCanvas);
     },
   });
   const layer = new Layer();

@@ -321,3 +321,13 @@
 .ime-card.ime-drawn .ime-bearing-row, .ime-card.ime-drawn .ime-length-row, .ime-card.ime-drawn .ime-svc, .ime-card.ime-drawn .ime-switch:has([aria-label="Service roads follow this road"]),
 .ime-card.ime-drawn .ime-curve, .ime-card.ime-drawn .ime-way-row, .ime-card.ime-drawn .ime-delete, .ime-card.ime-drawn .ime-confirm, .ime-card.ime-drawn .ime-note,
 .ime-card.ime-drawn .ime-row:has(.ime-join-text) { display: none !important; }
+
+/* ---- v0.17.2: one level control ("Level at this junction"), the ramp rows in a collapsed disclosure, the "also the opposite road?" prompt ---- */
+.ime-grade-ask { padding: 6px 8px; border-radius: 8px; background: var(--ime-soft); border: 1px solid var(--ime-border); }
+.ime-grade-ask .ime-lbl { color: var(--ime-text); }
+.ime-grade-ask[hidden] { display: none; }
+.ime-ramp { margin: 6px 0; }
+.ime-ramp > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ime-muted); min-height: 36px; display: flex; align-items: center; }
+.ime-ramp > summary:hover { color: var(--ime-text); }
+.ime-ramp > summary:focus-visible { outline: 3px solid #f5a623; outline-offset: 1px; border-radius: 6px; }
+.ime-ramp[hidden] { display: none; }

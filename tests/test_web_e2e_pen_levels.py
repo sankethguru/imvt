@@ -136,7 +136,8 @@ def test_pen_crossing_an_arm_makes_a_junction(page):
 def test_flyover_road_across_a_ground_road_makes_no_junction_and_draws_a_deck(page):
     # the road panel: select N and raise its far end to Flyover (a ramp from the junction)
     page.evaluate("window.__imvt.ws.editors.baseline.select('N')")
-    page.wait_for_selector(".ime-card:not([hidden]) .ime-level")
+    page.wait_for_selector(".ime-card:not([hidden]) .ime-ramp")
+    page.locator(".ime-card .ime-ramp > summary").click()   # v0.17.2: the ramp rows sit in a disclosure
     page.locator(".ime-card [aria-label='Ends at (far end)'] [data-val='flyover']").click()
     page.wait_for_function(f"{SC}.approaches.find((a) => a.id === 'N').level_to === 'flyover'", timeout=4000)
     page.evaluate("window.__imvt.ws.editors.baseline.select(null)")
@@ -155,7 +156,8 @@ def test_flyover_road_across_a_ground_road_makes_no_junction_and_draws_a_deck(pa
     assert page.locator(".imvt-lv-grad").count() >= 1
     # a whole flyover road gets a deck over the ground traffic
     page.evaluate("window.__imvt.ws.editors.baseline.select('E')")
-    page.wait_for_selector(".ime-card:not([hidden]) .ime-level")
+    page.wait_for_selector(".ime-card:not([hidden]) .ime-ramp")
+    page.locator(".ime-card .ime-ramp > summary").click()
     page.locator(".ime-card [aria-label='Starts at (junction end)'] [data-val='flyover']").click()
     page.locator(".ime-card [aria-label='Ends at (far end)'] [data-val='flyover']").click()
     page.wait_for_selector(".imvt-lv-deck", state="attached", timeout=5000)

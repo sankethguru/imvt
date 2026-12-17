@@ -244,16 +244,17 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       if (state.heat) DR.drawHeat(ctx, sim.vehicles, tf);
       const tv0 = performance.now();
       const layered = j.scenario.approaches.some(isLayered);
+      const gsMap = new Map(j.scenario.approaches.map((a) => [a.id, a.grade_sep]));   // v0.17.2: through traffic of a road set to Flyover / Underpass rides the flyover / underpass pane
       let vehs = sim.vehicles;
       if (layered) {
         const lv = levelsOf(j), by = { ground: [], flyover: [], underpass: [] };
-        for (const v of sim.vehicles) by[vehLevel(lv, v)].push(v);
+        for (const v of sim.vehicles) by[v.gradeSeparated && gsMap.get(v.from) === "underpass" ? "underpass" : v.gradeSeparated ? "flyover" : vehLevel(lv, v)].push(v);
         vehs = by.ground;
         for (const k of ["underpass", "flyover"]) if (by[k].length) DR.drawVehicles(extras[k].ctx, by[k], tf, { palette: cl, geometry: g, lod });
       }
       DR.drawVehicles(ctx, vehs, tf, { palette: cl, gradeSeparated: layered ? undefined : false, geometry: g, lod });
       vehMs += performance.now() - tv0;
-      if (!layered && DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
+      if (!layered && DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(extras.flyover.ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
       if (st && j.kind !== "road") drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);   // v0.17.1: a road without junctions has no queue badges
       if (state.ring && j.id === core.active && j.kind !== "road" && core.network.junctions.length > 1) drawRing(ctx, g, tf);
     }
