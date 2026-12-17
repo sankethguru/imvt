@@ -994,19 +994,24 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
   /** Host-defined tools (the network tools: Add junction, Connect). opts.extraTools = [{ key, label, title, icon: [svg paths], onClick(active) }]. */
   const extraBtns = {};
+  let extraKey = null;   // v0.18: the active network tool (Add junction / Connect / Draw road / flyover blocks); while one is on, Select is NOT highlighted
   function extraToolButtons() {
     const defs = opts.extraTools || [];
     if (!defs.length) return [];
-    const out = defs.map((d) => {
+    const out = [];
+    for (const d of defs) {
+      if (d.section) out.push(h("span", { class: "ime-sep" }), h("span", { class: "ime-sec", text: d.section }));   // v0.18: a titled toolbar section ("Flyovers")
       const b = mkBtn("x_" + d.key, d.icon, d.label, d.title, () => d.onClick(!b.classList.contains("active")), "ime-extra");
-      b.dataset.extra = d.key; extraBtns[d.key] = b; return b;
-    });
+      b.dataset.extra = d.key; extraBtns[d.key] = b; out.push(b);
+    }
     out.push(h("span", { class: "ime-sep" }));
     return out;
   }
   function setExtraActive(key) {
+    extraKey = key || null;
     for (const [k, b] of Object.entries(extraBtns)) { b.classList.toggle("active", k === key); b.setAttribute("aria-pressed", String(k === key)); }
     if (key && tool !== "select") setTool("select", { quiet: true });
+    else updateToolbar();
   }
   const toolbarEl = h("div", { class: `ime-toolbar${rail ? " ime-rail" : ""}`, role: "toolbar", "aria-label": "Road editor", "aria-orientation": rail ? "vertical" : "horizontal" },
     fabBtn,
@@ -1030,7 +1035,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   toolbarCtl.addTo(map);
   function updateToolbar() {
     const s = scenario();
-    for (const k of ["select", "add", "move", "rotate", "build"]) { btns[k].classList.toggle("active", tool === k); btns[k].setAttribute("aria-pressed", String(tool === k)); }
+    for (const k of ["select", "add", "move", "rotate", "build"]) { const on = tool === k && !(k === "select" && extraKey); btns[k].classList.toggle("active", on); btns[k].setAttribute("aria-pressed", String(on)); }
     const type = s?.control?.type;
     for (const k of ["signal", "roundabout", "uncontrolled"]) { btns[k].classList.toggle("active", type === k); btns[k].setAttribute(rail ? "aria-checked" : "aria-pressed", String(type === k)); }
     if (rail && controlBtn) {
@@ -1062,35 +1067,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   const arm = () => scenario()?.approaches.find((a) => a.id === selected);
   const entryN = (a) => (a.exit_only ? 0 : a.lanes);
 
-  /* ---------- level at this junction (grade_sep) + "also the opposite road?" ---------- */
-  let gradeAsk = null;   // { armId, partnerId, mode, ref }: the prompt is live only while the scenario is still exactly `ref` (the result of the edit that raised it)
-  const roadLabel = (a) => (a.name ? `${a.name} (${a.id})` : `road ${a.id}`);
-  function pickGradeSep(v) {
-    const sel = selected;
-    if (!commit(E.setGradeSep(scenario(), sel, v), "Only a road that traffic enters from can go over or under the junction.")) return;
-    gradeAsk = null;
-    if (v !== "none") {
-      const p = E.gradePartner(scenario(), sel), pa = p && scenario().approaches.find((x) => x.id === p.id);
-      if (pa && E.getGradeSep(pa) !== v && E.setGradeSep(scenario(), pa.id, v) !== scenario()) gradeAsk = { armId: sel, partnerId: pa.id, mode: v, ref: scenario() };
-    }
-    syncCard();
-  }
-  /** Yes: the partner takes the same level in the SAME undo step (the edit just made is amended, no new history entry). No: dismiss. */
-  function applyGradePartner(yes) {
-    const g = gradeAsk; gradeAsk = null;
-    if (yes && g && g.ref === scenario()) {
-      const next = E.setGradeSep(scenario(), g.partnerId, g.mode);
-      if (next !== scenario()) { lastMerge = { key: "", t: 0 }; setScenario(next); after(); return; }
-    }
-    syncCard();
-  }
-  function syncGradeAsk() {
-    const live = gradeAsk && gradeAsk.ref === scenario() && gradeAsk.armId === selected;
-    if (!live) gradeAsk = null;
-    ui.gradeAsk.hidden = !live;
-    if (live) { const pa = scenario().approaches.find((x) => x.id === gradeAsk.partnerId); ui.gradeAskText.textContent = `Also put ${pa ? roadLabel(pa) : gradeAsk.partnerId} on the ${gradeAsk.mode}?`; }
-  }
-
+  /* ---------- v0.18: the "Level at this junction" control is gone (flyovers are drawn with the Flyovers blocks); an old file's grade_sep still shows a note with Remove ---------- */
   function buildCard() {
     if (!selected || tool !== "select") return hideCard();
     ui.chip = h("span", { class: "ime-id" });
@@ -1118,14 +1095,9 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     ui.speed = h("input", { type: "number", min: 10, max: 120, step: 5, class: "ime-num ime-speed", "data-field": "speed_kmh", "aria-label": "Speed limit in km/h",
       onchange: () => { const v = Number(ui.speed.value); if (ui.speed.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setSpeed(scenario(), selected, v)); syncCard(); } });
     ui.note = h("div", { class: "ime-note", hidden: true });
-    // v0.17.2: ONE level control: "Level at this junction" = grade_sep (the through traffic goes over / under the junction; the road itself stays level).
-    // The ramp rows (Starts at / Ends at, below) are a collapsed disclosure: they change the road's own level along its length.
-    ui.flyRow = seg("grade", "Level at this junction", [["none", "At grade"], ["flyover", "Flyover"], ["underpass", "Underpass"]], (v) => pickGradeSep(v));
-    ui.flyRow.classList.add("ime-grade");
-    ui.gradeYes = h("button", { type: "button", class: "ime-seg", "data-action": "grade-partner-yes", text: "Yes", onclick: () => applyGradePartner(true) });
-    ui.gradeNo = h("button", { type: "button", class: "ime-seg", "data-action": "grade-partner-no", text: "No", onclick: () => applyGradePartner(false) });
-    ui.gradeAsk = h("div", { class: "ime-row col ime-grade-ask", role: "group", "aria-label": "Put the opposite road at the same level too", hidden: true },
-      ui.gradeAskText = h("span", { class: "ime-lbl" }), h("div", { class: "ime-segs" }, ui.gradeYes, ui.gradeNo));
+    ui.gradeNote = h("div", { class: "ime-row col ime-grade-note", "data-field": "grade-note", hidden: true },
+      ui.gradeNoteText = h("span", { class: "ime-note", text: "" }),
+      h("div", { class: "ime-segs" }, ui.gradeRemove = h("button", { type: "button", class: "ime-seg", "data-action": "grade-remove", text: "Remove", onclick: () => commit(E.setGradeSep(scenario(), selected, "none")) })));
     // v0.17: road levels. "Starts at" = the level at the junction end, "Ends at" = the level at the far end; different = a ramp
     const lvOpts = LEVELS.map((l) => [l, LEVEL_LABEL[l]]);
     ui.lvFromRow = seg("lvFrom", "Starts at (junction end)", lvOpts, (v) => { const l = armLevels(arm()); commit(setArmLevels(scenario(), selected, v, l.to)); });
@@ -1179,7 +1151,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
       ui.busCard,
       ui.flare.el,
       ui.lane.el,
-      ui.flyRow, ui.gradeAsk, ui.ramp,
+      ui.gradeNote, ui.ramp,
       ui.svcRow, ui.svcNote, ui.followRow, ui.joinRow,
       ui.curveRow = h("div", { class: "ime-row col ime-curve" },
         h("span", { class: "ime-lbl", text: "Shape" }),
@@ -1384,9 +1356,8 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     const isSvc = a.role === "service";
     const svcs = E.serviceRoadsOf(scenario(), a.id);
     const gsep = E.getGradeSep(a);
-    for (const b of ui.grade) { b.setAttribute("aria-pressed", String(b.dataset.val === gsep)); b.disabled = b.dataset.val !== "none" && nIn === 0; }
-    ui.flyRow.hidden = isSvc;
-    syncGradeAsk();
+    ui.gradeNote.hidden = isSvc || gsep === "none";
+    if (gsep !== "none") ui.gradeNoteText.textContent = `This road's through traffic still goes ${gsep === "underpass" ? "under" : "over"} the junction (an older file). Flyovers are now drawn with the Flyovers blocks; Remove puts the through lanes back at grade.`;
     ui.svcRow.hidden = isSvc;
     { const lv = armLevels(a);   // v0.17 levels (Draw roads owns its levels)
       ui.ramp.hidden = isSvc || drawn;

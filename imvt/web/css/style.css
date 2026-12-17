@@ -948,3 +948,26 @@ button.sp-cell { cursor: pointer; }
 .lv-guide { display: flex; align-items: center; gap: 8px; }
 .net-pen-target { filter: drop-shadow(0 0 3px rgba(47, 129, 247, .9)); }
 @media (max-width: 700px) { .net-penbar { bottom: 124px; max-width: calc(100% - 20px); } .lv-btn { min-height: 44px; } }
+
+/* v0.18 flyover blocks: merge / split points in an accent colour (teal / purple, white text: readable in light and dark), Levels key swatches */
+.net-chip.net-chip-merge, .net-chip.active.net-chip-merge { background: #0e8f80; }
+.net-chip.net-chip-split, .net-chip.active.net-chip-split { background: #7c4dde; }
+.net-chip.net-accent.active { box-shadow: 0 0 0 3px rgba(255, 255, 255, .85), 0 2px 8px rgba(0, 0, 0, .45); }
+.jchip.jchip-merge { border-color: #0e8f80; }
+.jchip.jchip-split { border-color: #7c4dde; }
+.jchip.jchip-merge.on { box-shadow: 0 0 0 2px rgba(14, 143, 128, .35); }
+.jchip.jchip-split.on { box-shadow: 0 0 0 2px rgba(124, 77, 222, .35); }
+.jchip.jchip-merge.on .jchip-main { background: #0e8f80; color: #fff; }
+.jchip.jchip-split.on .jchip-main { background: #7c4dde; color: #fff; }
+.jchip.jchip-merge .jchip-main:not(:hover) { color: #0e8f80; }
+.jchip.jchip-split .jchip-main:not(:hover) { color: #7c4dde; }
+.jchip.jchip-merge.on .jchip-main, .jchip.jchip-split.on .jchip-main { color: #fff; }
+@media (prefers-color-scheme: dark) { .jchip.jchip-merge .jchip-main:not(.x) { color: #5eead4; } .jchip.jchip-split .jchip-main:not(.x) { color: #c4b5fd; } .jchip.on .jchip-main { color: #fff !important; } }
+.lv-sw.f1 { background: #7a8594; box-shadow: 0 0 0 2px #43535b; }
+.lv-sw.f2 { background: #a3adba; box-shadow: 0 0 0 2px #43535b; }
+.lv-sw.u1 { background: #1d2430; border-style: dashed; border-color: #5aa9e6; }
+.lv-sw.u2 { background: #141a24; border-style: dashed; border-color: #3d6fb0; }
+.lv-sw.m { background: #0e8f80; border-radius: 50%; width: 14px; height: 14px; margin: 0 6px; }
+.lv-sw.s { background: #7c4dde; border-radius: 50%; width: 14px; height: 14px; margin: 0 6px; }
+.ime-sec { display: block; font-size: 9px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ime-muted, #6b7a82); text-align: center; padding: 2px 0 0; }
+.ime-grade-note .ime-note { display: block; }

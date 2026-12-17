@@ -40,12 +40,14 @@ test("extending a straight road makes a curved road that is longer", () => {
   assert.equal(sc.approaches.find((a) => a.id === "N").shape.length || 0, 0, "input is not mutated");
 });
 
-test("extend respects the 2000 m, 20-point and 2000 m-from-centre limits", () => {
+test("extend respects the 2000 m and 2000 m-from-centre limits", () => {
   const sc = junctionOf(one(), "J1").scenario;
   const e = armEnd(sc, "N");
   assert.match(extendArm(sc, "N", [[e.x, e.y + 2500]]).error, /2000/);
-  const many = Array.from({ length: 25 }, (_, i) => [e.x + i * 5, e.y + 10 + i * 5]);
-  assert.match(extendArm(sc, "N", many).error, /20 points/);
+  const many = Array.from({ length: 300 }, (_, i) => [e.x + i * 5, e.y + 10 + 20 * Math.sin(i / 4)]);
+  const okMany = extendArm(sc, "N", many);   // v0.18: drawn points are simplified under the cap, never an error
+  assert.ok(!okMany.error, okMany.error);
+  assert.ok(okMany.scenario.approaches.find((a) => a.id === "N").shape.length <= 200);
   assert.match(extendArm(sc, "N", [[e.x, e.y + 1500], [e.x + 900, e.y + 1500], [e.x + 1800, e.y + 1500]]).error, /2000/);
 });
 

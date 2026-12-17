@@ -7,6 +7,18 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-17
+
+### Added
+- Flyovers toolbar section. Flyover block: draw a flyover (Flyover 1 or 2, Underpass 1 or 2) along the map; it looks like a normal road with lanes and markings, in a lighter tone (darker for underpasses), with its traffic on top. Ramp block: climbs one or two levels. Where a ramp joins or leaves a flyover, a merge (M1) or split (S1) junction appears in its own colour, with the normal junction card.
+
+### Changed
+- Only ramp traffic uses a flyover; junction through traffic stays at ground. The road card's "Level at this junction" control is replaced by the flyover blocks (older files show a note with a Remove button).
+- Road shapes can hold up to 200 points, and drawn roads are simplified automatically.
+
+### Fixed
+- The Connect tool returns to Select after linking two junctions, and only the active tool is highlighted.
+
 ## [0.17.2] - 2026-12-17
 
 ### Changed

@@ -305,3 +305,31 @@ def test_road_pseudo_junction_exports_to_sumo(tmp_path):
     net = Network(junctions=[_road_junction("R1")], inflows={"R1:W": 900, "R1:E": 900})
     files = sumo.build_network_files(network.solve_volumes(net), tmp_path)
     assert files["edg"].exists() and files["rou"].exists()
+
+
+def test_v018_levels_shape_cap_and_merge_split_junctions():
+    """v0.18: second levels parse, shapes hold 200 points, merge / split junctions carry a label."""
+    from imvt.models import Approach
+
+    for lv in ("flyover2", "underpass2", "flyover", "underpass"):
+        assert Approach(id="N", bearing_deg=0, level=lv).level == lv
+    assert Approach(id="N", bearing_deg=0, level="ground", level_to="flyover2").level_to == "flyover2"
+    with pytest.raises(ValueError):
+        Approach(id="N", bearing_deg=0, level="flyover3")
+    pts = [(0.0, 40.0 + i) for i in range(200)]
+    assert len(Approach(id="N", bearing_deg=0, shape=pts).shape) == 200
+    with pytest.raises(ValueError):
+        Approach(id="N", bearing_deg=0, shape=[*pts, (0.0, 300.0)])
+    j = _road_junction("J1")
+    m = NetJunction(id="J2", scenario=j.scenario, kind="merge", label="M1")
+    s = NetJunction(id="J3", scenario=j.scenario, kind="split", label="S1")
+    assert (m.kind, m.label, s.kind, s.label) == ("merge", "M1", "split", "S1")
+    assert NetJunction(id="J4", scenario=j.scenario).label is None
+
+
+def test_flyover2_road_runs_in_the_analytic_engine():
+    j = _road_junction("R1")
+    for a in j.scenario.approaches:
+        a.level = "flyover2"
+    net = Network(junctions=[j], inflows={"R1:W": 900, "R1:E": 900})
+    assert network.evaluate_network(net).junctions["R1"].avg_delay_s < 1.0

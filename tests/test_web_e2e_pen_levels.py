@@ -111,7 +111,7 @@ def test_pen_bar_shows_levels_only_in_pen_mode(page):
     assert page.locator("#pen-bar").is_hidden()
     pen_on(page)
     assert page.locator("#pen-bar").is_visible()
-    assert page.locator("#pen-start-level option").count() == 3
+    assert page.locator("#pen-start-level option").count() == 5
     assert page.locator("#pen-end-level").input_value() == "ground"
 
 

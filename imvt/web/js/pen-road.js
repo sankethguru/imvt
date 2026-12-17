@@ -10,6 +10,7 @@ import { buildGeometry, armLine, polylineLength } from "./geom.js";
 import { toLatLon, toXY, bearingOfXY } from "./geo.js";
 import * as E from "./scenario-edit.js";
 import * as NE from "./network-edit.js";
+import { simplifyShape } from "./simplify.js";
 
 export const START_MSG = "Start a road from a junction or a road end";
 export const MIN_NEW_POINT_GAP_M = 3;     // clicks closer than this to the previous point are the same point (double-click)
@@ -91,8 +92,9 @@ export function extendArm(scenario, armId, pointsXY) {
   if (!add.length) return { error: "Click further along to extend the road." };
   if (add.some((p) => !withinLimit(p))) return { error: `Keep every point within ${E.SHAPE_LIMIT_M} m of the junction.` };
   const stopDist = stopDistOf(scenario, armId);
-  const pts = [...E.shapePoints(arm, stopDist), ...add];
-  if (pts.length > E.MAX_SHAPE_POINTS) return { error: `A road can have up to ${E.MAX_SHAPE_POINTS} points: finish this one earlier, with fewer clicks.` };
+  const keep = E.shapePoints(arm, stopDist);
+  let pts = [...keep, ...simplifyShape(add)];
+  if (pts.length > E.MAX_SHAPE_POINTS) pts = simplifyShape(pts, { max: E.MAX_SHAPE_POINTS });
   const o = arm.attach_offset_m || [0, 0];
   if (polylineLength([o, ...pts]) - stopDist > E.LIMITS.length[1]) return { error: `A road can be at most ${E.LIMITS.length[1]} m long.` };
   const next = E.setRoadShape(scenario, armId, pts, { stopDist, followServices: true });
@@ -113,7 +115,7 @@ export function newArmFromPoints(scenario, pointsXY) {
   }
   if (!pts.length) return { error: "Click further from the junction centre to set the direction." };
   if (pts.some((p) => !withinLimit(p))) return { error: `Keep every point within ${E.SHAPE_LIMIT_M} m of the junction.` };
-  if (pts.length > E.MAX_SHAPE_POINTS) return { error: `A road can have up to ${E.MAX_SHAPE_POINTS} points.` };
+  if (pts.length > 2) { const simp = simplifyShape(pts); pts.length = 0; pts.push(...(simp.length > E.MAX_SHAPE_POINTS ? simplifyShape(simp, { max: E.MAX_SHAPE_POINTS }) : simp)); }
   const bearing = bearingOfXY(pts[0][0], pts[0][1]);
   const total = polylineLength([[0, 0], ...pts]);
   if (total - 12 > E.LIMITS.length[1]) return { error: `A road can be at most ${E.LIMITS.length[1]} m long.` };

@@ -593,10 +593,10 @@ def test_merged_carriageways_give_the_mean_centreline():
 
 
 def test_shape_validator_rejects_too_many_points_and_far_points():
-    ok = [(0.0, float(i)) for i in range(1, 21)]
-    assert len(Approach(id="N", bearing_deg=0, shape=ok).shape) == 20
+    ok = [(0.0, float(i)) for i in range(1, 201)]   # v0.18: up to 200 points (was 20)
+    assert len(Approach(id="N", bearing_deg=0, shape=ok).shape) == 200
     with pytest.raises(ValidationError):
-        Approach(id="N", bearing_deg=0, shape=[(0.0, float(i)) for i in range(1, 22)])
+        Approach(id="N", bearing_deg=0, shape=[(0.0, float(i)) for i in range(1, 202)])
     with pytest.raises(ValueError):
         Scenario(approaches=[Approach(id="N", bearing_deg=0, shape=[(0.0, 2001.0)]), Approach(id="E", bearing_deg=90)])
     with pytest.raises(ValueError):

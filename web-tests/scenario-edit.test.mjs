@@ -277,14 +277,14 @@ test("deleteShapePoint / straighten", () => {
   assert.deepEqual(arm(E.deleteShapePoint(E.deleteShapePoint(one, "E", 0), "E", 0), "E").shape, []);
 });
 
-test("shape limits: max 20 points, within 2000 m; validateModel flags violations", () => {
+test("shape limits: max 200 points, within 2000 m; validateModel flags violations", () => {
   let t = blank();
   t = E.insertShapePoint(t, "N", 0, [0, 40]);
-  for (let i = 1; i < 20; i++) t = E.insertShapePoint(t, "N", i, [i, 40 + i]);
-  assert.equal(arm(t, "N").shape.length, 20);
+  for (let i = 1; i < 200; i++) t = E.insertShapePoint(t, "N", i, [i, 40 + i]);
+  assert.equal(arm(t, "N").shape.length, 200);
   assert.equal(E.insertShapePoint(t, "N", 5, [3, 3 + 40]), t);
-  const far = E.moveShapePoint(t, "N", 19, [9000, -9000]);
-  assert.deepEqual(arm(far, "N").shape[19], [2000, -2000]);
+  const far = E.moveShapePoint(t, "N", 199, [9000, -9000]);
+  assert.deepEqual(arm(far, "N").shape[199], [2000, -2000]);
   ok(far);
   const bad = JSON.parse(JSON.stringify(t));
   bad.approaches[0].shape.push([0, 0]);

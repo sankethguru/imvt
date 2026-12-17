@@ -16,7 +16,8 @@ import { createSimClock } from "./sim-view.js";
 import { createDebouncer, toLatLon, DEFAULT_DEBOUNCE_MS, MAX_WAIT_MS, armTravelS } from "./sim-layer.js";
 import { createNetworkSim } from "./network-sim.js";
 import * as DR from "./draw-roads.js";
-import { topLevel, isLayered } from "./road-levels.js";
+import { topLevel, isLayered, junctionLevel, outerLevel } from "./road-levels.js";
+import { isRampJ } from "./network-edit.js";
 
 export { createNetworkSim };
 const DEG = Math.PI / 180;
@@ -156,10 +157,14 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     cv.className = "imvt-sim-canvas"; cv.setAttribute("aria-hidden", "true"); cv.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;";
     return { pane: pn, canvas: cv, ctx: cv.getContext("2d") };
   };
-  const extras = { underpass: mkExtra("imvt-sim-under", 407), flyover: mkExtra("imvt-sim-fly", 440) };
+  const extras = { underpass2: mkExtra("imvt-sim-under2", 404), underpass: mkExtra("imvt-sim-under", 407), flyover: mkExtra("imvt-sim-fly", 440), flyover2: mkExtra("imvt-sim-fly2", 443) };
+  // v0.18: whole junctions / roads that sit on a level are drawn like any road (asphalt, lanes, dividers, arrows) on their own pane: flyovers above the ground vehicles, underpasses beneath the ground road
+  const decks = { underpass2: mkExtra("imvt-deck-u2", 402), underpass: mkExtra("imvt-deck-u1", 405), flyover: mkExtra("imvt-deck-f1", 431), flyover2: mkExtra("imvt-deck-f2", 441) };
+  const deckAsphalt = { flyover: "#5f6977", flyover2: "#7d8896", underpass: "#1b222d", underpass2: "#11161e" };   // lighter for flyovers (2 lightest), darker and bluer for underpasses
+  const deckSvc = { flyover: "#6b7583", flyover2: "#8994a2", underpass: "#242c38", underpass2: "#181e28" };
   /** "ground" | "flyover" | "underpass" for a vehicle of junction `j`: the highest level of the road it comes from and the one it goes to. */
   const levelsOf = (j) => new Map(j.scenario.approaches.map((a) => [a.id, topLevel(a)]));
-  const vehLevel = (lv, v) => { const a = lv.get(v.from) || "ground", b = lv.get(v.to) || "ground"; return a === "flyover" || b === "flyover" ? "flyover" : a === "underpass" || b === "underpass" ? "underpass" : "ground"; };
+  const vehLevel = (lv, v) => outerLevel(lv.get(v.from) || "ground", lv.get(v.to) || "ground");
 
   /** Per-junction transform (metres of that junction -> device pixels). */
   function transforms() {
@@ -179,7 +184,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     if (canvas.width !== tf.width || canvas.height !== tf.height) { canvas.width = tf.width; canvas.height = tf.height; state.staticKey = ""; }
     canvas.style.width = tf.cssW + "px"; canvas.style.height = tf.cssH + "px";
     L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
-    for (const x of Object.values(extras)) {
+    for (const x of [...Object.values(extras), ...Object.values(decks)]) {
       if (x.canvas.width !== tf.width || x.canvas.height !== tf.height) { x.canvas.width = tf.width; x.canvas.height = tf.height; }
       x.canvas.style.width = tf.cssW + "px"; x.canvas.style.height = tf.cssH + "px";
       L.DomUtil.setPosition(x.canvas, map.containerPointToLayerPoint([0, 0]));
@@ -191,22 +196,44 @@ export function createNetworkSimLayer(L, map, opts = {}) {
     return s;
   };
 
-  function drawStatic(sc, tfs, mark, cl) {
-    const nj = core.network.junctions, geos = core.geometries;
+  const ACCENT = { merge: "#12a594", split: "#8b5cf6" };
+  /** Asphalt + markings of the junctions `nj` (all on one level) onto `sc`. */
+  function paintJunctions(sc, nj, tfs, mark, cl, lk) {
+    const geos = core.geometries;
     const first = tfs.values().next().value;
-    const w = first.width, h = first.height;
-    const scratch = newCanvas(w, h), sctx = scratch.getContext("2d");
+    const scratch = newCanvas(first.width, first.height), sctx = scratch.getContext("2d");
     for (const j of nj) { DR.applyTransform(sctx, tfs.get(j.id)); DR.drawAsphalt(sctx, geos[j.id], cl); } // every road of every junction on one layer: composited once
     sc.save(); sc.setTransform(1, 0, 0, 1, 0, 0); sc.globalAlpha = state.asphaltOpacity; sc.drawImage(scratch, 0, 0); sc.globalAlpha = 1; sc.restore();
-    const lk = linkedArms();
     for (const j of nj) {
       const g = geos[j.id], tf = tfs.get(j.id);
       sc.save(); DR.applyTransform(sc, tf);
       const mcl = mark < 1 ? { ...cl, lane: fade(cl.lane, mark) } : cl;
       DR.drawMarkings(sc, g, mcl); DR.drawUnderpass(sc, g, cl);
+      if (isRampJ(j) && g.junction && g.junction.polygon) {   // v0.18: a merge / split point's box is outlined in its accent colour
+        sc.strokeStyle = ACCENT[j.kind]; sc.lineWidth = 0.7; sc.setLineDash([]); sc.beginPath();
+        g.junction.polygon.forEach((p, i) => (i ? sc.lineTo(p[0], p[1]) : sc.moveTo(p[0], p[1]))); sc.closePath(); sc.stroke();
+      }
       DR.fadeArmEnds(sc, { arms: g.arms.filter((a) => !lk.has(`${j.id}:${a.id}`)) }, 36); // only boundary arms fade out; link roads stay solid
       sc.restore();
       if (j.scenario.objects && j.scenario.objects.length && typeof DR.drawObjects === "function") DR.drawObjects(sc, g, j.scenario, { tf, palette: cl, layer: "static" });
+    }
+  }
+  function drawStatic(sc, tfs, mark, cl) {
+    const nj = core.network.junctions, lk = linkedArms();
+    const first = tfs.values().next().value;
+    const lvOf = new Map(nj.map((j) => [j.id, junctionLevel(j.scenario)]));
+    paintJunctions(sc, nj.filter((j) => lvOf.get(j.id) === "ground"), tfs, mark, cl, lk);
+    state.deckStatic = {};
+    for (const lv of Object.keys(decks)) {
+      const list = nj.filter((j) => lvOf.get(j.id) === lv);
+      if (!list.length) continue;
+      const off = newCanvas(first.width, first.height), oc = off.getContext("2d");
+      paintJunctions(oc, list, tfs, mark, { ...cl, asphalt: deckAsphalt[lv], asphaltSvc: deckSvc[lv] }, lk);
+      if (lv === "flyover" || lv === "flyover2") {   // a soft shadow under the raised road, baked once
+        const fin = newCanvas(first.width, first.height), fc = fin.getContext("2d");
+        fc.shadowColor = "rgba(0,0,0,.5)"; fc.shadowBlur = 12 * first.dpr; fc.shadowOffsetY = 3 * first.dpr; fc.drawImage(off, 0, 0);
+        state.deckStatic[lv] = fin;
+      } else state.deckStatic[lv] = off;
     }
   }
   function fade(col, k) {
@@ -233,7 +260,8 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       state.staticCanvas = off; state.staticKey = key;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(state.staticCanvas, 0, 0);
-    for (const x of Object.values(extras)) { x.ctx.setTransform(1, 0, 0, 1, 0, 0); x.ctx.clearRect(0, 0, x.canvas.width, x.canvas.height); }
+    for (const x of [...Object.values(extras), ...Object.values(decks)]) { x.ctx.setTransform(1, 0, 0, 1, 0, 0); x.ctx.clearRect(0, 0, x.canvas.width, x.canvas.height); }
+    for (const [lv, cv] of Object.entries(state.deckStatic || {})) decks[lv].ctx.drawImage(cv, 0, 0);
     const st = state.badges ? net.stats() : null;
     let nVeh = 0; for (const j of core.network.junctions) nVeh += net.sims[j.id].vehicles.length;
     const lod = lodGov.frame(nVeh); let vehMs = 0;
@@ -247,25 +275,25 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       const gsMap = new Map(j.scenario.approaches.map((a) => [a.id, a.grade_sep]));   // v0.17.2: through traffic of a road set to Flyover / Underpass rides the flyover / underpass pane
       let vehs = sim.vehicles;
       if (layered) {
-        const lv = levelsOf(j), by = { ground: [], flyover: [], underpass: [] };
+        const lv = levelsOf(j), by = { ground: [], flyover: [], flyover2: [], underpass: [], underpass2: [] };
         for (const v of sim.vehicles) by[v.gradeSeparated && gsMap.get(v.from) === "underpass" ? "underpass" : v.gradeSeparated ? "flyover" : vehLevel(lv, v)].push(v);
         vehs = by.ground;
-        for (const k of ["underpass", "flyover"]) if (by[k].length) DR.drawVehicles(extras[k].ctx, by[k], tf, { palette: cl, geometry: g, lod });
+        for (const k of ["underpass2", "underpass", "flyover", "flyover2"]) if (by[k].length) DR.drawVehicles(extras[k].ctx, by[k], tf, { palette: cl, geometry: g, lod });
       }
       DR.drawVehicles(ctx, vehs, tf, { palette: cl, gradeSeparated: layered ? undefined : false, geometry: g, lod });
       vehMs += performance.now() - tv0;
       if (!layered && DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(extras.flyover.ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
       if (st && j.kind !== "road") drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);   // v0.17.1: a road without junctions has no queue badges
-      if (state.ring && j.id === core.active && j.kind !== "road" && core.network.junctions.length > 1) drawRing(ctx, g, tf);
+      if (state.ring && j.id === core.active && j.kind !== "road" && core.network.junctions.length > 1) drawRing(ctx, g, tf, ACCENT[j.kind]);
     }
     lodGov.record(vehMs);
     if (st) drawSpillback(ctx, st, tfs, cl);
   }
   core.handlers.draw = draw;
 
-  function drawRing(c, g, tf) {
+  function drawRing(c, g, tf, col) {
     const b = g.bounds, r = Math.min(80, Math.max(30, Math.min(b.maxX - b.minX, b.maxY - b.minY) / 2 * 0.55)) * tf.scale;
-    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.strokeStyle = "rgba(76,141,255,.75)"; c.lineWidth = 2 * tf.dpr; c.setLineDash([6 * tf.dpr, 5 * tf.dpr]);
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.strokeStyle = col || "rgba(76,141,255,.75)"; c.lineWidth = 2 * tf.dpr; c.setLineDash([6 * tf.dpr, 5 * tf.dpr]);
     c.beginPath(); c.arc(tf.ox, tf.oy, r, 0, Math.PI * 2); c.stroke(); c.restore();
   }
   function drawBadges(c, g, j, jst, tf, cl, st) {
@@ -309,11 +337,11 @@ export function createNetworkSimLayer(L, map, opts = {}) {
   }
 
   const redraw = () => draw();
-  const allCanvases = () => [canvas, ...Object.values(extras).map((x) => x.canvas)];
+  const allCanvases = () => [canvas, ...Object.values(extras).map((x) => x.canvas), ...Object.values(decks).map((x) => x.canvas)];
   const onZoomAnim = () => { for (const c of allCanvases()) c.style.opacity = "0"; };
   const onZoomEnd = () => { for (const c of allCanvases()) c.style.opacity = ""; draw(); };
   const Layer = L.Layer.extend({
-    onAdd(m) { state.added = true; pane.appendChild(canvas); for (const x of Object.values(extras)) x.pane.appendChild(x.canvas); m.on("move zoom viewreset resize moveend zoomend", redraw); m.on("zoomanim", onZoomAnim); m.on("zoomend", onZoomEnd); draw(); },
+    onAdd(m) { state.added = true; pane.appendChild(canvas); for (const x of [...Object.values(extras), ...Object.values(decks)]) x.pane.appendChild(x.canvas); m.on("move zoom viewreset resize moveend zoomend", redraw); m.on("zoomanim", onZoomAnim); m.on("zoomend", onZoomEnd); draw(); },
     onRemove(m) { state.added = false; m.off("move zoom viewreset resize moveend zoomend", redraw); m.off("zoomanim", onZoomAnim); m.off("zoomend", onZoomEnd); for (const c of allCanvases()) if (c.parentNode) c.parentNode.removeChild(c); },
   });
   const layer = new Layer(); layer.addTo(map);

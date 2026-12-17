@@ -137,7 +137,8 @@ def test_lone_flyover_road_carries_traffic_without_a_junction_chip(page):
     page.evaluate("window.__imvt.ws.cores.baseline.play && window.__imvt.ws.cores.baseline.play()")
     page.wait_for_function(f"(() => {{ const s = window.__imvt.ws.cores.baseline.sim.sims['{j['id']}']; return !!s && s.vehicles.length > 0; }})()", timeout=20000)
     assert page.evaluate(f"Object.keys({NET}.inflows).filter((k) => k.startsWith('{j['id']}:')).length") == 2
-    page.wait_for_selector(".imvt-lv-deck", state="attached", timeout=5000)
+    # v0.18: a road that sits on one level is drawn as a real road on its own deck canvas (flyover 1 pane), not as a plain deck line
+    page.wait_for_selector(".leaflet-imvt-deck-f1-pane canvas", state="attached", timeout=5000)
     # the analytic engine: almost no delay
     res = page.evaluate(f"fetch('/api/network/evaluate', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify({{ network: {NET}, engine: 'analytic' }}) }}).then((r) => r.json())")
     delay = res["junctions"][j["id"]]["avg_delay_s"]

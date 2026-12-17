@@ -331,3 +331,11 @@
 .ime-ramp > summary:hover { color: var(--ime-text); }
 .ime-ramp > summary:focus-visible { outline: 3px solid #f5a623; outline-offset: 1px; border-radius: 6px; }
 .ime-ramp[hidden] { display: none; }
+
+/* v0.18: the Flyovers section adds two tools: on shorter windows the rail wraps into two columns so every tool stays on the map */
+.ime-sec { flex: none; }
+.ime-rail .ime-sec { font-size: 9px; line-height: 12px; }
+@media (max-height: 960px) {
+  .ime-toolbar.ime-rail:not(.ime-fab) { flex-direction: row; flex-wrap: wrap; align-items: flex-start; align-content: flex-start; width: 106px; max-width: 106px; }
+  .ime-toolbar.ime-rail:not(.ime-fab) .ime-sep, .ime-toolbar.ime-rail:not(.ime-fab) .ime-sec { flex: 0 0 100%; }
+}

@@ -88,6 +88,9 @@ class LaneChange(BaseModel):
     )
 
 
+RoadLevel = Literal["ground", "flyover", "flyover2", "underpass", "underpass2"]
+
+
 class Approach(BaseModel):
     id: str = Field(min_length=1, max_length=16, description="Short unique id, e.g. 'N', 'SE', 'E2'")
     name: str = ""
@@ -138,11 +141,15 @@ class Approach(BaseModel):
     grade_sep: Literal["none", "flyover", "underpass"] = Field(
         default="none", description="How this main road's through traffic crosses the junction"
     )
-    level: Literal["ground", "flyover", "underpass"] = Field(
+    level: RoadLevel = Field(
         default="ground",
-        description="Level this road runs at (v0.14.1, drawn roads): sets the draw order of its vehicles",
+        description=(
+            "Level this road runs at (v0.14.1, drawn roads): sets the draw order of its vehicles. "
+            "v0.18: 'flyover2' / 'underpass2' are the second levels; "
+            "plain 'flyover' / 'underpass' (older files) are level 1"
+        ),
     )
-    level_to: Literal["ground", "flyover", "underpass"] | None = Field(
+    level_to: RoadLevel | None = Field(
         default=None,
         description="Level at the far end (v0.17): None or equal to `level` = plain road, different = ramp",
     )
@@ -181,7 +188,7 @@ class Approach(BaseModel):
         return self
     shape: list[tuple[float, float]] = Field(
         default_factory=list,
-        max_length=20,
+        max_length=200,
         description=(
             "Optional road centreline breakpoints in local metres (x east, y north) from the junction centre outward, "
             "excluding the centre; the last point is the arm end. Empty = straight along bearing_deg for length_m. "
@@ -446,9 +453,16 @@ class NetJunction(BaseModel):
     id: str = Field(min_length=1, max_length=8, description="e.g. J1")
     scenario: Scenario
     offset_s: float = Field(default=0, ge=0, le=300, description="Signal offset relative to the network clock")
-    kind: Literal["junction", "road"] = Field(
+    kind: Literal["junction", "road", "merge", "split"] = Field(
         default="junction",
-        description='"road" = a 2-arm pseudo-junction: a road that meets nothing at its level (uncontrolled)',
+        description=(
+            '"road" = a 2-arm pseudo-junction: a road that meets nothing at its level (uncontrolled). '
+            '"merge" / "split" (v0.18) = a junction where a ramp joins / leaves a road: '
+            "an ordinary junction, shown in an accent colour"
+        ),
+    )
+    label: str | None = Field(
+        default=None, max_length=8, description='Short display label, e.g. "M1" (merge) or "S1" (split)'
     )
 
 

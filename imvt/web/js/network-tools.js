@@ -1,12 +1,12 @@
 // Network overlay and tools on the map (v0.8): junction rings and chips, link markers (with green-wave chevrons), the "Add junction"
 // tool (click the map) and the "Connect" tool (drag from one junction's road end to another's, or tap one then the other).
 // Pure Leaflet; all the decisions (what a link does to the arms, refusals) live in network-edit.js and the host callbacks.
-import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm, isRoadJ, realJunctions } from "./network-edit.js";
+import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm, isRoadJ, isRampJ, junctionTag, realJunctions } from "./network-edit.js";
 import { buildGeometry, armLine } from "./geom.js";
 import { bearingOfXY, toLatLon } from "./geo.js";
 import * as PR from "./pen-road.js";
 import * as PJ from "./pen-junction.js";
-import { LEVELS, LEVEL_LABEL, levelsMeet, levelAtFrac } from "./road-levels.js";
+import { LEVELS, LEVEL_LABEL, levelsMeet, levelAtFrac, levelRank } from "./road-levels.js";
 
 const RING_M = 34;
 const SNAP_PX = 40;
@@ -14,7 +14,7 @@ const SNAP_PX = 40;
 /**
  * createNetworkTools(L, map, host) -> { setNetwork(net, activeId), setMode(mode), getMode(), destroy() }
  * host: { getNetwork(), getActive(), onSelect(id), onPlace(latlng, { blank, find }), onConnect(a, b), onDraw(points, { endM, centreM }), onMode(mode), toast(msg) }
- * mode: null | "add" | "connect" | "pen" (v0.15.2: Draw road, see pen-road.js)
+ * mode: null | "add" | "connect" | "pen" (v0.15.2: Draw road, see pen-road.js) | "flyover" | "ramp" (v0.18: the Flyovers section, same click-points interaction)
  */
 export function createNetworkTools(L, map, host) {
   const container = map.getContainer();
@@ -57,15 +57,16 @@ export function createNetworkTools(L, map, host) {
         const sc = j.scenario;
         if (!Number.isFinite(sc.lat)) continue;
         const isActive = j.id === active;
-        if (!isActive) group.addLayer(L.circle([sc.lat, sc.lon], {
-          radius: RING_M, pane: paneName, interactive: false, className: `net-ring${isActive ? " active" : ""}`,
-          color: isActive ? "#2f81f7" : "#8fa2ab", weight: isActive ? 3 : 1.5, dashArray: isActive ? null : "5 6", opacity: isActive ? 0.95 : 0.8,
-          fillColor: "#2f81f7", fillOpacity: isActive ? 0.07 : 0.02,
+        const accent = isRampJ(j) ? (j.kind === "merge" ? "#12a594" : "#8b5cf6") : null;   // v0.18: merge points are teal, split points purple
+        if (!isActive || accent) group.addLayer(L.circle([sc.lat, sc.lon], {
+          radius: RING_M, pane: paneName, interactive: false, className: `net-ring${isActive ? " active" : ""}${accent ? ` net-accent net-ring-${j.kind}` : ""}`,
+          color: accent || (isActive ? "#2f81f7" : "#8fa2ab"), weight: isActive ? 3 : 1.5, dashArray: isActive && !accent ? null : "5 6", opacity: isActive ? 0.95 : 0.8,
+          fillColor: accent || "#2f81f7", fillOpacity: isActive ? 0.07 : 0.02,
         }));
         const chip = L.marker([sc.lat, sc.lon], {
-          keyboard: true, title: `Edit ${j.id}${sc.junction_name ? ` (${sc.junction_name})` : ""}`, pane: paneName, zIndexOffset: isActive ? 500 : 0,
+          keyboard: true, title: `Edit ${junctionTag(j)}${sc.junction_name ? ` (${sc.junction_name})` : ""}`, pane: paneName, zIndexOffset: isActive ? 500 : 0,
           icon: L.divIcon({ className: "net-chip-wrap", iconSize: [0, 0],
-            html: `<button type="button" class="net-chip${isActive ? " active" : ""}" data-jid="${esc(j.id)}" aria-label="Select junction ${esc(j.id)}">${esc(j.id)}</button>` }),
+            html: `<button type="button" class="net-chip${isActive ? " active" : ""}${isRampJ(j) ? ` net-accent net-chip-${j.kind}` : ""}" data-jid="${esc(j.id)}" aria-label="Select ${isRampJ(j) ? (j.kind === "merge" ? "merge point" : "split point") : "junction"} ${esc(junctionTag(j))}">${esc(junctionTag(j))}</button>` }),
         });
         chip.on("click", (e) => { L.DomEvent.stopPropagation(e); if (!mode || mode === "connect") host.onSelect(j.id); });
         group.addLayer(chip);
@@ -224,6 +225,32 @@ export function createNetworkTools(L, map, host) {
   penBar.append(lbl("Starts at", penStartSel), lbl("Ends at", penEndSel), penHint);
   (container.parentElement || container).append(penBar);
   for (const el of [penBar]) { L.DomEvent.disableClickPropagation(el); L.DomEvent.disableScrollPropagation(el); }
+  /* v0.18: the Flyovers section: flyover block bar (level, lanes, one-way, divider) and ramp block bar (lanes) */
+  const mkSel = (id, label, opts, def) => { const sel = document.createElement("select"); sel.id = id; sel.setAttribute("aria-label", label); for (const [v, t] of opts) { const o = document.createElement("option"); o.value = String(v); o.textContent = t; sel.append(o); } sel.value = String(def); return sel; };
+  const flyLevelSel = mkSel("fly-level", "Flyover level", ["flyover", "flyover2", "underpass", "underpass2"].map((l) => [l, LEVEL_LABEL[l]]), "flyover");
+  const flyLanesSel = mkSel("fly-lanes", "Lanes each way", [1, 2, 3, 4].map((n) => [n, String(n)]), 2);
+  const flyMedianSel = mkSel("fly-median", "Divider", [[0, "Painted"], [1, "1 m"], [3, "3 m"], [6, "6 m"]], 0);
+  const flyOneWay = document.createElement("input"); flyOneWay.type = "checkbox"; flyOneWay.id = "fly-oneway"; flyOneWay.setAttribute("aria-label", "One-way");
+  const flyBar = document.createElement("div");
+  flyBar.className = "net-penbar"; flyBar.id = "fly-bar"; flyBar.hidden = true; flyBar.setAttribute("role", "group"); flyBar.setAttribute("aria-label", "Flyover block");
+  const flyHint = document.createElement("span"); flyHint.className = "hint"; flyHint.textContent = "Click points along the map, double-click or Enter to finish";
+  flyBar.append(lbl("Level", flyLevelSel), lbl("Lanes each way", flyLanesSel), lbl("One-way", flyOneWay), lbl("Divider", flyMedianSel), flyHint);
+  const rampLanesSel = mkSel("ramp-lanes", "Ramp lanes", [[1, "1"], [2, "2"]], 1);
+  const rampBar = document.createElement("div");
+  rampBar.className = "net-penbar"; rampBar.id = "ramp-bar"; rampBar.hidden = true; rampBar.setAttribute("role", "group"); rampBar.setAttribute("aria-label", "Ramp block");
+  const rampHint = document.createElement("span"); rampHint.className = "hint"; rampHint.textContent = "Start on a road, end on a road 1 or 2 levels up or down";
+  rampBar.append(lbl("Lanes", rampLanesSel), rampHint);
+  for (const el of [flyBar, rampBar]) { (container.parentElement || container).append(el); L.DomEvent.disableClickPropagation(el); L.DomEvent.disableScrollPropagation(el); }
+  const flyOpts = () => ({ level: flyLevelSel.value, lanes_fwd: Number(flyLanesSel.value), lanes_back: flyOneWay.checked ? 0 : Number(flyLanesSel.value), median_m: flyOneWay.checked ? 0 : Number(flyMedianSel.value) });
+  const blockMode = () => mode === "flyover" || mode === "ramp";
+  const drawMode = () => mode === "pen" || blockMode();
+  /** Ramp ends: the road under the cursor on any level (a ramp's middle is on none); the end must be 1 or 2 levels from the start's. */
+  function rampHit(latlng, fromLevel) {
+    if (!net || !net.junctions.length) return null;
+    const o = PJ.frameOf(net), xy = PJ.toXYOf(o, latlng.lat, latlng.lng);
+    const h = PJ.roadAt(bodiesNow(), xy, { pad: PJ.SNAP_PAD_M, accept: (b, s, f) => { const l = levelAtFrac(b.def, f); if (l == null) return false; if (fromLevel == null) return true; const d = Math.abs(levelRank(l) - levelRank(fromLevel)); return d === 1 || d === 2; } });
+    return h ? { ...h, o, level: levelAtFrac(h.body.def, h.frac) } : null;
+  }
   const penLevels = () => ({ startLevel: penStartSel.value, endLevel: penEndSel.value });
   let penBodies = null, penBodiesFor = null, penTarget = null;
   const bodiesNow = () => { if (!net) return []; if (penBodiesFor !== net) { penBodies = PJ.roadBodies(net); penBodiesFor = net; } return penBodies; };
@@ -275,6 +302,7 @@ export function createNetworkTools(L, map, host) {
   const penStartKey = () => (pen && pen.start && pen.start.kind === "end" ? `${pen.start.junction}:${pen.start.arm}` : null);
   /** The snap target a pointer at `at` would pick: the start (road end or centre) before drawing, a free road end of another road after. */
   function penCandidate(at) {
+    if (blockMode()) return null;   // flyover / ramp blocks snap to nothing (free-form), a ramp only rests on roads
     const o = snapOpts();
     if (!pen) return PR.findSnap(penT, at.lat, at.lng, o);
     return PR.findSnap(penT, at.lat, at.lng, { ...o, kinds: ["end"], skipLinked: true, except: penStartKey() ? [penStartKey()] : [] });
@@ -292,20 +320,21 @@ export function createNetworkTools(L, map, host) {
     if (!pen) return;
     const pts = PR.dedupeLatLons(pen.pts);
     if (pts.length < 2) { host.toast("Click at least one more point, then double-click to finish."); return; }
-    const o = { ...snapOpts(), ...penLevels() };
+    const o = { ...snapOpts(), ...penLevels(), block: mode === "pen" ? null : mode, ...(mode === "flyover" ? flyOpts() : {}), ...(mode === "ramp" ? { lanes: Number(rampLanesSel.value) } : {}) };
     penReset();
     host.onDraw(pts, o);
   }
   function penCancel() { if (!pen) return false; penReset(); host.toast("Road cancelled."); return true; }
 
   function onPenClick(e) {
-    if (mode !== "pen") return;
+    if (!drawMode()) return;
     if (e.target.closest(".leaflet-control, .toasts, .ime-toolbar, .ime-card, .leaflet-popup")) return;
     e.stopImmediatePropagation(); e.preventDefault();
     if (e.detail > 1 && pen) return;   // the second click of a double-click: the dblclick that follows finishes
     const at = map.mouseEventToLatLng(e);
     if (!net) return;
     const hit = penCandidate(at);
+    if (mode === "flyover" || mode === "ramp") { onBlockClick(e, at); return; }
     if (!pen) {
       if (hit && hit.kind === "end" && hit.linked) { host.toast(`${hit.junction}:${hit.arm} is already linked: start from a free road end.`); return; }
       const body = hit ? null : penRoadHit(at, "start");
@@ -324,13 +353,35 @@ export function createNetworkTools(L, map, host) {
     penPreview([at.lat, at.lng]);
     if (hit || rhit) penFinish();   // landing on another road end (links it) or on a road of the same level (makes a junction) finishes the road
   }
+  /** Flyover / ramp block clicks: a flyover starts anywhere; a ramp must start on a road and finishes on a road of a level 1 or 2 away. */
+  function onBlockClick(e, at) {
+    if (!pen) {
+      let from = null;
+      if (mode === "ramp") {
+        const h = rampHit(at, null);
+        if (!h) { host.toast("Start the ramp on a road (ground, flyover or underpass), anywhere across its width."); return; }
+        from = h.level;
+      }
+      pen = { start: null, from, pts: [{ lat: at.lat, lon: at.lng }] };
+      host.toast(mode === "ramp" ? `Ramp starts on a ${LEVEL_LABEL[from].toLowerCase()} road. Click to add points, finish on a road one or two levels up or down. Esc cancels.` : `Flyover block: click to add points, double-click or Enter to finish. Esc cancels.`);
+      penPreview([at.lat, at.lng]);
+      return;
+    }
+    const p = { lat: at.lat, lon: at.lng }, last = pen.pts[pen.pts.length - 1];
+    if (map.distance([last.lat, last.lon], [p.lat, p.lon]) < PR.MIN_NEW_POINT_GAP_M) return;
+    pen.pts.push(p);
+    penPreview([at.lat, at.lng]);
+    if (mode === "ramp" && rampHit(at, pen.from)) penFinish();
+  }
   function onPenDbl(e) {
-    if (mode !== "pen") return;
+    if (!drawMode()) return;
     if (e.target.closest(".leaflet-control, .toasts, .ime-toolbar, .ime-card, .leaflet-popup")) return;
     e.stopImmediatePropagation(); e.preventDefault();
     penFinish();
   }
   function onPenMove(e) {
+    if (mode === "ramp") { penShowTarget(rampHit(e.latlng, pen ? pen.from : null)); if (pen) penPreview([e.latlng.lat, e.latlng.lng]); return; }
+    if (mode === "flyover") { if (pen) penPreview([e.latlng.lat, e.latlng.lng]); return; }
     if (mode !== "pen") return;
     const hit = penCandidate(e.latlng);
     penHighlight(hit);
@@ -347,10 +398,10 @@ export function createNetworkTools(L, map, host) {
     firstTap = null; closePopup();
     container.classList.toggle("net-tool-add", mode === "add");
     container.classList.toggle("net-tool-connect", mode === "connect");
-    container.classList.toggle("net-tool-pen", mode === "pen");
+    container.classList.toggle("net-tool-pen", drawMode());
     penReset();
-    penBar.hidden = mode !== "pen";
-    if (mode === "pen") { dblZoomWas = map.doubleClickZoom.enabled(); map.doubleClickZoom.disable(); }
+    penBar.hidden = mode !== "pen"; flyBar.hidden = mode !== "flyover"; rampBar.hidden = mode !== "ramp";
+    if (drawMode()) { dblZoomWas = map.doubleClickZoom.enabled(); map.doubleClickZoom.disable(); }
     else if (dblZoomWas) { map.doubleClickZoom.enable(); dblZoomWas = false; }
     if (mode !== "add" && ghost) { map.removeLayer(ghost); ghost = null; }
     draw();
@@ -358,9 +409,9 @@ export function createNetworkTools(L, map, host) {
   }
 
   function onKey(e) {
-    if (e.key === "Escape" && mode) { if (mode === "pen" && pen) penCancel(); else setMode(null); return; }
+    if (e.key === "Escape" && mode) { if (drawMode() && pen) penCancel(); else setMode(null); return; }
     const t = e.target;
-    if (e.key === "Enter" && mode === "pen" && pen && !(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"))) { e.preventDefault(); penFinish(); }
+    if (e.key === "Enter" && drawMode() && pen && !(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"))) { e.preventDefault(); penFinish(); }
   }
   document.addEventListener("keydown", onKey);
   map.on("zoomend moveend", () => { /* handles are anchored to lat/lon: nothing to do */ });
@@ -384,7 +435,7 @@ export function createNetworkTools(L, map, host) {
       container.removeEventListener("dblclick", onPenDbl, true);
       if (dblZoomWas) map.doubleClickZoom.enable();
       map.removeLayer(penLayer);
-      penBar.remove();
+      penBar.remove(); flyBar.remove(); rampBar.remove();
       closePopup();
       for (const g of [group, handles]) map.removeLayer(g);
       if (ghost) map.removeLayer(ghost);

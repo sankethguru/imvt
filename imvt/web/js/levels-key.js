@@ -14,7 +14,7 @@ export function createLevelsKey(map, { guide = { on: false, opacity: 0.4 } } = {
   const val = el("b", { id: "lv-guide-val", text: `${Math.round(guide.opacity * 100)}%` });
   const body = el("div", { class: "lv-body", id: "lv-body", hidden: true },
     el("div", { class: "lv-h", text: "ROAD LEVELS" }),
-    sw("g", "Ground"), sw("f", "Flyover"), sw("u", "Underpass"), sw("r", "Ramp (climbs between levels)"),
+    sw("g", "Ground"), sw("f1", "Flyover 1"), sw("f2", "Flyover 2"), sw("u1", "Underpass 1"), sw("u2", "Underpass 2"), sw("r", "Ramp (climbs between levels)"), sw("m", "Merge point (M)"), sw("s", "Split point (S)"),
     el("label", { class: "lv-guide" }, on, el("span", { text: "Tracing guide (faint map)" })),
     el("label", { class: "lv-guide" }, el("span", { text: "Opacity" }), range, val));
   const btn = el("button", { type: "button", class: "lv-btn", id: "lv-btn", "aria-expanded": "false", "aria-controls": "lv-body", text: "Levels", onclick: () => {

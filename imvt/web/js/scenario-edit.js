@@ -3,12 +3,13 @@
 // detect a rejected edit with `next === prev`.
 import { cloneScenario, compassLabel, unservedMovements, moveKey } from "./logic.js";
 import { destination, buildGeometry, armPoint } from "./geom.js";
+import { simplifyShape } from "./simplify.js";
 import { gradeSepOf } from "./destinations.js";
 import { bearingOfXY, snapAngle, toLatLon, toXY } from "./geo.js";
 
 export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 2000] };
 export const DEFAULT_ARM = { lanes: 2, exit_lanes: 2, lane_width_m: 3.5, length_m: 120, median_m: 0 };
-export const MAX_SHAPE_POINTS = 20;  // mirrors imvt/models.py Approach.shape
+export const MAX_SHAPE_POINTS = 200;  // mirrors imvt/models.py Approach.shape
 export const SHAPE_LIMIT_M = 2000;   // v0.13.2: mirrors imvt/models.py Approach.shape (a road is up to 2 km long)
 export const MIN_SHAPE_RADIUS_M = 4; // first breakpoint must be at least this far from the centre
 export const MAX_ROADS = 12;         // mirrors the validator in imvt/models.py
@@ -619,7 +620,7 @@ export function setRoadShape(scenario, id, shape, opts = {}) {
   if (opts.offset && Number.isFinite(opts.offset[0]) && Number.isFinite(opts.offset[1])) {
     a.attach_offset_m = [round2f(clamp(opts.offset[0], -MAX_OFFSET_M, MAX_OFFSET_M)), round2f(clamp(opts.offset[1], -MAX_OFFSET_M, MAX_OFFSET_M))];
   }
-  const pts = shape.slice(0, MAX_SHAPE_POINTS).map(clampPt);
+  const pts = (shape.length > MAX_SHAPE_POINTS ? simplifyShape(shape, { max: MAX_SHAPE_POINTS }) : shape).map(clampPt);
   let next;
   if (pts.length === 1) {   // a straight map road: bearing and length instead of a shape
     a.shape = [];

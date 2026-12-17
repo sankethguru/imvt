@@ -244,9 +244,10 @@ def test_fit_roundabout_warns_about_a_flyover_but_never_applies_it(page):
 
 def test_rotary_flyover_by_hand_bypasses_the_ring(page):
     select_road(page, "W")
-    page.click(".ime-card .ime-grade [data-val=flyover]")
-    if page.locator(".ime-card [data-action=grade-partner-no]:visible").count():
-        page.click(".ime-card [data-action=grade-partner-no]")   # v0.17.2: the opposite road is offered the same level; this test is about W alone
+    page.evaluate(   # v0.18: the road card no longer offers grade_sep: load an older file's setting for W
+        """async () => { const E = await import('/static/js/scenario-edit.js'); const I = window.__imvt; const j = I.state.networks.baseline.junctions[0];
+          j.scenario = E.setGradeSep(j.scenario, 'W', 'flyover'); I.networkChanged('baseline'); }"""
+    )
     page.wait_for_function(f"{SC}.approaches.find(a => a.id === 'W').grade_sep === 'flyover'")
     info = page.evaluate("""async () => { const g = (await import('/static/js/geom.js')).buildGeometry(window.__imvt.state.scenarios.baseline);
       const m = g.movements.find(q => q.key === 'W:through'); const d = (await import('/static/js/deck.js')).deckSpines(g);

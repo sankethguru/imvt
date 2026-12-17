@@ -18,6 +18,10 @@ export const MAX_JUNCTIONS = 16;  // v0.14: drawn road networks
 export const MAX_ENTRIES = 24;    // v0.17.1: + roads without junctions ("road" pseudo-junctions: 2 arms, uncontrolled), which do not count toward the 16
 /** A "road" entry: a plain road that meets nothing at its level, modelled as a 2-arm through pseudo-junction (kind: "road"). */
 export const isRoadJ = (j) => !!j && j.kind === "road";
+/** v0.18: a merge / split point (where a ramp joins / leaves a road): a real junction shown in an accent colour. */
+export const isRampJ = (j) => !!j && (j.kind === "merge" || j.kind === "split");
+/** What the junction is called on the map and in the picker: its label ("M1", "S1") or its id. */
+export const junctionTag = (j) => (j && j.label) || (j && j.id) || "";
 /** Junctions the user sees and the 16-junction cap counts (everything but the "road" pseudo-junctions). */
 export const realJunctions = (net) => (net && net.junctions ? net.junctions.filter((j) => !isRoadJ(j)) : []);
 export const hasRoadJ = (net) => !!net && net.junctions.some(isRoadJ);
@@ -115,7 +119,8 @@ export function normalizeNetwork(obj) {
     sc.control = sc.control || { type: "signal", phases: [] };
     sc.control.phases = Array.isArray(sc.control.phases) ? sc.control.phases : [];
     const out = { id: j.id || (j.kind === "road" ? `R${i + 1}` : `J${i + 1}`), scenario: sc, offset_s: Number.isFinite(j.offset_s) ? j.offset_s : 0 };
-    if (j.kind === "road") out.kind = "road";
+    if (j.kind === "road" || j.kind === "merge" || j.kind === "split") out.kind = j.kind;
+    if (typeof j.label === "string" && j.label && out.kind !== "road") out.label = j.label.slice(0, 8);
     return out;
   });
   if (realJunctions(net).length > MAX_JUNCTIONS) { let n = 0; net.junctions = net.junctions.filter((j) => isRoadJ(j) || ++n <= MAX_JUNCTIONS); }
@@ -289,6 +294,12 @@ export const totalInflow = (net) => Object.entries(net.inflows || {}).reduce((a,
 export const nextJunctionId = (net) => { for (let i = 1; i <= MAX_ENTRIES; i++) if (!net.junctions.some((j) => j.id === `J${i}`)) return `J${i}`; return null; };
 export const nextRoadId = (net) => { for (let i = 1; i <= MAX_ENTRIES; i++) if (!net.junctions.some((j) => j.id === `R${i}`)) return `R${i}`; return null; };
 export const nextLinkId = (net) => { for (let i = 1; i < 99; i++) if (!(net.links || []).some((l) => l.id === `L${i}`)) return `L${i}`; return `L${Date.now() % 1000}`; };
+
+/** Next free merge / split label: "M1", "M2"... (prefix "M") or "S1"... (prefix "S"). */
+export function nextRampLabel(net, prefix) {
+  for (let i = 1; i < 100; i++) if (!net.junctions.some((j) => j.label === `${prefix}${i}`)) return `${prefix}${i}`;
+  return `${prefix}${net.junctions.length}`;
+}
 
 /** Add a junction (a Scenario). Returns { network, id } (a new object) or { error }. */
 export function addJunction(net, scenario, { kind = null } = {}) {

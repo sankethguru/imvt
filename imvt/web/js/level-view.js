@@ -3,7 +3,7 @@
 // (roadnet-editor/index.js): a flyover is a shadowed, lighter deck; a ramp fades between the colours of its two levels.
 import { roadBodies, frameOf } from "./pen-junction.js";
 import { toLatLon } from "./geo.js";
-import { armLevels, topLevel, LEVEL_COL, levelColour } from "./road-levels.js";
+import { armLevels, topLevel, junctionLevel, LEVEL_COL, levelColour } from "./road-levels.js";
 import { buildGeometry } from "./geom.js";
 import { gradeSepSpines } from "./deck.js";
 
@@ -64,16 +64,18 @@ export function createLevelLayer(L, map) {
     if (!net || !net.junctions.length) return;
     const o = frameOf(net), k = mpp();
     drawGradeSep(k);
+    const whole = new Set(net.junctions.filter((j) => junctionLevel(j.scenario) !== "ground").map((j) => j.id));
     for (const b of roadBodies(net, o)) {
       if (b.def.role === "service" || topLevel(b.def) === "ground") continue;
       const lv = armLevels(b.def), ramp = lv.from !== lv.to;
+      if (!ramp && whole.has(b.junction)) continue;   // v0.18: a junction / road that sits on one level is drawn as a real road by the simulation layer (lanes, dividers, arrows)
       const width = clamp(((b.def.lanes + b.def.exit_lanes) * (b.def.lane_width_m || 3.5) + (b.def.median_m || 0)) / k, 5, 90);
       const ll = (pts) => pts.map((p) => { const q = toLatLon(o, p[0], p[1]); return [q.lat, q.lon]; });
       const line = (pts, opt) => L.polyline(ll(pts), { pane: DECK_PANE, interactive: false, lineCap: "butt", lineJoin: "round", ...opt }).addTo(group);
       const cls = `imvt-lv imvt-lv-${ramp ? "ramp" : lv.from}`;
-      const over = lv.from === "flyover" || lv.to === "flyover";
+      const over = topLevel(b.def) === "flyover" || topLevel(b.def) === "flyover2";
       if (over) line(b.line, { color: "#000", opacity: 0.28, weight: width + 10, className: `${cls} imvt-lv-shadow` });
-      if (!ramp && lv.from === "flyover") {
+      if (!ramp && (lv.from === "flyover" || lv.from === "flyover2")) {
         line(b.line, { color: "#43535b", opacity: 1, weight: width + 4, className: `${cls} imvt-lv-edge` });
         line(b.line, { color: "#b9c5cb", opacity: 0.96, weight: width, className: `${cls} imvt-lv-deck` });
         line(b.line, { color: "#fff", opacity: 0.85, weight: 1.5, dashArray: "8 8", className: `${cls} imvt-lv-mark` });
@@ -81,10 +83,9 @@ export function createLevelLayer(L, map) {
         line(b.line, { color: "#cfd8dc", opacity: 0.9, weight: width + 3, dashArray: "6 5", className: `${cls} imvt-lv-edge` });
         line(b.line, { color: LEVEL_COL.underpass, opacity: 0.5, weight: width, className: `${cls} imvt-lv-deck` });
       } else {
-        line(b.line, { color: "#43535b", opacity: 0.9, weight: width + 4, className: `${cls} imvt-lv-edge` });
+        line(b.line, { color: "#43535b", opacity: 0.4, weight: width + 4, className: `${cls} imvt-lv-edge` });   // v0.18: see-through, so the road's own lanes and markings show
         const n = 10;
-        for (let i = 0; i < n; i++) line(sliceLine(b.line, i / n, (i + 1) / n), { color: levelColour(lv.from, lv.to, (i + 0.5) / n), opacity: 0.88, weight: width, className: `${cls} imvt-lv-grad` });
-        line(b.line, { color: "#fff", opacity: 0.8, weight: 1.5, dashArray: "8 8", className: `${cls} imvt-lv-mark` });
+        for (let i = 0; i < n; i++) line(sliceLine(b.line, i / n, (i + 1) / n), { color: levelColour(lv.from, lv.to, (i + 0.5) / n), opacity: 0.6, weight: width, className: `${cls} imvt-lv-grad` });
       }
     }
   }
