@@ -121,6 +121,7 @@ export function normalizeNetwork(obj) {
     const out = { id: j.id || (j.kind === "road" ? `R${i + 1}` : `J${i + 1}`), scenario: sc, offset_s: Number.isFinite(j.offset_s) ? j.offset_s : 0 };
     if (j.kind === "road" || j.kind === "merge" || j.kind === "split") out.kind = j.kind;
     if (typeof j.label === "string" && j.label && out.kind !== "road") out.label = j.label.slice(0, 8);
+    if (out.kind === "merge" && Number.isFinite(j.accel_m)) out.accel_m = Math.max(60, Math.min(250, Math.round(j.accel_m)));   // v0.18.1: acceleration lane length
     return out;
   });
   if (realJunctions(net).length > MAX_JUNCTIONS) { let n = 0; net.junctions = net.junctions.filter((j) => isRoadJ(j) || ++n <= MAX_JUNCTIONS); }

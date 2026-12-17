@@ -7,7 +7,7 @@ import { simplifyShape } from "./simplify.js";
 import { gradeSepOf } from "./destinations.js";
 import { bearingOfXY, snapAngle, toLatLon, toXY } from "./geo.js";
 
-export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [40, 2000] };
+export const LIMITS = { lanes: [0, 8], median: [0, 30], length: [15, 2000] };
 export const DEFAULT_ARM = { lanes: 2, exit_lanes: 2, lane_width_m: 3.5, length_m: 120, median_m: 0 };
 export const MAX_SHAPE_POINTS = 200;  // mirrors imvt/models.py Approach.shape
 export const SHAPE_LIMIT_M = 2000;   // v0.13.2: mirrors imvt/models.py Approach.shape (a road is up to 2 km long)
@@ -900,7 +900,7 @@ export function validateModel(s) {
     if (!a.id || a.id.length > 16) bad.push(`bad id ${a.id}`);
     if (!(a.bearing_deg >= 0 && a.bearing_deg < 360)) bad.push(`${a.id} bearing ${a.bearing_deg}`);
     range(`${a.id}.lanes`, a.lanes, 0, 8); range(`${a.id}.exit_lanes`, a.exit_lanes, 0, 8);
-    range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, 40, 2000);
+    range(`${a.id}.lane_width_m`, a.lane_width_m, 2.5, 5); range(`${a.id}.median_m`, a.median_m ?? 0, 0, 30); range(`${a.id}.length_m`, a.length_m ?? 120, LIMITS.length[0], 2000);
     if (a.role && !["main", "service"].includes(a.role)) bad.push(`${a.id}: role ${a.role}`);
     if (a.role === "service" && !ids.includes(a.service_of)) bad.push(`${a.id}: service_of ${a.service_of} is not a road`);
     if (a.attach_offset_m && (Math.abs(a.attach_offset_m[0]) > MAX_OFFSET_M || Math.abs(a.attach_offset_m[1]) > MAX_OFFSET_M)) bad.push(`${a.id}: joining point beyond ${MAX_OFFSET_M} m`);

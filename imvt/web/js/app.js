@@ -952,8 +952,16 @@ function buildControlExtra() {
     state.networks[key].green_wave.enabled = false;   // a hand-set offset is no longer the computed wave
     networkParamsChanged(key);
   });
+  const acc = h("input", { type: "number", id: "accel-input", min: 60, max: 250, step: 10, "aria-label": "Acceleration lane length in metres" });
+  acc.addEventListener("change", () => {
+    const key = netKey(), j = junctionOfDesign(key);
+    if (!j || acc.value === "" || j.kind !== "merge") return;
+    j.accel_m = Math.max(60, Math.min(250, Math.round(Number(acc.value) || 120)));
+    networkParamsChanged(key);
+  });
   const gw = h("button", { type: "button", id: "gw-open", className: "ime-pop-item", onclick: () => openGreenWave() }, h("span", { text: "Green wave…" }));
   const wrap = h("div", { className: "net-pop-extra", id: "net-pop-extra", hidden: true },
+    h("label", { className: "net-offset", id: "accel-row", hidden: true, title: "Length of the extra lane beside the road after a merge point (the lane then tapers out over 40 m)" }, h("span", { text: "Merge lane (m)" }), acc),
     h("div", { className: "net-pop-title", text: "NETWORK SIGNALS" }),
     h("label", { className: "net-offset" }, h("span", { text: "Offset (s)" }), off),
     gw, h("span", { id: "gw-state", className: "gw-state" }));
@@ -966,6 +974,8 @@ function refreshControlExtra() {
   const show = !!net && NE.realJunctions(net).length > 1 && !!j && !NE.isRoadJ(j);
   wrap.hidden = !show;
   if (!show) return;
+  const ar = $("accel-row");
+  if (ar) { ar.hidden = !(j.kind === "merge"); const ai = $("accel-input"); if (ai && ai !== document.activeElement) ai.value = String(Math.round(j.accel_m || 120)); }
   const inp = $("offset-input");
   const signal = j.scenario.control && j.scenario.control.type === "signal";
   if (inp !== document.activeElement) inp.value = String(Math.round(j.offset_s || 0));
@@ -1995,7 +2005,7 @@ function approachSection(s) {
       h("td", {}, numField(`Exit lanes, approach ${a.id}`, a.exit_lanes, (v) => { a.exit_lanes = Math.round(v); touch(); }, { min: 0, max: 8, step: 1 })),
       h("td", {}, numField(`Lane width in metres, approach ${a.id}`, a.lane_width_m, (v) => { a.lane_width_m = v; touch(); }, { min: 2.5, max: 5, step: 0.1 })),
       h("td", {}, numField(`Median (divider) width in metres, approach ${a.id}`, a.median_m ?? 0, (v) => { a.median_m = Math.max(0, Math.min(30, v)); touch(); }, { min: 0, max: 30, step: 0.5 })),
-      h("td", {}, numField(`Drawn arm length in metres, approach ${a.id}`, a.length_m ?? 120, (v) => { a.length_m = Math.max(40, Math.min(2000, Math.round(v))); touch(); }, { min: 40, max: 2000, step: 10 })),
+      h("td", {}, numField(`Drawn arm length in metres, approach ${a.id}`, a.length_m ?? 120, (v) => { a.length_m = Math.max(15, Math.min(2000, Math.round(v))); touch(); }, { min: 15, max: 2000, step: 10 })),
       h("td", { className: "lc-count", title: "Edit lane changes on the map (select the road)" }, laneChangeCountText(a)),   // v0.11 (read only)
       h("td", {}, checkbox(`Free left (slip lane), approach ${a.id}`, a.free_left, (v) => { a.free_left = v; touch(); renderEditor(); })),
       h("td", {}, checkbox(`Exit only, approach ${a.id}`, a.exit_only, (v) => { a.exit_only = v; if (v) a.lanes = 0; touch(); renderEditor(); })),

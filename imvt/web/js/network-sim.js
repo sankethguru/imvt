@@ -35,6 +35,7 @@ import { linkTapersFor } from "./lane-changes.js";
 import { createSim, VEHICLE_TYPES } from "./sim.js";
 import { toXY } from "./geo.js";
 import { solveFlows, partners, armKey, linkLengthM, clone } from "./network-solve.js";
+import { rampNetwork } from "./ramp-point.js";
 
 const HIST_BIN = 10;
 const LATSIGN = -1;
@@ -45,7 +46,8 @@ function hash2(a, b) {
   return (h >>> 0) / 4294967296;
 }
 
-export function createNetworkSim(network, geometries = null, opts = {}) {
+export function createNetworkSim(network0, geometries = null, opts = {}) {
+  const network = rampNetwork(network0);   // v0.18.1: merge / split points are real merges (an extra lane beside the host road), not junction boxes
   const o = { seed: 1, timing: null, demandScale: 1, twShare: null, warmupS: 0, ...opts };
   const flows = solveFlows(network);
   const partner = partners(network);
@@ -109,11 +111,17 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
     const A = J.get(d.from.junction), B = J.get(d.to.junction);
     const armA = d.from.arm, armB = d.to.arm;
     const jt = jointOf(A, armA, B, armB);
+    // v0.18.1: where the two roads have different lane counts (only the automatic link taper changes them) lane k of A continues as lane k + (nB - nA) of B: the lanes are
+    // anchored on the median side, so no two lanes of A are mapped onto one lane of B (that was a hard stop at the end of A); a dropped kerb lane merged on A already
+    const noSteps = (arm, dir) => !arm || !arm.profile || !arm.profile[dir] || !(arm.profile[dir].steps || []).length;
+    const aA0 = A.armById.get(armA), aB0 = B.armById.get(armB);
+    const laneAdj = aA0 && aB0 && noSteps(aA0, "out") && noSteps(aB0, "in") && aA0.exit.length && aB0.entry.length ? aB0.entry.length - aA0.exit.length : 0;
     const planOf = (v) => {
       if (v.xfer !== undefined) return v.xfer;
       const idx = Number(String(v.li.exitKey).split("|")[1]);
-      const plan = B.sim.planInbound(armB, v.id, Number.isFinite(idx) ? idx : 0);
-      return (v.xfer = plan ? { plan, laneIdx: Number.isFinite(idx) ? idx : 0 } : null);
+      const k = Number.isFinite(idx) ? idx : 0;
+      const plan = B.sim.planInbound(armB, v.id, Math.max(0, Math.min((aB0 ? aB0.entry.length : 1) - 1, k + laneAdj)));
+      return (v.xfer = plan ? { plan, laneIdx: k } : null);
     };
     A.sim.setGate(armA, {
       dm: jt.dm,
@@ -121,7 +129,17 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
         const x = planOf(v);
         if (!x) return null;
         const r = B.sim.inboundLeader(x.plan, v.type);
-        return r ? { gap: (v.m.L + jt.dm - v.s) + r.gap, v: r.v } : null;
+        let best = r ? { gap: (v.m.L + jt.dm - v.s) + r.gap, v: r.v } : null;
+        // v0.18.1: vehicles still on this road that are about to take the SAME lane of the neighbour (two exit lanes feeding fewer lanes) are leaders too, so the
+        // merge at the joint is a zip (gradual slowing) and not a hard stop at the end of the road
+        for (const o of A.sim.vehicles) {
+          if (o === v || o.region !== 2 || o.m.to !== armA || o.s <= v.s || o.s - v.s > 80) continue;
+          const ox = planOf(o);
+          if (!ox || ox.plan.li !== x.plan.li) continue;
+          const g = o.s - o.length - v.s;
+          if (!best || g < best.gap) best = { gap: Math.max(0.05, g), v: o.v };
+        }
+        return best;
       },
       accept(v, delay) {
         const x = planOf(v);
@@ -140,6 +158,12 @@ export function createNetworkSim(network, geometries = null, opts = {}) {
     });
   }
 
+  // v0.18.1: the speed limit changes over the last 30 m of a road, not as a step where the neighbour's road starts
+  for (const d of dirs) {
+    const A = J.get(d.from.junction), B = J.get(d.to.junction);
+    const lim = (B.armById.get(d.to.arm) || {}).speedKmh;
+    if (Number.isFinite(lim) && A.sim.setExitLimit) A.sim.setExitLimit(d.from.arm, lim);
+  }
   const sims = {}; for (const [id, j] of J) sims[id] = j.sim;
 
   function trackSpillback(dt) {

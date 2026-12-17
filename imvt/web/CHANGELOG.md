@@ -7,6 +7,17 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-17
+
+### Changed
+- Merge and split points are real merges: no junction box, stop line or zebra. A ramp joins as an extra kerb lane (merge lane, 120 m by default, adjustable 60–250 m in the M/S card) that tapers into the road; cars zip in using gaps without stopping. A split gets a 100 m exit lane. The analytic engine uses merge capacity.
+- A new junction can sit as close as about 42 m to another junction's stop line (was 92 m).
+
+### Fixed
+- Drawing a road with the pen from a merge or split point adds a road to it instead of failing.
+- A ramp that starts or ends within 60 m of a junction becomes a road of that junction; on a median, IMVT picks the carriageway going the ramp's way.
+- Vehicles no longer slow down or jerk where a link joins two junctions (including flyover to ground); the speed limit changes gradually.
+
 ## [0.18.0] - 2026-12-17
 
 ### Added

@@ -13,10 +13,12 @@ import * as NE from "./network-edit.js";
 import * as PR from "./pen-road.js";
 import { simplifyShape } from "./simplify.js";
 import { presetPhases } from "./signal-plan.js";
-import { armLevels, levelAtFrac, levelsMeet, setArmLevels, mergeAttach, levelRank, isRaised, MERGE_MAX_DEG, RAMP_RUN_M } from "./road-levels.js";
+import { armLevels, levelAtFrac, levelsMeet, setArmLevels, mergeAttach, levelRank, isRaised, junctionLevel, MERGE_MAX_DEG, RAMP_RUN_M } from "./road-levels.js";
 
 export const SNAP_PAD_M = 8;          // a road is hit within its half-width + this
-export const MIN_SIDE_M = 80;         // a split road needs this much between a new junction's stop line and the next junction's, in total (2 x 40 m arms)
+export const NEAR_JUNCTION_M = 60;    // v0.18.1: a ramp that starts / ends within this distance of a junction's stop line becomes an arm (exit / entry) of that junction
+export const NEAR_MERGE_M = 40;       // v0.18.1: a pen that starts this close to a merge / split point starts from it (they have no box to click on)
+export const MIN_SIDE_M = 2 * E.LIMITS.length[0];   // a split road needs this much between a new junction's stop line and the next junction's, in total (two minimum-length arms, 30 m; v0.18.1: was 80)
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const r2 = (v) => Math.round(v * 100) / 100;
 const len = (pts) => polylineLength(pts);
@@ -74,6 +76,25 @@ function segHit(p, q, r, s) {
 }
 const tangentAt = (pts, s, back = 12) => { const a = pointAtS(pts, Math.max(0, s - back)), b = pointAtS(pts, Math.min(len(pts), s + back)); return bearingOfXY(b[0] - a[0], b[1] - a[1]); };
 const angGap = (a, b) => { const d = Math.abs((((a - b) % 360) + 540) % 360 - 180); return d; };
+/**
+ * v0.18.1: can a road end that travels in direction `heading` (deg; a ramp leaving / entering) rest on this road at arc s? A one-way carriageway only if its travel
+ * direction is within 90 degrees of `heading`; a two-way road (or no heading) always. Picks the right carriageway where two one-way roads run side by side.
+ */
+export function carriageOk(b, s, heading) {
+  if (heading == null) return true;
+  const d = b.def || {};
+  if ((d.lanes || 0) > 0 && (d.exit_lanes || 0) > 0) return true;
+  const along = tangentAt(b.line, s);
+  const travel = (d.exit_lanes || 0) > 0 ? along : (along + 180) % 360;   // an exit-only road carries traffic away from its stop line, an entry-only road toward it
+  return angGap(travel, heading) <= 90;
+}
+/** Bearing (deg) of a path from its start (or into its end) over the first / last >= 10 m. */
+function pathHeading(path, atEnd) {
+  const pts = atEnd ? [...path].reverse() : path, a = pts[0];
+  const b = pts.find((p) => dist(p, a) >= 10) || pts[pts.length - 1];
+  const h = bearingOfXY(b[0] - a[0], b[1] - a[1]);
+  return atEnd ? (h + 180) % 360 : h;
+}
 
 /* ---------------------------------------------------------------------------------------------- road bodies in one frame */
 /** The common frame: local metres around the first junction's centre. */
@@ -195,7 +216,7 @@ function setLevels(net, jid, armId, from, to) {
  * Layout: the host arm (and its partner arm, if the road is a link) is shortened to a join point halfway to the new junction; the new junction gets an arm
  * toward each side, joined by links. A boundary host keeps its open end on the new junction's far arm (its entry traffic moves with it).
  */
-export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
+export function splitRoadAt(net, hit, { template, o = frameOf(net), longSide = null }) {
   if (NE.realJunctions(net).length >= NE.MAX_JUNCTIONS) return { error: `A network can have up to ${NE.MAX_JUNCTIONS} junctions.` };
   const body = hit.body;
   const bodies = hit.bodies || roadBodies(net, o);
@@ -220,8 +241,8 @@ export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
   const right = [...cutTail(W, c)];              // P -> far end of the second arm / the open end
   const Hl = len(left), Hr = len(right);
   const min = (MIN_SIDE_M + stopN);
-  if (Hl < min) return { error: `Too close to ${first.junction}: cross the road at least ${Math.ceil(min)} m from its stop line.` };
-  if (second && Hr < min) return { error: `Too close to ${second.junction}: cross the road at least ${Math.ceil(min)} m from its stop line.` };
+  if (Hl < min) return { error: `Too close to ${first.junction}: a new junction needs at least ${Math.ceil(min)} m from its stop line (this spot is ${Math.floor(Hl)} m). Move it further along the road.` };
+  if (second && Hr < min) return { error: `Too close to ${second.junction}: a new junction needs at least ${Math.ceil(min)} m from its stop line (this spot is ${Math.floor(Hr)} m). Move it further along the road.` };
   const copy = (b, swap) => ({ lanes: swap ? b.def.exit_lanes : b.def.lanes, exit_lanes: swap ? b.def.lanes : b.def.exit_lanes, speed_kmh: b.def.speed_kmh, lane_width_m: b.def.lane_width_m, median_m: b.def.median_m });
   const lv = armLevels(body.def);
   const here = levelAtFrac(body.def, hit.frac) || lv.from;
@@ -230,8 +251,9 @@ export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
   if (oldLink) net2.links = net2.links.filter((l) => l.id !== oldLink.id);
   else delete net2.inflows[body.key];
   // side 1: host `first` shortened to a join, new arm on N toward it
-  const side = (host, pathFromHost, swap) => {
-    const m = (len(pathFromHost) - stopN) / 2;
+  const side = (host, pathFromHost, swap, isLong = false) => {
+    // v0.18.1: toward the side that carries a merge's acceleration lane / a split's deceleration lane the new junction's arm takes nearly all of the distance
+    const m = isLong ? E.LIMITS.length[0] + 1 : (len(pathFromHost) - stopN) / 2;
     const toJoin = cutHead(pathFromHost, m);
     const hjn = NE.junctionOf(net2, host.junction), hsc = hjn.scenario;
     const stopH = (buildGeometry(hsc).arms.find((x) => x.id === host.arm) || { stopDist: 12 }).stopDist;
@@ -247,11 +269,11 @@ export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
     net2.links.push(link);
     return { arm: r.id, link, host };
   };
-  const s1 = side(first, left, true);
+  const s1 = side(first, left, true, longSide === "near");
   if (s1.error) return s1;
   res.near = { junction: N, arm: s1.arm, link: s1.link };
   if (second) {
-    const s2 = side(second, [...right].reverse(), true);
+    const s2 = side(second, [...right].reverse(), true, longSide === "far");
     if (s2.error) return s2;
     res.far = { junction: N, arm: s2.arm, link: s2.link };
   } else {
@@ -371,7 +393,7 @@ export function planPenNetwork(net, points, opts = {}) {
   const targets = opts.noSnap ? [] : (opts.targets || PR.penTargets(net));   // v0.18: flyover / ramp blocks draw free-form (no snapping to road ends)
   const bodies = roadBodies(net, o);
   const notes = [];
-  const sT = PR.findSnap(targets, pts[0].lat, pts[0].lon, { endM, centreM });
+  let sT = PR.findSnap(targets, pts[0].lat, pts[0].lon, { endM, centreM });
   if (sT && sT.kind === "end" && sT.linked) { const l = NE.linkOfArm(net, sT.junction, sT.arm); return { error: `${NE.armKey(sT.junction, sT.arm)} is already linked (${l ? l.id : "link"}): start from a free road end.` }; }
   const sKey = sT && sT.kind === "end" ? NE.armKey(sT.junction, sT.arm) : null;
   const eT = PR.findSnap(targets, pts[pts.length - 1].lat, pts[pts.length - 1].lon, { endM, centreM, kinds: ["end"], except: sKey ? [sKey] : [] });
@@ -385,6 +407,12 @@ export function planPenNetwork(net, points, opts = {}) {
   if (sT) path[0] = sT.kind === "end" ? toXY(o, sT.lat, sT.lon) : toXY(o, sT.lat, sT.lon);
   if (joinTo) path[path.length - 1] = toXY(o, joinTo.lat, joinTo.lon);
   const total0 = len(path);
+  let nearStart = null, nearEnd = null;          // v0.18.1: junction a ramp / pen start (end) was moved onto
+  const nearOf = (h, kind) => {
+    if (!h) return null;
+    const ms = NE.isRampJ(NE.junctionOf(net, h.body.junction));
+    return (opts.ramp ? h.s <= NEAR_JUNCTION_M : kind === "start" && ms && h.s <= NEAR_MERGE_M) ? h.body.junction : null;
+  };
   const levelAtT = (t, total = len(path)) => (total > 0 ? levelAtFrac({ level: startLevel, level_to: endLevel }, t / total) : startLevel);
   const levelNear = (t, total = len(path)) => (t / (total || 1) < 0.5 ? startLevel : endLevel);
 
@@ -395,13 +423,29 @@ export function planPenNetwork(net, points, opts = {}) {
   const meets = (b, s, t, total) => levelsMeet(levelAtT(t, total), levelAtFrac(b.def, b.L ? s / b.L : 0));
   // start on a road body
   if (!sT) {
-    const h = roadAt(bodies, path[0], { pad, accept: (b, s) => meets(b, s, 0, total0) });
-    if (h) { path[0] = h.pt; nodes.push({ t: 0, kind: "start", host: h }); }
+    const hd = opts.ramp ? pathHeading(path, false) : null;
+    let h = roadAt(bodies, path[0], { pad, accept: (b, s) => meets(b, s, 0, total0) && carriageOk(b, s, hd) });
+    // a merge / split point has no box to click: a start on the road within NEAR_MERGE_M of it starts from it, whatever level the pen's bar says
+    const hm = !opts.ramp && roadAt(bodies, path[0], { pad, accept: (b, s) => s <= NEAR_MERGE_M && NE.isRampJ(NE.junctionOf(net, b.junction)) });
+    if (hm && (!h || !NE.isRampJ(NE.junctionOf(net, h.body.junction)))) h = hm;
+    const nj = nearOf(h, "start");
+    if (nj) {
+      const sc = NE.junctionOf(net, nj).scenario;
+      nearStart = nj; sT = { kind: "centre", junction: nj, lat: sc.lat, lon: sc.lon };
+      path[0] = toXY(o, sc.lat, sc.lon);
+      if (!opts.ramp) startLevel = junctionLevel(sc);
+      notes.push(`The road starts from ${NE.junctionTag ? NE.junctionTag(NE.junctionOf(net, nj)) : nj} (it is a new road of that junction).`);
+    } else if (h) { path[0] = h.pt; nodes.push({ t: 0, kind: "start", host: h }); }
   }
   // end on a road body
   if (!joinTo) {
-    const h = roadAt(bodies, path[path.length - 1], { pad, except: sKey ? [sKey] : [], accept: (b, s) => meets(b, s, total0, total0) });
-    if (h) { path[path.length - 1] = h.pt; nodes.push({ t: len(path), kind: "end", host: h }); }
+    const hd = opts.ramp ? pathHeading(path, true) : null;
+    const h = roadAt(bodies, path[path.length - 1], { pad, except: sKey ? [sKey] : [], accept: (b, s) => meets(b, s, total0, total0) && carriageOk(b, s, hd) });
+    const nj = opts.ramp ? nearOf(h, "end") : null;
+    if (nj && nj !== (sT && sT.junction)) {
+      const sc = NE.junctionOf(net, nj).scenario;
+      nearEnd = nj; path[path.length - 1] = toXY(o, sc.lat, sc.lon);
+    } else if (h) { path[path.length - 1] = h.pt; nodes.push({ t: len(path), kind: "end", host: h }); }
   }
   // crossings
   const total = len(path);
@@ -429,7 +473,7 @@ export function planPenNetwork(net, points, opts = {}) {
   nodes.sort((a, b) => a.t - b.t);
 
   // --- nothing met: the plain pen (extend / new road), then the levels
-  if (!nodes.length) {
+  if (!nodes.length && !(opts.ramp && (nearStart || nearEnd))) {
     if (!sT && joinTo) return planPenNetwork(net, [...points].reverse(), { ...opts, startLevel: endLevel, endLevel: startLevel, targets });   // ends on a free road end: draw it from there
     if (!sT) {
       // v0.17.1: a road that meets nothing at its level is a road of its own (a through pseudo-junction), e.g. a flyover over everything or a lone road
@@ -438,7 +482,8 @@ export function planPenNetwork(net, points, opts = {}) {
       NE.repairNetwork(r.network);
       return { network: r.network, kind: "road", junction: r.id, arm: r.arms[0], link: null, created: [], notes };
     }
-    const r = PR.planDraw(net, points, { endM, centreM, targets });
+    const dPts = nearStart ? [{ lat: sT.lat, lon: sT.lon }, ...points.slice(1)] : points;
+    const r = PR.planDraw(net, dPts, { endM, centreM, targets });
     if (r.error) return r;
     const jn = NE.junctionOf(r.network, r.junction);
     const cur = armLevels(jn.scenario.approaches.find((a) => a.id === r.arm));
@@ -464,7 +509,14 @@ export function planPenNetwork(net, points, opts = {}) {
     const h = roadAt(bs, n.host.pt, { pad: 3 });
     if (!h) return { error: "The road to cut could not be found (it may be inside a junction box)." };
     const mg = hostTravelFor({ ...n, host: { ...n.host, body: h.body, s: h.s } });
-    const r = splitRoadAt(cur, { ...h, bodies: bs }, { template, o });
+    let longSide = null;
+    if (mg) {   // which side of the new point carries the acceleration (merge: downstream) / deceleration (split: upstream) lane
+      const l = h.body.link, second = !!l && l.b.junction === h.body.junction && l.b.arm === h.body.arm;   // splitRoadAt draws the road from the link's `a` side to its `b` side
+      const along = (tangentAt(h.body.line, h.s) + (second ? 180 : 0)) % 360;
+      const fwd = angGap(along, mg.travel) <= 90;   // travel runs from the near (first) side to the far side
+      longSide = { merge: fwd ? "far" : "near", split: fwd ? "near" : "far" }[mg.merge ? "merge" : "split"];
+    }
+    const r = splitRoadAt(cur, { ...h, bodies: bs }, { template, o, longSide });
     if (r.error) return { error: r.error };
     cur = r.network;
     made.push({ id: r.id, t: n.t, kind: n.kind, merge: mg, host: h.body, near: r.near, far: r.far, P: toXY(o, NE.junctionOf(cur, r.id).scenario.lat, NE.junctionOf(cur, r.id).scenario.lon) });
@@ -474,11 +526,12 @@ export function planPenNetwork(net, points, opts = {}) {
   const eps = [];
   const startNode = made.find((m) => m.kind === "start");
   if (startNode) eps.push({ t: 0, junction: startNode.id, node: startNode });
-  else if (sT) eps.push({ t: 0, junction: sT.junction, arm: sT.kind === "end" ? sT.arm : null, target: true });
+  else if (sT) eps.push({ t: 0, junction: sT.junction, arm: sT.kind === "end" ? sT.arm : null, target: true, nearRamp: nearStart && opts.ramp ? "start" : null });
   else eps.push({ t: 0, open: true });
   for (const m of made.filter((x) => x.kind === "cross")) eps.push({ t: m.t, junction: m.id, node: m });
   const endNode = made.find((m) => m.kind === "end");
   if (endNode) eps.push({ t: total, junction: endNode.id, node: endNode });
+  else if (nearEnd) eps.push({ t: total, junction: nearEnd, nearRamp: "end" });
   else if (joinTo) eps.push({ t: total, junction: joinTo.junction, arm: joinTo.arm, join: true });
   else eps.push({ t: total, open: true });
   const created = made.map((m) => m.id);
@@ -491,12 +544,13 @@ export function planPenNetwork(net, points, opts = {}) {
     const pl = len(poly);
     if (A.open && B.open) return { error: "Draw the road onto or across an existing road." };
     const closed = !A.open && !B.open && !B.join;
-    if (pl < (closed ? 2 * (E.LIMITS.length[0] + 12) : E.LIMITS.length[0] + 12)) return { error: closed ? "Junctions need at least 104 m between them: draw the road longer." : "That road end is too short: draw it at least 52 m long." };
+    if (pl < (closed ? 2 * (E.LIMITS.length[0] + 12) : E.LIMITS.length[0] + 12)) return { error: closed ? `Junctions need at least ${2 * (E.LIMITS.length[0] + 12)} m between them: draw the road longer.` : `That road end is too short: draw it at least ${E.LIMITS.length[0] + 12} m long.` };
     const mid = closed ? pl / 2 : pl;
     const place = (ep, path2, tFrom, tTo) => {
       const mg = ep.node && ep.node.merge;
       let r;
-      const rampProps = opts.ramp && ep.node ? (ep.node.kind === "start" ? { lanes: 0, exit_lanes: opts.lanes || 1 } : { lanes: opts.lanes || 1, exit_lanes: 0 }) : {};
+      const rampKind = ep.node ? ep.node.kind : ep.nearRamp;
+      const rampProps = opts.ramp && rampKind ? (rampKind === "start" ? { lanes: 0, exit_lanes: opts.lanes || 1 } : { lanes: opts.lanes || 1, exit_lanes: 0 }) : {};
       if (mg && ((ep === B && ep.node.kind === "end") || (ep === A && ep.node.kind === "start"))) {
         r = placeRamp(cur, o, ep.junction, path2, { merge: mg.merge, travel: mg.travel, host: ep.node.host.def, level: levelNear(tFrom), lanes: opts.lanes || 1 });
         if (!r.error) { const jn = NE.junctionOf(cur, ep.junction); jn.scenario = setArmLevels(jn.scenario, r.id, levelNear(tFrom), levelNear(tTo)); }
@@ -541,6 +595,7 @@ export function planPenNetwork(net, points, opts = {}) {
     }
   }
   for (const m of made) NE.syncFromVolumes(cur, { only: m.id, force: false });
+  for (const jid of [nearStart, nearEnd]) if (jid) NE.syncFromVolumes(cur, { only: jid, force: false });
   NE.repairNetwork(cur);
   return { network: cur, kind: "junctions", junction: firstJ || made[0].id, arm: firstArm, link: lastLink[0] || null, created, notes };
 }
@@ -557,8 +612,8 @@ export function planFlyover(net, points, opts = {}) {
 }
 
 /** The road a ramp end rests on: { level, hit } for the nearest road within its width + pad that is on a level (a ramp's middle is on none), or null. `want(level)` can refuse a level. */
-function rampHost(bodies, p, want = null) {
-  const h = roadAt(bodies, p, { accept: (b, s, f) => { const l = levelAtFrac(b.def, f); return l != null && (!want || want(l)); } });
+function rampHost(bodies, p, want = null, heading = null) {
+  const h = roadAt(bodies, p, { accept: (b, s, f) => { const l = levelAtFrac(b.def, f); return l != null && (!want || want(l)) && carriageOk(b, s, heading); } });
   return h ? { hit: h, level: levelAtFrac(h.body.def, h.frac) } : null;
 }
 export const RAMP_MSG = "A ramp starts on a road and ends on a road one or two levels above or below it (for example Ground to Flyover 1, or Ground to Flyover 2).";
@@ -572,9 +627,10 @@ export function planRamp(net, points, opts = {}) {
   if (pts.length < 2) return { error: "Click at least one more point, then double-click to finish." };
   const o = frameOf(net), bodies = roadBodies(net, o);
   const p0 = toXY(o, pts[0].lat, pts[0].lon), p1 = toXY(o, pts[pts.length - 1].lat, pts[pts.length - 1].lon);
-  const a = rampHost(bodies, p0);
+  const xy = pts.map((p) => toXY(o, p.lat, p.lon));
+  const a = rampHost(bodies, p0, null, pathHeading(xy, false));
   if (!a) return { error: `The ramp must start on a road. ${RAMP_MSG}` };
-  const b = rampHost(bodies, p1, (l) => { const d = Math.abs(levelRank(l) - levelRank(a.level)); return d === 1 || d === 2; });
+  const b = rampHost(bodies, p1, (l) => { const d = Math.abs(levelRank(l) - levelRank(a.level)); return d === 1 || d === 2; }, pathHeading(xy, true));
   if (!b) return { error: `The ramp must end on a road one or two levels from the road it starts on (it starts on ${a.level}). ${RAMP_MSG}` };
   return planPenNetwork(net, points, { ...opts, noSnap: true, ramp: true, startLevel: a.level, endLevel: b.level });
 }

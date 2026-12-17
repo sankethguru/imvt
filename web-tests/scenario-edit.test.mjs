@@ -96,7 +96,7 @@ test("setArmBearing keeps ids stable, adds newly possible movements, clamps leng
   assert.equal(a.bearing_deg, 200); assert.equal(a.length_m, 2000);
   assert.equal(E.setArmBearing(s, "S", 92), s, "within 15 deg of E");
   assert.equal(E.setArmBearing(s, "S", 180), s, "no change");
-  assert.equal(E.setArmBearing(s, "S", 190, 10).approaches.find((x) => x.id === "S").length_m, 40);
+  assert.equal(E.setArmBearing(s, "S", 190, 10).approaches.find((x) => x.id === "S").length_m, 15);
 });
 
 test("setLanes: bounds, exit-only at 0, estimated volumes scale, last lane protected", () => {
@@ -127,7 +127,7 @@ test("setMedian, setLength, setFreeLeft, setArmName", () => {
   assert.equal(E.setMedian(s, "N", 3).approaches[0].median_m, 3);
   assert.equal(E.setMedian(s, "N", 99).approaches[0].median_m, 30);
   assert.equal(E.setMedian(s, "N", -4), s);
-  assert.equal(E.setLength(s, "N", 20).approaches[0].length_m, 40);
+  assert.equal(E.setLength(s, "N", 20).approaches[0].length_m, 20);
   assert.equal(E.setLength(s, "N", 250.4).approaches[0].length_m, 250);
   const f = E.setFreeLeft(s, "E", true);
   ok(f);
@@ -270,7 +270,7 @@ test("deleteShapePoint / straighten", () => {
   const st = E.straighten(t, "N");
   assert.deepEqual(arm(st, "N").shape, []);
   assert.equal(arm(st, "N").bearing_deg, 0);
-  assert.ok(arm(st, "N").length_m >= 40);
+  assert.ok(arm(st, "N").length_m >= 15);
   assert.equal(E.straighten(blank(), "N").approaches.length, 4);
   assert.equal(E.deleteShapePoint(blank(), "N", 0).approaches[0].shape, undefined);
   const one = E.insertShapePoint(blank(), "E", 0, [60, 0]);
@@ -424,7 +424,7 @@ test("setRoadEnd: snap modes (Off / 1 / 5 degrees), sub-metre moves, clamps and 
   const far = E.setRoadEnd(s, "N", [0, 2900]);
   assert.equal(lenOf(far, "N"), 2000, "clamped to the maximum length");
   const near = E.setRoadEnd(s, "N", [0, 20]);
-  assert.equal(lenOf(near, "N"), 40);
+  assert.equal(lenOf(near, "N"), 15);
   // a 0.5 m move of the end gives a different length
   const g = buildGeometry(s).arms.find((a) => a.id === "N");
   const a1 = E.setRoadEnd(s, "N", [0, g.stopDist + 130]);
@@ -452,7 +452,7 @@ test("moveRoadPoint: Alt+arrow steps of 1 m and 0.2 m move the end exactly", () 
 test("setLengthExact / setSpeed / setKerbLeftOnly", () => {
   const s = blank();
   assert.equal(lenOf(E.setLengthExact(s, "N", 133.37), "N"), 133.37);
-  assert.equal(lenOf(E.setLengthExact(s, "N", 5), "N"), 40);
+  assert.equal(lenOf(E.setLengthExact(s, "N", 5), "N"), 15);
   assert.equal(E.setLengthExact(s, "N", 120), s);
   const c = E.insertShapePoint(s, "N", 0, [0, 60]);
   assert.equal(E.setLengthExact(c, "N", 200), c, "a curved road's length follows its bend points");

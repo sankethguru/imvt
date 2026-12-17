@@ -147,7 +147,7 @@ test("fit: short ways are extended to the minimum road length; far points stay i
   const s = junction();
   const r = fitRoadToMap(s, "N", fc(feature([[0, 0], [0, 30], [4, 45]])));
   assert.ok(r.changed);
-  assert.ok(arm(r.scenario, "N").length_m >= 40);
+  assert.ok(arm(r.scenario, "N").length_m >= 15);
   assert.equal(E.validateModel(r.scenario).length, 0);
   const long = fitRoadToMap({ ...junction(), approaches: junction().approaches.map((a) => ({ ...a, length_m: 400 })) }, "N", fc(feature(curved.map(([x, y]) => [x * 3, y * 3]))));
   assert.ok(long.changed);

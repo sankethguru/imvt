@@ -33,7 +33,7 @@ function pair(armLen, inflow, bnd = 2000) {
 
 /* ------------------------------------------------------------------ limits */
 test("every JS road limit is 2,000 m and mirrors the model", () => {
-  assert.deepEqual(E.LIMITS.length, [40, 2000]);
+  assert.deepEqual(E.LIMITS.length, [15, 2000]);
   assert.equal(E.BUS_LANE.maxStart, 2000);
   assert.deepEqual(E.OBJECT_LIMITS.s_m, [0, 2000]);
   assert.deepEqual(E.OBJECT_LIMITS.length_m, [0, 2000]);
@@ -49,7 +49,7 @@ test("a typed length of 1500 m sticks; 2500 m clamps to 2000 m; the advanced tab
   assert.deepEqual(E.validateModel(a), []);
   assert.equal(arm(E.setLengthExact(s, "N", 2500), "N").length_m, 2000);
   assert.equal(arm(E.setLengthExact(s, "N", 2000), "N").length_m, 2000);
-  assert.equal(arm(E.setLengthExact(s, "N", 30), "N").length_m, 40);
+  assert.equal(arm(E.setLengthExact(s, "N", 10), "N").length_m, 15);
 });
 
 test("lane changes, bus lanes and objects may sit anywhere on a 1.5 km road", () => {

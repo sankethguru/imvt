@@ -44,6 +44,12 @@ def browser():
         b.close()
 
 
+def settle(pg):
+    """Wait until the page has laid out and painted (two animation frames) and Leaflet is no longer animating: state, not a fixed timeout."""
+    pg.wait_for_function("() => !document.querySelector('#map .leaflet-zoom-anim') && !window.__imvt.ws.maps.baseline._animatingZoom")
+    pg.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 @pytest.fixture()
 def page(browser, base_url):
     pg = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -67,8 +73,10 @@ def page(browser, base_url):
     pg.wait_for_function("window.__imvt.ws.cores.baseline.geometry.arms.length === 4", timeout=8000)
     pg.wait_for_selector(".ime-toolbar [data-tip='Draw road']", timeout=8000)
     # the map opens zoomed in on the junction: zoom out so the outer ends of the roads are on screen
+    z0 = pg.evaluate("window.__imvt.ws.maps.baseline.getZoom()")
     pg.evaluate("window.__imvt.ws.maps.baseline.setZoom(window.__imvt.ws.maps.baseline.getZoom() - 3, { animate: false })")
-    pg.wait_for_timeout(300)
+    pg.wait_for_function(f"window.__imvt.ws.maps.baseline.getZoom() === {z0 - 3}")
+    settle(pg)
     yield pg
     pg.close()
 
@@ -116,7 +124,7 @@ def test_draw_from_road_end_extends_it_and_undo_redo(page):
     assert page.locator(".net-pen-line").count() == 1   # the preview line
     page.mouse.click(x + 15, y - 50)
     page.mouse.dblclick(x + 50, y - 120)
-    page.wait_for_timeout(400)
+    page.wait_for_function(f"{SC}.approaches.find((a) => a.id === 'N').length_m > {before} + 30", timeout=8000)
     after = arm_len(page, "N")
     assert after > before + 30, (before, after)
     assert page.evaluate(f"{SC}.approaches.find((a) => a.id === 'N').shape.length") >= 2

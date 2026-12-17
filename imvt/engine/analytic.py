@@ -878,8 +878,13 @@ def evaluate(
     progression: Collection[tuple[str, str]] | None = None,
     cap_scale: dict[tuple[str, str], float] | None = None,
     inflow_cap: dict[str, float] | None = None,
+    ramp_kind: str | None = None,
 ) -> Results:
     """Evaluate one junction.
+
+    ``ramp_kind``: "merge" / "split" for a merge / split point (v0.18.1): it is not a junction box, so the movements
+    are rated by merge / diverge capacity (host + ramp flows against the downstream lanes) instead of by give-way
+    gap acceptance.
 
     The keyword arguments are used by the network layer (``imvt/network.py``); leave them out for a single junction.
     ``progression``: (from_approach, turn) movements whose arrivals are platooned by an upstream signal (arrival
@@ -969,6 +974,8 @@ def evaluate(
             cap *= mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=n, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
+    elif ramp_kind in ("merge", "split") and sum(1 for a in scenario.approaches if a.role != "service") >= 3:
+        notes += _eval_ramp_point(scenario, main, totals, ramp_kind, t_h)
     elif sum(1 for a in scenario.approaches if a.role != "service") == 2:
         # v0.17.1: two roads meeting end to end (a bend, or a road without a junction on it) never cross: traffic
         # runs through continuously. Capacity is the roads' flow capacity; the only delay is overflow beyond it.
@@ -1147,6 +1154,106 @@ def _finish_unsignalized(main: list[_Mov], totals: dict[str, float], t_h: float)
             continue
         mv.x = total / cap
         mv.delay = _unsig_delay(mv.x, cap, t_h)
+
+
+# --- v0.18.1 merge / split points ----------------------------------------------------------------------------------
+MERGE_GAP_WAIT_S = 6.0  # s/veh a ramp vehicle waits for a gap when the host kerb lane carries 1800 PCU/h (scaled)
+
+
+def _ramp_roles(scenario: Scenario, kind: str) -> tuple[Approach, Approach, Approach] | None:
+    """(ramp, host in, host out) of a merge / split point, or None. Same rule as ramp-point.js `rampRoles`."""
+
+    def gap(a: float, b: float) -> float:
+        return abs(((a - b) % 360 + 540) % 360 - 180)
+
+    arms = [a for a in scenario.approaches if a.role != "service"]
+    merge = kind == "merge"
+    ramps = [a for a in arms if (a.lanes > 0 and a.exit_lanes == 0 if merge else a.lanes == 0 and a.exit_lanes > 0)]
+    if not ramps:
+        return None
+    ramp = ramps[0]
+    travel = (ramp.bearing_deg + 180) % 360 if merge else ramp.bearing_deg
+    rest = [a for a in arms if a is not ramp]
+    outs = [a for a in rest if a.exit_lanes > 0]
+    if not outs:
+        return None
+    hout = min(outs, key=lambda a: gap(a.bearing_deg, travel))
+    ins = [a for a in rest if a.lanes > 0 and a is not hout] or [a for a in rest if a.lanes > 0]
+    if not ins:
+        return None
+    hin = min(ins, key=lambda a: gap(a.bearing_deg, (travel + 180) % 360))
+    return (ramp, hin, hout) if hin is not hout else None
+
+
+def _eval_ramp_point(
+    scenario: Scenario, main: list[_Mov], totals: dict[str, float], kind: str, t_h: float
+) -> list[str]:
+    """Merge / diverge capacity of a merge / split point (HCM-style): no give-way gap acceptance, no stop line.
+
+    Merge: the host and the ramp share the downstream lanes. When the road after the point has room for the ramp's
+    lane (lanes out >= host lanes + ramp lanes) nothing merges and each keeps its own lanes. Otherwise the ramp's
+    capacity is the kerb-lane merge capacity ``1800 exp(-v_conf / 1800)`` (v_conf = the host's flow per lane) capped
+    by what the downstream lanes have left after the host, and a ramp vehicle waits for a gap
+    (``MERGE_GAP_WAIT_S`` x v_conf / 1800 on top of the overflow delay). Split: the road before the point has host +
+    ramp lanes (a deceleration lane for the ramp); the approach is rated against all of them, the ramp's share
+    against its own lanes.
+    """
+    notes: list[str] = []
+    roles = _ramp_roles(scenario, kind)
+    cap_of: dict[str, float] = {}
+    gap_wait: dict[str, float] = {}
+    ramp_cap: float | None = None
+    if roles is None:
+        notes.append(f"{kind} point: its roads do not form a merge, so they are rated as continuous roads")
+    else:
+        ramp, hin, hout = roles
+        if kind == "merge":
+            k_in, k_out, n = hin.lanes, hout.exit_lanes, ramp.lanes
+            v_h = totals.get(hin.id, 0.0)
+            v_r = totals.get(ramp.id, 0.0)
+            c_down = GS_CAPACITY_PER_LANE * k_out
+            if k_out >= k_in + n:
+                cap_of[hin.id] = GS_CAPACITY_PER_LANE * k_in
+                cap_of[ramp.id] = GS_CAPACITY_PER_LANE * n
+                notes.append(
+                    f"Merge point: the ramp lane continues as its own lane ({k_out} lanes after it), nothing merges"
+                )
+            else:
+                v_conf = v_h / max(1, k_in)
+                c_merge = merge_capacity(v_conf) * n
+                cap_of[ramp.id] = max(0.0, min(c_merge, c_down - v_h))
+                cap_of[hin.id] = max(1.0, c_down - min(v_r, cap_of[ramp.id]))
+                gap_wait[ramp.id] = MERGE_GAP_WAIT_S * min(1.5, v_conf / GS_CAPACITY_PER_LANE)
+                notes.append(
+                    f"Merge point: ramp capacity {cap_of[ramp.id]:.0f} PCU/h (kerb lane carries {v_conf:.0f} PCU/h), "
+                    f"downstream {k_out} lane(s) carry {c_down:.0f} PCU/h"
+                )
+        else:
+            n = ramp.exit_lanes
+            cap_of[hin.id] = GS_CAPACITY_PER_LANE * (hin.lanes + n)  # host lanes + the ramp's deceleration lane(s)
+            ramp_cap = GS_CAPACITY_PER_LANE * n
+            notes.append(
+                f"Split point: the ramp takes {ramp_cap:.0f} PCU/h at most; "
+                f"the road before it has {hin.lanes} lane(s) and a deceleration lane"
+            )
+    for mv in main:
+        a = mv.approach
+        cap = cap_of.get(mv.from_id, GS_CAPACITY_PER_LANE * a.lanes) * mv.f_obj * mv.cap_scale
+        total = totals.get(mv.from_id, 0.0)
+        share = mv.v_pcu / total if total > 0 else 1.0
+        mv.extra.update(app_cap=cap, entry_lanes=a.lanes, v_c=0.0)
+        mv.c = cap * share
+        mv.lane_share = a.lanes * share
+        if mv.v_veh <= 0:
+            continue
+        x = total / cap if cap > 1e-9 else math.inf
+        if ramp_cap is not None and roles is not None and kind == "split" and mv.from_id == roles[1].id:
+            to_ramp = sum(mv.v_pcu * s for to_id, s in mv.dests if to_id == roles[0].id)
+            if ramp_cap > 1e-9:
+                x = max(x, to_ramp / ramp_cap)
+        mv.x = x
+        mv.delay = _overflow_delay_s(x, cap, t_h) + gap_wait.get(mv.from_id, 0.0) if cap > 1e-9 else DELAY_CAP_S
+    return notes
 
 
 # --- v0.11 lane changes --------------------------------------------------------------------------------------------

@@ -387,6 +387,7 @@ def evaluate_network(network: Network, engine: Literal["analytic", "sumo"] = "an
                     progression=coord.get(j.id),
                     cap_scale=scales.get(j.id),
                     inflow_cap=inflow_caps.get(j.id),
+                    ramp_kind=j.kind if j.kind in ("merge", "split") else None,
                 )
             except ValueError as exc:
                 raise ValueError(f"{j.id}: {exc}") from exc

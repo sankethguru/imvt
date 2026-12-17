@@ -18,6 +18,7 @@ import { createNetworkSim } from "./network-sim.js";
 import * as DR from "./draw-roads.js";
 import { topLevel, isLayered, junctionLevel, outerLevel } from "./road-levels.js";
 import { isRampJ } from "./network-edit.js";
+import { rampNetwork } from "./ramp-point.js";
 
 export { createNetworkSim };
 const DEG = Math.PI / 180;
@@ -50,7 +51,7 @@ export function createNetworkSimCore(opts = {}) {
     const next = pending || network;
     let g = pending ? null : geoms, n;
     try {
-      if (!g) g = networkGeometries(next, buildGeometry);   // v0.11: link roads carry automatic tapers where their lane counts differ
+      if (!g) g = networkGeometries(rampNetwork(next), buildGeometry);   // v0.11: link roads carry automatic tapers where their lane counts differ
       n = createNetworkSim(next, g, { seed: clock.seed, timing: o.timing, demandScale: clock.demand, twShare: clock.twShare });
     } catch (e) { pending = null; lastError = e; if (!net) throw e; return; }
     lastError = null; network = next; pending = null; geoms = g; net = n; geomVersion++;
@@ -209,7 +210,7 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       sc.save(); DR.applyTransform(sc, tf);
       const mcl = mark < 1 ? { ...cl, lane: fade(cl.lane, mark) } : cl;
       DR.drawMarkings(sc, g, mcl); DR.drawUnderpass(sc, g, cl);
-      if (isRampJ(j) && g.junction && g.junction.polygon) {   // v0.18: a merge / split point's box is outlined in its accent colour
+      if (isRampJ(j) && g.junction && g.junction.polygon && !g.rampPoint) {   // v0.18: a merge / split point's box is outlined in its accent colour
         sc.strokeStyle = ACCENT[j.kind]; sc.lineWidth = 0.7; sc.setLineDash([]); sc.beginPath();
         g.junction.polygon.forEach((p, i) => (i ? sc.lineTo(p[0], p[1]) : sc.moveTo(p[0], p[1]))); sc.closePath(); sc.stroke();
       }

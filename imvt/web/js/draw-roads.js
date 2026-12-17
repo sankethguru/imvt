@@ -286,9 +286,9 @@ export function drawMarkings(c, geometry, cl) {
       }
     } else {
       c.strokeStyle = cl.stop; c.lineWidth = 0.4; c.setLineDash([]);
-      for (const e of a.entry) if (!overFlyLane(geometry, a, e.index)) lineXY(c, e.stopLine[0], e.stopLine[1]);
+      if (!geometry.rampPoint) for (const e of a.entry) if (!overFlyLane(geometry, a, e.index)) lineXY(c, e.stopLine[0], e.stopLine[1]);
       c.fillStyle = cl.zebra;
-      for (let x = -a.kerbMinus + 0.5; a.zebra !== false && x < a.kerbPlus - 0.4; x += 1.1) {
+      for (let x = -a.kerbMinus + 0.5; a.zebra !== false && !geometry.rampPoint && x < a.kerbPlus - 0.4; x += 1.1) {
         if (a.median && Math.abs(x + 0.3) < (a.medianW || 0) / 2 + 0.2) continue;
         const cx = a.off[0] + a.p[0] * (x + 0.3) + a.u[0] * (s0 - 3), cy = a.off[1] + a.p[1] * (x + 0.3) + a.u[1] * (s0 - 3);
         c.save(); c.translate(cx, cy); c.rotate(Math.atan2(a.u[1], a.u[0]));

@@ -1088,7 +1088,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
     buildBusSection();
     ui.lane = createLaneChangeUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.11 lane changes
     ui.flare = createFlareUi({ h, icon, ICONS, getScenario: scenario, getSelected: () => selected, commit, commitMerge });   // v0.12 flares + corner
-    ui.length = h("input", { type: "number", min: 40, max: 2000, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
+    ui.length = h("input", { type: "number", min: 15, max: 2000, step: 0.1, class: "ime-num ime-length", "data-field": "length_m", "aria-label": "Road length in metres",
       onchange: () => { const v = Number(ui.length.value); if (ui.length.value === "" || !Number.isFinite(v)) return syncCard(); commit(E.setLengthExact(scenario(), selected, v)); syncCard(); const a2 = scenario().approaches.find((x) => x.id === selected); if (a2) ui.length.value = String(+(+a2.length_m).toFixed(2)); } });   // show the clamped value even while the box has focus
     ui.bearing = h("input", { type: "number", min: 0, max: 359.99, step: 0.1, class: "ime-num ime-bearing", "data-field": "bearing_deg", "aria-label": "Bearing in degrees",
       onchange: () => setBearingTo(ui.bearing.value) });

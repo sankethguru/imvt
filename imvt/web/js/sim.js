@@ -117,6 +117,7 @@ const DEF_SHARE = { bus: 1, auto: 0.2, taxi: 0.15, car: 0.05, two_wheeler: 0.02 
 const DEF_DWELL = { bus: 30, auto: 15, taxi: 20, car: 20, two_wheeler: 8 };
 const BOX_HALF = 6.5;      // half length of a bus stop's stopping box (objects.js draws the same)
 const MERGE_ZONE = 45;     // m upstream of a closure where vehicles in a closed lane start looking for a gap
+const EXIT_BLEND_M = 30;     // v0.18.1: the speed limit moves to the neighbour road's over this many metres before a link joint
 const FORCE_ZONE = 18;     // m upstream of the closure where a merge accepts small gaps
 const LC_RATE = 1.3;       // m/s lateral speed of a lane change (lane-based mode)
 const ACT_D = 75;          // m before the stop line from which a vehicle counts for other movements' conflict checks
@@ -355,6 +356,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     const gp = job.gp;
     const g = { ...gm, to: gp.to, path: gp.path, stopS: gp.stopS, exitS: gp.exitS };
     g.exitLane = gp.exitLane ?? gm.exitLane;
+    if (gp.lanes && gp.lanes.length) { g.lanes = gp.lanes; g.entryLane = gp.entryLane ?? gp.lanes[0]; }   // v0.18.1: a split point sends the ramp path from the deceleration lane
     const rs = resample(g.path);
     const arm = armById.get(g.from), toArm = armById.get(g.to);
     const m = {
@@ -591,7 +593,7 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
       }
     }
   }
-  buildZones();
+  if (!scenario.ramp_point) buildZones();   // v0.18.1: a merge / split point has no conflict zones: its lanes run side by side and merge by lane change
 
   /* ---- signal ---- */
   const isSignal = ctrl.type === "signal" && (ctrl.phases || []).length > 0;
@@ -2061,6 +2063,17 @@ export function createSim(scenario, geometry, { seed = 1, timing = null, demandS
     /** Network hooks (see the header): an exit onto a link road, the plan of a vehicle that is about to arrive on an inbound arm, and handing it over. */
     setSignalOffset(x) { signalOffset = Number(x) || 0; },
     get signalOffset() { return signalOffset; },
+    /** v0.18.1: the neighbour road's speed limit (km/h): over the last EXIT_BLEND_M of every path that ends on `armId` the speed profile moves to it smoothly (no step at the joint). */
+    setExitLimit(armId, kmh) {
+      const lim = Math.max(1, kmh / 3.6);
+      for (const m of movs) {
+        if (m.to !== armId || !m.vlim) continue;
+        const N = m.N, n0 = Math.max(0, N - 1 - EXIT_BLEND_M), a = m.vlim[n0];
+        for (let i = n0; i < N; i++) { const u = (i - n0) / Math.max(1, N - 1 - n0), e = u * u * (3 - 2 * u); m.vlim[i] = Math.min(m.vlim[i], a + (lim - a) * e) + 0 * e; }
+        for (let i = N - 2; i >= 0; i--) m.vlim[i] = Math.min(m.vlim[i], Math.sqrt(m.vlim[i + 1] * m.vlim[i + 1] + 2 * 2.0));
+        m.fsum = {};
+      }
+    },
     setGate(armId, gate) { if (gate) gates.set(armId, gate); else gates.delete(armId); },
     /** Choose the movement path (by the arm's turn shares) and lane a vehicle arriving on inbound arm `armId` will use. `uid` seeds the choice (deterministic). */
     planInbound(armId, uid, laneIdx = 0) {

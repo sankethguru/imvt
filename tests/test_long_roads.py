@@ -23,7 +23,7 @@ def test_models_accept_2000_m_and_reject_2001():
     with pytest.raises(ValidationError):
         Approach(id="N", bearing_deg=0, length_m=2001)
     with pytest.raises(ValidationError):
-        Approach(id="N", bearing_deg=0, length_m=39)
+        Approach(id="N", bearing_deg=0, length_m=14)
     assert LaneChange(s_m=2000, direction="in", lanes=3).s_m == 2000
     with pytest.raises(ValidationError):
         LaneChange(s_m=2001, direction="in", lanes=3)

@@ -923,15 +923,23 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
       if (gradeSeparated) lanes = gradeSep === "underpass" && groups.T.length ? groups.T.slice() : Array.from({ length: ai.nEntry }, (_, i) => i);
       else if (!allowed) lanes = [];
       else lanes = groups[kind].slice();
-      const entryLane = gradeSeparated ? representativeLane("T", lanes)
+      const entryLane0 = gradeSeparated ? representativeLane("T", lanes)
         : representativeLane(kind, lanes.length ? lanes : (kind === "L" ? [0] : kind === "R" ? [ai.nEntry - 1] : [Math.floor((ai.nEntry - 1) / 2)]));
-      const f = ai.nEntry > 1 ? entryLane / (ai.nEntry - 1) : 0.5;
       const key = `${id}:${m.turn}`;
       const paths = [];
       let deckLanes = 0;
       for (const { to, share } of ds) {
         const aj = armById.get(to);
         if (!aj || aj.nExit < 1) continue;
+        // v0.18.1 split point: the ramp's traffic uses the kerb-side deceleration lane(s), the host's through traffic the others
+        const rp = scenario.ramp_point;
+        let pLanes = null, entryLane = entryLane0;
+        if (rp && rp.kind === "split" && id === rp.hostIn && !gradeSeparated && allowed && (to === rp.ramp || to === rp.hostOut)) {
+          const all = Array.from({ length: ai.nEntry }, (_, i) => i), cut = all.slice(0, Math.min(rp.n, ai.nEntry - 1)), rest = all.slice(cut.length);
+          pLanes = to === rp.ramp ? cut : rest;
+          if (pLanes.length) entryLane = representativeLane(kind, pLanes); else pLanes = null;
+        }
+        const f = ai.nEntry > 1 ? entryLane / (ai.nEntry - 1) : 0.5;
         // v0.15.1: a one-way entry road (a ramp) feeding a wider carriageway merges into its kerb lane (lane 0 = kerbside), not the middle one
         const exitLane = ai.oneWay === "entry" && aj.nExit > ai.nEntry ? Math.min(aj.nExit - 1, entryLane) : Math.max(0, Math.min(aj.nExit - 1, Math.round(f * (aj.nExit - 1))));
         let built;
@@ -951,11 +959,11 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
         const nT = fly ? Math.max(1, Math.ceil(ai.nEntry / 2)) : 0;
         const inner = (n, k) => Array.from({ length: Math.min(k, n) }, (_, i) => n - Math.min(k, n) + i);
         built = fly ? normalPath(ai, aj, entryLane, exitLane, m.turn, true, inner(ai.nEntry, nT), aj.oneWay === "both" ? inner(aj.nExit, nT) : null)
-          : normalPath(ai, aj, entryLane, exitLane, m.turn, gradeSeparated, lanes, null, ai.cornerR != null || aj.cornerR != null ? cornerRadius(ai, aj) : null);
+          : normalPath(ai, aj, entryLane, exitLane, m.turn, gradeSeparated, pLanes || lanes, null, ai.cornerR != null || aj.cornerR != null ? cornerRadius(ai, aj) : null);
         if (fly) deckLanes = nT;
       }
         paths.push({
-          to, share, exitLane, path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
+          to, share, exitLane, ...(pLanes ? { lanes: pLanes, entryLane } : {}), path: built.path, stopS: built.stopS, exitS: built.exitS, length: pathLength(built.path),
           rb: roundabout && built.phiIn != null ? { phiIn: built.phiIn, delta: built.delta, sCin: built.sCin, r: built.r ?? ringR[0], lane: built.lane ?? 0 } : null,
           turnR: built.turnR ?? null,
           ring: ringVariants ? { lanes: ringVariants.filter(Boolean), primary: built.lane } : null,
@@ -968,7 +976,7 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
       for (const q of paths) q.share /= total;
       const mv = {
         key, from: id, turn: m.turn, to: p0.to, allowed, gradeSeparated, freeLeft: isFree,
-        gradeSep, lanes, entryLane, exitLane: p0.exitLane, path: p0.path, stopS: p0.stopS, exitS: p0.exitS, length: p0.length,
+        gradeSep, lanes, entryLane: entryLane0, exitLane: p0.exitLane, path: p0.path, stopS: p0.stopS, exitS: p0.exitS, length: p0.length,
         paths, rb: p0.rb, cornerR: roundabout ? (ai.fillets && ai.fillets.plus ? ai.fillets.plus.R : null) : cornerRadius(ai, armById.get(p0.to) || ai), turnR: p0.turnR ?? null,
       };
       if (deckLanes) mv.deckLanes = deckLanes;   // lanes per direction carried by the flyover deck
@@ -1015,5 +1023,6 @@ export function buildGeometry(scenario, opts = {}) {   // opts.links = link tape
     junction: { polygon, corners },
     roundabout: roundabout ? { cx: 0, cy: 0, rInner, rOuter, lanes: ringLanes, laneW: (rOuter - rInner) / ringLanes, radii: ringR } : null,
     bounds: { minX, minY, maxX, maxY },
+    rampPoint: scenario.ramp_point || null,   // v0.18.1: a merge / split point (no stop lines, no zebra, no box outline)
   };
 }

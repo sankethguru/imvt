@@ -33,6 +33,21 @@ Builds on SPEC-v17. Left-hand traffic; no real place names.
 - **Old files**: movements / arms with `grade_sep` keep working in every engine. The road card shows a note "older file" with a Remove button (`E.setGradeSep(.., "none")`).
 - **Levels key**: Ground, Flyover 1, Flyover 2, Underpass 1, Underpass 2, Ramp, Merge point (M), Split point (S).
 
+## v0.18.1: ramps, merges and link joints (items 4-7)
+- **Pen from an M/S point**: a start within 40 m of a merge/split point (any level) becomes a new arm of that junction; it no longer cuts the flyover.
+- **Ramps near junctions**: a ramp start/end within 60 m of a junction on that arm becomes a new arm/exit of that junction (no new split). A click on the median
+  of two one-way carriageways picks the one whose travel direction matches the ramp (`carriageOk`).
+- **Spacing**: `Approach.length_m` minimum is 15 m (was 40; `LIMITS.length[0]`), so a new junction sits 42 m from a stop line (30 m + 12 m stop). Closer gives
+  "Too close to J1: a new junction needs at least 42 m from its stop line (this spot is N m)".
+- **Link joints** (`network-sim.js`, `sim.js`): position and speed stay continuous; the exit speed limit blends to the next arm's over the last 30 m
+  (`setExitLimit`); lane counts map without a stop (`laneAdj`, zip leaders in `ahead`).
+- **Real merges / splits** (`ramp-point.js`, `rampNetwork`; a transformed copy used by sim and drawing only, the saved network is untouched): no junction box,
+  stop line or zebra, no conflict zones. Merge: the ramp continues as an extra kerb-side lane for the acceleration length (`NetJunction.accel_m`, default 120,
+  60-250, "Merge lane (m)" in the M/S card), then tapers over 40 m. If the host has more lanes after the merge the ramp lane just continues. Split: a deceleration
+  lane from 100 m before. Zip merge by gap acceptance, no stopping. Old merge/split files load with this behaviour.
+- **Analytic**: M/S use HCM-style merge capacity 1800*exp(-v_conf/1800) (merge) or lane-sum capacity (split), not give-way (`_eval_ramp_point`).
+- Tests: `web-tests/v0181-ramps-merges.test.mjs`, `tests/test_web_e2e_v0181.py`, `tests/test_network.py::test_v0181_*`.
+
 ## Tests
 `web-tests/flyover-blocks-v18.test.mjs` (simplification, level parsing, flyover-as-road, ramp merge / split, refusals), `tests/test_web_e2e_flyover_blocks.py`
 (Flyovers section + key, flyover across the junction with vehicles, ramp E to flyover gives M1 / S1, Connect returns to Select, 60-point road),

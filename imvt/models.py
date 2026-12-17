@@ -127,7 +127,7 @@ class Approach(BaseModel):
     )
     exit_only: bool = False
     median_m: float = Field(default=0, ge=0, le=30, description="Central divider width; 0 = painted centre line")
-    length_m: float = Field(default=120, ge=40, le=2000, description="Drawn/simulated arm length (v0.13.2: up to 2 km)")
+    length_m: float = Field(default=120, ge=15, le=2000, description="Drawn/simulated arm length (v0.13.2: up to 2 km)")
     attach_offset_m: tuple[float, float] = Field(
         default=(0.0, 0.0),
         description="Where this road joins the junction, in local metres (x east, y north) from the junction centre",
@@ -463,6 +463,12 @@ class NetJunction(BaseModel):
     )
     label: str | None = Field(
         default=None, max_length=8, description='Short display label, e.g. "M1" (merge) or "S1" (split)'
+    )
+    accel_m: float | None = Field(
+        default=None,
+        ge=60,
+        le=250,
+        description="Merge point: length of the acceleration lane beside the road (v0.18.1, default 120 m)",
     )
 
 

@@ -44,6 +44,12 @@ def browser():
         b.close()
 
 
+def settle(pg):
+    """Wait until the page has laid out and painted (two animation frames) and Leaflet is no longer animating: state, not a fixed timeout."""
+    pg.wait_for_function("() => !document.querySelector('#map .leaflet-zoom-anim') && !window.__imvt.ws.maps.baseline._animatingZoom")
+    pg.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 @pytest.fixture()
 def page(browser, base_url):
     pg = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -67,8 +73,10 @@ def page(browser, base_url):
     pg.wait_for_function("window.__imvt.ws.cores.baseline.geometry.arms.length === 4", timeout=8000)
     pg.wait_for_selector(".ime-toolbar [data-tip='Draw road']", timeout=8000)
     # the map opens zoomed in on the junction: zoom out so the outer ends of the roads are on screen
+    z0 = pg.evaluate("window.__imvt.ws.maps.baseline.getZoom()")
     pg.evaluate("window.__imvt.ws.maps.baseline.setZoom(window.__imvt.ws.maps.baseline.getZoom() - 3, { animate: false })")
-    pg.wait_for_timeout(300)
+    pg.wait_for_function(f"window.__imvt.ws.maps.baseline.getZoom() === {z0 - 3}")
+    settle(pg)
     yield pg
     pg.close()
 
@@ -171,7 +179,8 @@ def test_levels_key_does_not_overlap_the_play_button(page):
     assert page.locator("#lv-body").is_visible()
     for vp in [{"width": 1280, "height": 900}, {"width": 820, "height": 700}]:
         page.set_viewport_size(vp)
-        page.wait_for_timeout(300)
+        page.wait_for_function(f"window.innerWidth === {vp['width']}")
+        settle(page)
         play = page.locator("#play-btn").bounding_box()
         for sel in ("#lv-btn", "#lv-body"):
             b = page.locator(sel).bounding_box()

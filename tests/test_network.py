@@ -333,3 +333,87 @@ def test_flyover2_road_runs_in_the_analytic_engine():
         a.level = "flyover2"
     net = Network(junctions=[j], inflows={"R1:W": 900, "R1:E": 900})
     assert network.evaluate_network(net).junctions["R1"].avg_delay_s < 1.0
+
+
+def _ramp_point(
+    kind: str,
+    ramp_lanes: int = 1,
+    host_lanes: int = 2,
+    out_lanes: int | None = None,
+    host_vph: float = 1200,
+    ramp_vph: float = 600,
+):
+    """A merge / split point as a 3-arm scenario: host W <-> E (travel east), one-way ramp arm (bearing 270 / 90)."""
+    from imvt import osm
+    from imvt.models import Approach
+
+    sc = osm.blank_junction(4).model_copy(deep=True)
+    sc.approaches = [a for a in sc.approaches if a.id in ("E", "W")]
+    for a in sc.approaches:
+        a.lanes = host_lanes
+        a.exit_lanes = host_lanes if a.id == "W" or out_lanes is None else out_lanes
+        a.length_m = 300
+    if kind == "merge":
+        sc.approaches.append(
+            Approach(id="R", bearing_deg=270, lanes=ramp_lanes, exit_lanes=0, length_m=200, attach_offset_m=(0, 8))
+        )
+    else:
+        sc.approaches.append(
+            Approach(id="R", bearing_deg=90, lanes=0, exit_lanes=ramp_lanes, length_m=200, attach_offset_m=(0, 8))
+        )
+    sc.movements = [m for m in sc.movements if m.turn == "through" and m.from_approach in ("E", "W")]
+    from imvt.models import Movement
+
+    if kind == "merge":
+        sc.movements.append(Movement(from_approach="R", turn="through", volume_vph=ramp_vph))
+    for m in sc.movements:
+        if m.from_approach == "W":
+            m.volume_vph = host_vph
+        elif m.from_approach == "E":
+            m.volume_vph = 400
+    sc.control.type = "uncontrolled"
+    sc.control.phases = []
+    return sc
+
+
+def test_v0181_merge_point_is_rated_by_merge_capacity_not_give_way():
+    sc = _ramp_point("merge")
+    plain = analytic.evaluate(sc)
+    merged = analytic.evaluate(sc, ramp_kind="merge")
+    r = next(m for m in merged.movements if m.from_approach == "R")
+    h = next(m for m in merged.movements if m.from_approach == "W")
+    assert any("Merge point" in n for n in merged.notes)
+    # a ramp lane merging into the kerb lane of a 1200 PCU/h, 2-lane road: capacity 1800 e^(-600/1800) = 1290 PCU/h
+    assert r.v_c < 0.8 and r.delay_s < 15
+    assert h.delay_s < 3.0
+    assert plain.avg_delay_s > merged.avg_delay_s, "give-way gap acceptance over-states the delay of a merge"
+    assert not any("crude gap-acceptance" in w for w in merged.warnings)
+
+
+def test_v0181_merge_with_room_has_no_merge_and_overload_costs_delay():
+    free = analytic.evaluate(_ramp_point("merge", out_lanes=3), ramp_kind="merge")
+    assert any("nothing merges" in n for n in free.notes)
+    assert next(m for m in free.movements if m.from_approach == "R").delay_s < 2
+    heavy = analytic.evaluate(_ramp_point("merge", host_vph=2400, ramp_vph=1800), ramp_kind="merge")
+    r = next(m for m in heavy.movements if m.from_approach == "R")
+    assert r.v_c > 1 and r.delay_s > 60, "ramp + host flows exceed the lanes after the merge"
+
+
+def test_v0181_split_point_and_network_evaluation_use_the_ramp_kind():
+    res = analytic.evaluate(_ramp_point("split", ramp_vph=0), ramp_kind="split")
+    assert any("Split point" in n for n in res.notes)
+    j = NetJunction(id="M1", scenario=_ramp_point("merge"), kind="merge", label="M1", accel_m=180)
+    assert j.accel_m == 180
+    with pytest.raises(ValueError):
+        NetJunction(id="M2", scenario=_ramp_point("merge"), kind="merge", accel_m=20)
+    net = Network(junctions=[j], inflows={"M1:W": 1200, "M1:E": 400, "M1:R": 600})
+    out = network.evaluate_network(net)
+    assert any("Merge point" in n for n in out.junctions["M1"].notes)
+
+
+def test_v0181_minimum_road_length_is_15_m():
+    from imvt.models import Approach
+
+    assert Approach(id="N", bearing_deg=0, length_m=15).length_m == 15
+    with pytest.raises(ValueError):
+        Approach(id="N", bearing_deg=0, length_m=14)
