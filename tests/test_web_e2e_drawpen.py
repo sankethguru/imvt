@@ -146,11 +146,12 @@ def test_draw_from_centre_adds_a_road(page):
     assert not page.errors
 
 
-def test_start_in_empty_space_with_nothing_to_join_explains_and_changes_nothing(page):
-    # v0.17: a road may start in empty space (an open end), but it must meet the network somewhere: here it does not
+def test_start_in_empty_space_with_nothing_to_join_is_a_road_of_its_own(page):
+    # v0.17.1: a road that meets nothing is a road without a junction (a 2-arm pseudo-junction): J1 is unchanged, no new junction chip
     pen_on(page)
     x, y = end_px(page, None)
     page.mouse.click(x + 200, y - 120)
-    page.mouse.dblclick(x + 260, y - 160)
-    page.wait_for_function("document.querySelector('#toasts') && document.querySelector('#toasts').innerText.includes('Start at a road end or junction')", timeout=3000)
+    page.mouse.dblclick(x + 560, y - 300)
+    page.wait_for_function("window.__imvt.state.networks.baseline.junctions.length === 2", timeout=4000)
+    assert page.evaluate("window.__imvt.state.networks.baseline.junctions[1].kind") == "road"
     assert n_arms(page) == 4

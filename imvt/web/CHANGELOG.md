@@ -7,6 +7,15 @@ All notable changes to IMVT are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-17
+
+### Added
+- Roads without junctions carry traffic: a road that meets nothing at its level (for example a flyover passing over everything) is simulated end to end, with an entry box at its start (both ends if two-way). It doesn't add a junction chip. Networks can hold 16 junctions plus such roads (24 in all).
+
+### Changed
+- One editor: the separate Draw roads mode is retired. Its drawing, levels and flyover tools live in the junction editor. Files saved from Draw roads are converted to the junction editor when you open them.
+- Analytic engine: two roads meeting end to end with no signal or roundabout are treated as continuous flow (no junction delay).
+
 ## [0.17.0] - 2026-12-16
 
 ### Added

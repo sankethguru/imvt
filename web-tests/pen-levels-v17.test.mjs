@@ -134,7 +134,10 @@ test("a flyover road crossing a ground road makes NO junction; a ramp's middle n
   const n = armOf(r.network, "J1", "N");
   assert.equal(n.level_to, "flyover");
   const r2 = planPenNetwork(net, [ll(115, -80), ll(115, 80)], { template: tmpl, startLevel: "ground", endLevel: "ground" });
-  assert.match(r2.error || "", /Start at a road end|same level/, "a ground road crosses the flyover arm: nothing to join, no host");
+  // v0.17.1: a ground road across the flyover arm meets nothing at its level: a road of its own (a through pseudo-junction), no junction
+  assert.ok(!r2.error, r2.error);
+  assert.equal(r2.kind, "road");
+  assert.deepEqual(r2.created, []);
 });
 
 test("same-level crossing needs the same level: flyover road over a flyover arm does make a junction", () => {
@@ -164,10 +167,11 @@ test("a wide-angle flyover T is an ordinary junction (signal)", () => {
   assert.equal(junctionOf(r.network, "J2").scenario.control.type, "signal");
 });
 
-test("no start, nothing hit: an explanation; the junction cap is respected", () => {
+test("no start, nothing hit: a road of its own (>= 104 m); no template is an explanation", () => {
   const net = mk();
-  assert.match(planPenNetwork(net, [ll(400, 400), ll(500, 500)], { template: tmpl }).error, /Start at a road end/);
-  assert.match(planPenNetwork(net, [ll(115, -80), ll(115, 80)], {}).error, /template/);
+  assert.match(planPenNetwork(net, [ll(400, 400), ll(430, 430)], { template: tmpl }).error, /too short/);
+  assert.equal(planPenNetwork(net, [ll(400, 400), ll(500, 500)], { template: tmpl }).kind, "road");
+  assert.match(planPenNetwork(net, [ll(400, 400), ll(500, 500)], {}).error, /template/);
 });
 
 test("pen with no meeting is the plain pen: extends the road and applies levels", () => {

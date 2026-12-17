@@ -15,6 +15,14 @@ import { toLatLon, toXY, bearingOfXY } from "./geo.js";
 import * as E from "./scenario-edit.js";
 
 export const MAX_JUNCTIONS = 16;  // v0.14: drawn road networks
+export const MAX_ENTRIES = 24;    // v0.17.1: + roads without junctions ("road" pseudo-junctions: 2 arms, uncontrolled), which do not count toward the 16
+/** A "road" entry: a plain road that meets nothing at its level, modelled as a 2-arm through pseudo-junction (kind: "road"). */
+export const isRoadJ = (j) => !!j && j.kind === "road";
+/** Junctions the user sees and the 16-junction cap counts (everything but the "road" pseudo-junctions). */
+export const realJunctions = (net) => (net && net.junctions ? net.junctions.filter((j) => !isRoadJ(j)) : []);
+export const hasRoadJ = (net) => !!net && net.junctions.some(isRoadJ);
+/** Runs as a network (net core, links, per-junction results)? More than one entry, or a road pseudo-junction (it needs the network's shared roads / entry boxes). */
+export const isMulti = (net) => !!net && (net.junctions.length > 1 || hasRoadJ(net));
 export const NETWORK_FILE_VERSION = 2;
 export const DEFAULT_TURN_SPLIT = { left: 20, through: 60, right: 20, u_turn: 0 };
 export const armKey = (junction, arm) => `${junction}:${arm}`;
@@ -101,13 +109,16 @@ const isNetwork = (o) => !!o && typeof o === "object" && Array.isArray(o.junctio
 export function normalizeNetwork(obj) {
   const net = cloneNetwork(obj);
   net.name = net.name || "Network";
-  net.junctions = net.junctions.slice(0, MAX_JUNCTIONS).map((j, i) => {
+  net.junctions = net.junctions.slice(0, MAX_ENTRIES).map((j, i) => {
     const sc = j.scenario;
     sc.movements = Array.isArray(sc.movements) ? sc.movements : [];
     sc.control = sc.control || { type: "signal", phases: [] };
     sc.control.phases = Array.isArray(sc.control.phases) ? sc.control.phases : [];
-    return { id: j.id || `J${i + 1}`, scenario: sc, offset_s: Number.isFinite(j.offset_s) ? j.offset_s : 0 };
+    const out = { id: j.id || (j.kind === "road" ? `R${i + 1}` : `J${i + 1}`), scenario: sc, offset_s: Number.isFinite(j.offset_s) ? j.offset_s : 0 };
+    if (j.kind === "road") out.kind = "road";
+    return out;
   });
+  if (realJunctions(net).length > MAX_JUNCTIONS) { let n = 0; net.junctions = net.junctions.filter((j) => isRoadJ(j) || ++n <= MAX_JUNCTIONS); }
   const ids = new Set(net.junctions.map((j) => j.id));
   net.links = (net.links || []).filter((l) => l && l.a && l.b && ids.has(l.a.junction) && ids.has(l.b.junction));
   net.inflows = net.inflows || {}; net.turns = net.turns || {};
@@ -275,15 +286,18 @@ export function applySolve(net) {
 export const totalInflow = (net) => Object.entries(net.inflows || {}).reduce((a, [k, v]) => a + (linkedKeys(net).has(k) ? 0 : Number(v) || 0), 0);
 
 /* ------------------------------------------------------------------------------------------------ editing the network */
-export const nextJunctionId = (net) => { for (let i = 1; i <= MAX_JUNCTIONS; i++) if (!net.junctions.some((j) => j.id === `J${i}`)) return `J${i}`; return null; };
+export const nextJunctionId = (net) => { for (let i = 1; i <= MAX_ENTRIES; i++) if (!net.junctions.some((j) => j.id === `J${i}`)) return `J${i}`; return null; };
+export const nextRoadId = (net) => { for (let i = 1; i <= MAX_ENTRIES; i++) if (!net.junctions.some((j) => j.id === `R${i}`)) return `R${i}`; return null; };
 export const nextLinkId = (net) => { for (let i = 1; i < 99; i++) if (!(net.links || []).some((l) => l.id === `L${i}`)) return `L${i}`; return `L${Date.now() % 1000}`; };
 
 /** Add a junction (a Scenario). Returns { network, id } (a new object) or { error }. */
-export function addJunction(net, scenario) {
-  if (net.junctions.length >= MAX_JUNCTIONS) return { error: `A network can have up to ${MAX_JUNCTIONS} junctions.` };
+export function addJunction(net, scenario, { kind = null } = {}) {
+  const road = kind === "road";
+  if (!road && realJunctions(net).length >= MAX_JUNCTIONS) return { error: `A network can have up to ${MAX_JUNCTIONS} junctions.` };
+  if (net.junctions.length >= MAX_ENTRIES) return { error: `A network can have up to ${MAX_ENTRIES} junctions and roads in all.` };
   const out = cloneNetwork(net);
-  const id = nextJunctionId(out);
-  out.junctions.push({ id, scenario: cloneScenario(scenario), offset_s: 0 });
+  const id = road ? nextRoadId(out) : nextJunctionId(out);
+  out.junctions.push({ id, scenario: cloneScenario(scenario), offset_s: 0, ...(road ? { kind: "road" } : {}) });
   syncFromVolumes(out, { only: id });
   if (out.name === "Network" || out.junctions.length === 2) out.name = out.name || "Network";
   return { network: out, id };

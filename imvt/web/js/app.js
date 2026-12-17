@@ -26,9 +26,7 @@ import { createLevelLayer } from "./level-view.js";
 import { createLevelsKey } from "./levels-key.js";
 import { createNetCore, createNetLayer } from "./network-view.js";
 import { createSignalPlan } from "./signal-plan-view.js";
-import { recentreDrawing } from "./roadnet/index.js";
-import { createRoadEditor } from "./roadnet-editor/index.js";   // v0.14 draw roads
-import { carryOver } from "./roadnet-editor/load.js";
+import { convertDrawing, isDrawing, CONVERTED_TOAST } from "./roadnet/convert.js";   // v0.17.1: old Draw roads files become junction-editor networks
 import { applyPreset as applySignalPreset, phaseLabel as signalPhaseLabel, moveLabel as signalMoveLabel } from "./signal-plan.js";
 
 const STORE_KEY = "imvt.state.v1";
@@ -55,8 +53,6 @@ const state = {
   speed: 1,
   opacity: 0.85,
   candidates: [],
-  drawing: null,   // v0.14: the RoadDrawing behind the network when it was drawn (null = junction-centred editor)
-  drawGuide: { on: true, opacity: 0.4 },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -76,7 +72,7 @@ function setActiveScenario(key, sc) {
   junctionOfDesign(key).scenario = sc;
 }
 const netOf = (key) => state.networks[key];
-const isNetKey = (key) => !!state.networks[key] && state.networks[key].junctions.length > 1;
+const isNetKey = (key) => NE.isMulti(state.networks[key]);
 const hasLinks = (key) => !!state.networks[key] && state.networks[key].links.length > 0;
 
 /** Tiny element builder. attrs: className, text, on<Event>, other -> attributes. */
@@ -145,14 +141,15 @@ function confirmDialog({ title, text, ok = "OK" }) {
 /* ---------- persistence ---------- */
 function save() {
   try {
-    if (!state.networks.baseline && !state.drawing) { localStorage.removeItem(STORE_KEY); return; }   // nothing to keep: no autosave of an empty state
+    if (!state.networks.baseline) { localStorage.removeItem(STORE_KEY); return; }   // nothing to keep: no autosave of an empty state
     localStorage.removeItem(FRESH_KEY);
     localStorage.setItem(STORE_KEY, JSON.stringify({
       version: 2, networks: state.networks, activeJ: state.activeJ, active: state.active, pin: state.pin, engine: state.engine,
-      split: state.split, compare: state.compare, speed: state.speed, opacity: state.opacity, drawing: state.drawing, drawGuide: state.drawGuide,
+      split: state.split, compare: state.compare, speed: state.speed, opacity: state.opacity,
     }));
   } catch { /* storage unavailable or full: ignore */ }
 }
+let pendingDrawing = null;   // a Draw roads `drawing` found in the saved session, waiting to be converted
 function load() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -160,7 +157,7 @@ function load() {
     const d = JSON.parse(raw);
     // v0.8 saves networks; older saves hold single-junction scenarios, which are wrapped as one-junction networks
     const nets = NE.migrateSaved(d);
-    if (d.drawing && Array.isArray(d.drawing.roads)) { state.drawing = d.drawing; if (d.drawGuide) state.drawGuide = d.drawGuide; }
+    pendingDrawing = isDrawing(d.drawing) ? d.drawing : null;   // v0.17.1: a saved Draw roads session is converted once at start-up (convertSavedDrawing)
     if (nets) {
       state.networks.baseline = nets.baseline;
       const hasB = !!nets.proposed;
@@ -176,7 +173,7 @@ function load() {
     state.split = !!d.split && state.compare;
     if ([1, 2, 5, 10].includes(d.speed)) state.speed = d.speed;
     if (d.opacity >= 0.35 && d.opacity <= 1) state.opacity = d.opacity;
-    return !!state.networks.baseline || !!state.drawing;
+    return !!state.networks.baseline || !!pendingDrawing;
   } catch { return false; /* corrupted: ignore */ }
 }
 
@@ -223,7 +220,6 @@ function syncCore(key) {
 function commit(key, sc, { table = false, rerender = false, traffic = false } = {}) {
   if (sc) { pruneSplits(sc); PG.ensureExplicit(sc); }   // a split may not name a road that was deleted; grouping stays explicit
   state.scenarios[key] = sc;
-  if (state.drawing && key === "baseline" && draw && draw.isOpen() && sc && sc.control) draw.noteControl(state.activeJ, sc.control);   // v0.16: a signal plan / control edit stays in the drawing
   const net = state.networks[key];
   if (net && !traffic) reconcileTraffic(net);
   syncCore(key);
@@ -246,7 +242,7 @@ function commit(key, sc, { table = false, rerender = false, traffic = false } = 
     updatePreview();
     if (rerender && advancedOpen()) renderEditor();
     if (!traffic) renderTrafficIfOpen();
-    if (net && net.junctions.length > 1) { refreshNetworkChrome(); }
+    if (NE.isMulti(net)) { refreshNetworkChrome(); }
   }
   if (!table) uiTick(true);
 }
@@ -434,7 +430,7 @@ function initMap() {
   }, true);
   ws.maps.baseline.on("click", (e) => {
     // with a junction loaded the map editor owns clicks; with none, a click is a pick
-    if (!cur() && !state.pick && !state.drawing) runPick(e.latlng.lat, e.latlng.lng);
+    if (!cur() && !state.pick) runPick(e.latlng.lat, e.latlng.lng);
   });
   if (state.pin) setPin(state.pin.lat, state.pin.lon, false);
 }
@@ -477,7 +473,7 @@ function setPin(lat, lon, recentre) {
 function makeCore(key, linkedTo) {
   const net = state.networks[key];
   const base = { seed: 1, speed: state.speed, linkedTo: linkedTo || undefined };
-  if (net.junctions.length > 1) return createNetCore(net, base);
+  if (NE.isMulti(net)) return createNetCore(net, base);
   return createSimCore({ ...base, scenario: net.junctions[0].scenario });
 }
 function dropCore(key) {
@@ -491,7 +487,7 @@ function dropCore(key) {
 function ensureCores() {
   const { baseline, proposed } = state.networks;
   if (!baseline) { destroyCores(); return; }
-  const want = (key) => (state.networks[key].junctions.length > 1 ? "net" : "single");
+  const want = (key) => (NE.isMulti(state.networks[key]) ? "net" : "single");
   const kindOf = (core) => (core && core.kind === "net" ? "net" : "single");
   // a core of the wrong kind (a junction was added or removed) or with a different set of junctions is rebuilt from scratch
   const sig = (key) => state.networks[key].junctions.map((j) => j.id).join(",");
@@ -546,7 +542,7 @@ function mountPane(pane) {
 
 function mountEditor(pane) {
   const map = ws.maps[pane];
-  if (!map || !mods.mapEditor || !mods.mapEditor.createMapEditor || ws.editors[pane] || state.drawing) return;
+  if (!map || !mods.mapEditor || !mods.mapEditor.createMapEditor || ws.editors[pane]) return;
   try {
     ws.editors[pane] = mods.mapEditor.createMapEditor(
       map,
@@ -558,6 +554,7 @@ function mountEditor(pane) {
         extraTools: pane === "baseline" ? NETWORK_TOOLS : [],
         extraHistory: pane === "baseline" ? { canUndo: () => penCanUndo(), canRedo: () => penCanRedo(), undo: () => penStep("undo"), redo: () => penStep("redo") } : null,
         controlExtra: pane === "baseline" ? buildControlExtra() : null,
+        onDeleteRoad: pane === "baseline" ? () => { const j = junctionOfDesign(netKey()); if (j && NE.isRoadJ(j)) { deleteJunction(j.id); return true; } return false; } : null,   // v0.17.1: deleting a road without a junction removes the whole road
         onToolChange: (t) => { if (pane === "baseline" && t !== "select" && ws.tools) ws.tools.setMode(null); },
         // one docked panel: selecting a road on one map clears the other map's selection
         onSelect: (id) => {
@@ -581,11 +578,11 @@ const NETWORK_TOOLS = [
 /** The design shown on the main map: the one the network tools change. */
 const netKey = () => designFor("baseline");
 const activeNet = () => state.networks[netKey()];
-const junctionLabel = (j) => (j.scenario.junction_name ? `${j.id} (${j.scenario.junction_name})` : j.id);
+const junctionLabel = (j) => (NE.isRoadJ(j) ? (j.scenario.junction_name || "Road") : j.scenario.junction_name ? `${j.id} (${j.scenario.junction_name})` : j.id);
 
 function mountNetworkTools() {
   const map = ws.maps.baseline;
-  if (!map || typeof L === "undefined" || state.drawing) return;
+  if (!map || typeof L === "undefined") return;
   if (!ws.tools) {
     ws.tools = createNetworkTools(L, map, {
       onSelect: (id) => setActiveJunction(id),
@@ -602,7 +599,7 @@ function mountNetworkTools() {
 }
 function setNetMode(mode) {
   if (!ws.tools) return;
-  if (mode === "add" && activeNet() && activeNet().junctions.length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); mode = null; }
+  if (mode === "add" && activeNet() && NE.realJunctions(activeNet()).length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); mode = null; }
   if (mode === "connect" && activeNet() && activeNet().junctions.length < 2) { toast("Add a second junction first, then connect them.", { kind: "info", key: "net" }); mode = null; }
   stopPick();
   ws.tools.setMode(mode);
@@ -691,9 +688,10 @@ function renderPicker() {
   row.hidden = !net;
   if (!net) { box.replaceChildren(); return; }
   const act = junctionOfDesign(netKey());
-  const multi = net.junctions.length > 1;
-  const full = net.junctions.length >= NE.MAX_JUNCTIONS;
-  const chips = net.junctions.map((j) => {
+  const real = NE.realJunctions(net);   // v0.17.1: roads without junctions are not junction chips
+  const multi = real.length > 1;
+  const full = real.length >= NE.MAX_JUNCTIONS;
+  const chips = real.map((j) => {
     const on = act && act.id === j.id;
     return h("div", { className: `jchip${on ? " on" : ""}` },
       h("button", { type: "button", role: "tab", className: "jchip-main", "data-jid": j.id, "aria-selected": on ? "true" : "false", title: junctionLabel(j) + (on ? " (editing)" : ""), text: j.id, onclick: () => setActiveJunction(j.id) }),
@@ -704,7 +702,7 @@ function renderPicker() {
   const add = h("button", { type: "button", id: "jpicker-add", className: "jchip-add", "aria-pressed": mode === "add" ? "true" : "false", disabled: full,
     title: full ? `A network can have up to ${NE.MAX_JUNCTIONS} junctions` : "Add a junction: click the map where it goes", text: "+ Add", onclick: () => setNetMode(ws.tools && ws.tools.getMode() === "add" ? null : "add") });
   box.replaceChildren(...chips, add);
-  $("jp-hint").textContent = multi ? `${net.junctions.length} junctions, ${net.links.length} link${net.links.length === 1 ? "" : "s"}${net.links.length ? "" : ". Use Connect to join their roads."}` : "";
+  $("jp-hint").textContent = multi ? `${real.length} junctions, ${net.links.length} link${net.links.length === 1 ? "" : "s"}${net.links.length ? "" : ". Use Connect to join their roads."}` : "";
 }
 function openChipMenu(id, anchor) {
   closeChipMenu();
@@ -780,7 +778,7 @@ function networkChanged(key, { fit = false, quiet = false } = {}) {
 async function addJunctionAt(at, { find = false, blank = 4 } = {}) {
   const key = netKey(), net = state.networks[key];
   if (!net) return;
-  if (net.junctions.length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); return; }
+  if (NE.realJunctions(net).length >= NE.MAX_JUNCTIONS) { toast(`A network can have up to ${NE.MAX_JUNCTIONS} junctions.`, { kind: "error", key: "net" }); return; }
   const near = (lat, lon) => net.junctions.find((j) => Math.hypot((j.scenario.lat - lat) * 111000, (j.scenario.lon - lon) * 108000) < 40);
   const hit = near(at.lat, at.lng);
   if (hit) { toast(`That spot is on ${hit.id}. Click an empty spot for the new junction.`, { kind: "error", key: "net" }); return; }
@@ -869,25 +867,25 @@ async function doPenDraw(points, o = {}) {
   const ed = ws.editors.baseline;
   if (ed && r.arm) { try { ed.select(r.arm); } catch { /* ignore */ } }
   const made = (r.created || []).length;
-  const what = made ? `Added ${made === 1 ? "junction" : "junctions"} ${r.created.join(", ")} where the road meets the network` : r.kind === "extend" ? `Extended ${r.junction}:${r.arm}` : `Added road ${r.junction}:${r.arm}`;
+  const what = r.kind === "road" ? `Added a road without a junction (${r.junction}): traffic enters at its ends and runs through` : made ? `Added ${made === 1 ? "junction" : "junctions"} ${r.created.join(", ")} where the road meets the network` : r.kind === "extend" ? `Extended ${r.junction}:${r.arm}` : `Added road ${r.junction}:${r.arm}`;
   const how = r.link && !made ? ` and linked it to ${r.link.b.junction === r.junction ? `${r.link.a.junction}:${r.link.a.arm}` : `${r.link.b.junction}:${r.link.b.arm}`} (${r.link.id})` : "";
   toast(`${what}${how}.${r.notes.length ? ` ${r.notes.join(" ")}` : ""}`, { kind: r.notes.length ? "info" : "ok", key: "net",
     actions: [{ label: "Undo", onClick: () => penStep("undo") }] });
 }
 
 async function deleteJunction(id) {
-  if (draw && draw.isOpen()) { await draw.deleteJunction(id); return; }   // v0.15.1: in Draw roads the junction comes from the drawing, so its branch roads are removed there
   const key = netKey(), net = state.networks[key];
   if (!net) return;
+  const isRoad = NE.isRoadJ(NE.junctionOf(net, id));
   if (net.junctions.length <= 1) { toast("A network needs at least one junction.", { kind: "error", key: "net" }); return; }
   const links = net.links.filter((l) => l.a.junction === id || l.b.junction === id).length;
-  if (!(await confirmDialog({ title: `Delete ${id}?`, text: `${id} and its ${links} link${links === 1 ? "" : "s"} are removed. The roads that were linked to it become ordinary entry roads again.`, ok: "Delete" }))) return;
+  if (!isRoad && !(await confirmDialog({ title: `Delete ${id}?`, text: `${id} and its ${links} link${links === 1 ? "" : "s"} are removed. The roads that were linked to it become ordinary entry roads again.`, ok: "Delete" }))) return;
   const prev = NE.cloneNetwork(net);
   const r = NE.removeJunction(net, id);
   if (r.error) { toast(r.error, { kind: "error", key: "net" }); return; }
   state.networks[key] = r.network;
   networkChanged(key, { fit: true });
-  toast(`${id} deleted.`, { kind: "info", key: "net", actions: [{ label: "Undo", onClick: () => { state.networks[key] = prev; networkChanged(key, { fit: true }); } }] });
+  toast(isRoad ? "Road deleted." : `${id} deleted.`, { kind: "info", key: "net", actions: [{ label: "Undo", onClick: () => { state.networks[key] = prev; networkChanged(key, { fit: true }); } }] });
 }
 
 /* ---------- Import nearby junctions (2x2) ---------- */
@@ -919,7 +917,7 @@ function applyNearby(key, res) {
   const idOf = new Map([[0, net.junctions[0].id]]);
   let added = 0;
   list.forEach((scn, i) => {
-    if (i === 0 || !scn || !Array.isArray(scn.approaches) || net.junctions.length >= NE.MAX_JUNCTIONS) return;
+    if (i === 0 || !scn || !Array.isArray(scn.approaches) || NE.realJunctions(net).length >= NE.MAX_JUNCTIONS) return;
     scn.name = net.junctions[0].scenario.name || "Baseline";
     const r = NE.addJunction(net, scn);
     if (r.error) return;
@@ -956,7 +954,7 @@ function refreshControlExtra() {
   const wrap = $("net-pop-extra");
   if (!wrap) return;
   const key = netKey(), net = state.networks[key], j = junctionOfDesign(key);
-  const show = !!net && net.junctions.length > 1 && !!j;
+  const show = !!net && NE.realJunctions(net).length > 1 && !!j && !NE.isRoadJ(j);
   wrap.hidden = !show;
   if (!show) return;
   const inp = $("offset-input");
@@ -1053,10 +1051,10 @@ function renderTraffic() {
   if (!body) return;
   const key = state.active, net = state.networks[key], j = junctionOfDesign(key);
   if (!net || !j) { body.replaceChildren(h("p", { className: "hint", text: "Find a junction on the map or start from a blank template to begin." })); return; }
-  const sc = j.scenario, multi = net.junctions.length > 1;
+  const sc = j.scenario, multi = NE.isMulti(net);
   const solved = NE.solveVolumes(net);
   const toolbar = h("div", { className: "tr-head" },
-    h("h3", { text: multi ? `Traffic at ${j.id}${sc.junction_name ? ` · ${sc.junction_name}` : ""}` : "Traffic" }),
+    h("h3", { text: multi ? (NE.isRoadJ(j) ? `Traffic on ${sc.junction_name || "the road"}` : `Traffic at ${j.id}${sc.junction_name ? ` · ${sc.junction_name}` : ""}`) : "Traffic" }),
     h("label", { className: "tr-counts", title: "Type movement counts (veh/h) instead of percentages. They are converted to an entry volume and turn percentages." },
       checkbox("Use counts", trafficCounts, (v) => { trafficCounts = v; renderTraffic(); }), "Use counts"),
     h("button", { type: "button", id: "tr-from-counts", className: "small", text: "Set from current volumes", title: "Turn the movement volumes now in this junction into entry volumes and turn percentages",
@@ -1185,7 +1183,7 @@ function paintTrafficDerived(key, solvedIn = null) {
     if (en) en.textContent = `${fmtInt(solved.entry[ak] || 0)} veh/h`;
   }
   const total = NE.totalInflow(net);
-  $("tr-summary").textContent = net.junctions.length > 1
+  $("tr-summary").textContent = NE.isMulti(net)
     ? `${fmtInt(total)} veh/h enter the network at ${Object.keys(net.inflows).length} outer road${Object.keys(net.inflows).length === 1 ? "" : "s"}.`
     : `${fmtInt(total)} veh/h enter this junction.`;
   updateTrafficSub();
@@ -1430,7 +1428,6 @@ function syncBar() {
   const playing = !!(c && c.playing);
   const pb = $("play-btn");
   pb.classList.toggle("paused", !playing);
-  if (draw && draw.isOpen()) draw.refresh();   // the grey ground fills hide while the sim plays
   pb.setAttribute("aria-label", playing ? "Pause simulation" : "Play simulation");
   const speed = c ? c.clock.speed : state.speed;
   document.querySelectorAll("#simbar [data-speed]").forEach((b) => b.classList.toggle("on", Number(b.dataset.speed) === speed));
@@ -1609,7 +1606,6 @@ function disableCompare() {
 function installScenario(sc, opts = {}) { return installNetwork(NE.scenarioToNetwork(sc), { ...opts, scenario: sc }); }
 /** Replace the whole work with a network (a found junction, a template, an import): one design, junction J1 active. */
 function installNetwork(net, { note = "", nearby = false } = {}) {
-  closeDraw();
   PG.migrateNetwork(net);   // a found junction or template that has no explicit groups gets them once (a no-op otherwise)
   for (const j of net.junctions) {
     j.scenario.movements = j.scenario.movements || [];
@@ -1690,7 +1686,7 @@ async function startOver(fn, { title = "Start something new?", lead = "Your curr
 
 /** Wipe everything: designs, junctions, links, objects, image overlays, the autosave, banners, results and the undo history. */
 function clearEverything({ fresh = false } = {}) {
-  stopPick(); closeMenus(); closeDraw();
+  stopPick(); closeMenus();
   try {
     localStorage.removeItem(STORE_KEY);
     if (fresh) localStorage.setItem(FRESH_KEY, "1");
@@ -2171,7 +2167,7 @@ async function onEvaluate() {
   $("numbers").open = true;
   const ok = await guarded("Evaluating the design...", async () => {
     const A = NE.cleanNetwork(net);
-    const asNet = net.junctions.length > 1;
+    const asNet = NE.isMulti(net);
     const res = asNet ? await api.networkEvaluate(A, state.engine) : await api.evaluate(A.junctions[0].scenario, state.engine);
     state.comparison = { single: true, network: asNet, baseline: res, proposed: null, summary: null };
     state.stale = false; $("numbers").classList.remove("is-stale");
@@ -2462,76 +2458,36 @@ function movementTable(b, p) {
 
 
 /* =====================================================================================================================
-   v0.14 draw roads: the editor (roadnet-editor/) keeps a RoadDrawing and compiles it to a Network that lands here
+   v0.17.1: old Draw roads files. Their `drawing` is compiled ONCE into a Network of ordinary template junctions (and "road" pseudo-junctions for roads
+   that meet nothing); the drawing itself is dropped. See roadnet/convert.js.
    ===================================================================================================================== */
-let draw = null;
-function drawEditor() {
-  if (draw) return draw;
-  draw = createRoadEditor({
-    L, toast, mapWrap: $("map").parentElement, getMap: () => ws.maps.baseline,
-    onDrawing: (d) => { state.drawing = d; save(); },
-    onGuide: (g) => { state.drawGuide = g; },
-    onNetwork: applyDrawnNetwork,
-    // v0.16: the template road panel (map-editor.js) for the selected junction; its edits become per-road settings in the drawing
-    createJunctionEditor: (map, getSc, setSc, extra) => (mods.mapEditor && mods.mapEditor.createMapEditor ? mods.mapEditor.createMapEditor(map, getSc, setSc, { L, drawn: true, cardParent: $("road-dock"), ...extra }) : null),
-    confirm: (o) => confirmDialog(o),
-    isPlaying: () => { const c = anyCore(); return !!(c && c.playing); },
-    onTraffic: (id) => { setActiveJunction(id, { pan: false }); const t = $("traffic"); if (t) { t.open = true; renderTrafficIfOpen(); t.scrollIntoView({ block: "nearest" }); } },
-    onStart: onDrawStart,
-  });
-  return draw;
-}
-function closeDraw() { if (draw && draw.isOpen()) draw.close(); state.drawing = null; }
-let loadPrev = null;   // the stored network while a loaded drawing is recompiled: its inflows / turn % carry over
-/** Open the editor on a drawing (or an empty one at `origin`). A loaded drawing is always recompiled and installed at once; `previous` is the stored network whose edits carry over. */
-function openDraw({ drawing = null, origin = null, guide = state.drawGuide, emit = true, previous = null } = {}) {
-  const map = ws.maps.baseline;
-  if (!map) return;
-  if (drawing) drawing = recentreDrawing(drawing);   // v0.14.1: an origin far from the roads (older default) is moved to the roads' centre
-  const o = origin || (state.pin ? { lat: state.pin.lat, lon: state.pin.lon } : { lat: DEFAULT_CENTRE[0], lon: DEFAULT_CENTRE[1] });
-  state.drawing = drawing || { version: 1, origin: o, roads: [], junctions: {}, inflows: {}, turns: {} };
-  for (const p of ["baseline", "proposed"]) { const ed = ws.editors[p]; if (ed && ed.destroy) { try { ed.destroy(); } catch { /* ignore */ } } ws.editors[p] = null; }
-  if (ws.tools) { ws.tools.setMode(null); ws.tools.setNetwork(null, null); }
-  if (!drawing) map.setView([o.lat, o.lon], 18, { animate: false });
-  loadPrev = previous;
-  try { drawEditor().open({ drawing: state.drawing, guide, emit, previous }); } finally { loadPrev = null; }
-  save();
-}
-async function onDrawStart(mode) {
-  if (mode === "import") { stopPick(); startPick(); return; }
-  const c = ws.maps.baseline ? ws.maps.baseline.getCenter() : null;
-  const origin = c && ws.maps.baseline.getZoom() >= 14 ? { lat: c.lat, lon: c.lng } : (state.pin ? { lat: state.pin.lat, lon: state.pin.lon } : null);
-  await startOver(() => { clearEverything({ fresh: true }); openDraw({ origin, guide: { on: mode === "trace", opacity: 0.4 } }); }, { title: "Start drawing roads?", lead: "Your current work will be replaced. What will be lost:" });
-}
-/** The compiled network of the drawing replaces Option A and goes through the normal network pipeline (sim, results, traffic panel, signal plan). */
-function applyDrawnNetwork(net) {
-  const prev = state.networks.baseline;
-  if (!net || !net.junctions || !net.junctions.length) {
-    if (prev) { state.networks = { baseline: null, proposed: null }; state.compare = false; state.split = false; destroyCores(); ws.tools && ws.tools.setNetwork(null, null); applyMode(); renderAll(); refreshNetworkChrome(); }
-    save(); return;
-  }
+/** Compile a Draw roads drawing into a junction-editor network (null when nothing could be built). `previous` = the stored network: its traffic edits carry over. */
+async function convertDrawingToNetwork(drawing, previous) {
+  const template = await getPenTemplate();
+  const res = convertDrawing(drawing, { template, previous });
+  if (!res.network) { if (res.warnings.length) toast(`Could not convert your drawn roads: ${res.warnings[0]}`, { kind: "error", key: "status" }); return null; }
+  const net = res.network;
   PG.migrateNetwork(net);
-  if (loadPrev) carryOver(net, loadPrev);
-  const o = state.drawing.origin;
-  let filled = false;
   for (const j of net.junctions) {
     j.scenario.movements = j.scenario.movements || [];
-    if (j.scenario.lat == null || j.scenario.lon == null) { j.scenario.lat = o.lat; j.scenario.lon = o.lon; }
     // a drawn road has no counts yet: zero "estimated" volumes are filled with the road-class estimate (an entered inflow wins)
     if (!j.scenario.movements.some((m) => m.volume_vph > 0)) for (const m of j.scenario.movements) m.volume_source = null;
-    filled = ensureTraffic(j.scenario) || filled;
   }
-  if (filled) NE.syncFromVolumes(net);
-  if (prev && prev.turns) for (const k of Object.keys(net.turns || {})) if (prev.turns[k]) net.turns[k] = prev.turns[k];   // turn % edited in the Traffic panel survive a redraw
+  if (res.warnings.length) toast(res.warnings[0], { kind: "info", key: "net" });
+  return net;
+}
+let convertedToast = false;
+/** At start-up: a saved session that still holds a `drawing` is converted and the drawing dropped. */
+async function convertSavedDrawing() {
+  const drawing = pendingDrawing; pendingDrawing = null;
+  if (!drawing) return;
+  const net = await convertDrawingToNetwork(drawing, state.networks.baseline);
+  if (!net) return;
   state.networks.baseline = net;
-  if (!net.junctions.some((j) => j.id === state.activeJ)) state.activeJ = net.junctions[0].id;
-  state.pin = { lat: o.lat, lon: o.lon };
-  $("pin-info").textContent = `Drawn roads near ${o.lat.toFixed(6)}, ${o.lon.toFixed(6)}`;
-  $("candidates").hidden = true; showNearbyBar(null);
-  state.active = "baseline";
-  networkChanged("baseline", { quiet: true });
-  if (!prev) { renderAll(); startPlaying(); }
-  uiTick(true);
+  state.activeJ = net.junctions[0].id;
+  const c = net.junctions[0].scenario;
+  if (Number.isFinite(c.lat) && Number.isFinite(c.lon)) state.pin = { lat: c.lat, lon: c.lon };
+  convertedToast = true;
 }
 
 /* ---------- import / export ---------- */
@@ -2539,7 +2495,6 @@ function onExport({ quiet = false } = {}) {
   if (!state.networks.baseline) { toast("Nothing to export yet.", { kind: "error", key: "status" }); return; }
   // v0.8 file: { version: 2, baseline: Network, proposed: Network|null } (import also reads the older scenario formats)
   const out = NE.exportNetworks(state.networks.baseline, state.compare ? state.networks.proposed : null);
-  if (state.drawing) out.drawing = state.drawing;   // v0.14: the drawn roads travel with the file
   const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = h("a", { href: url, download: "imvt-scenarios.json" });
@@ -2555,13 +2510,17 @@ async function onImportFile(ev) {
   try {
     const raw = JSON.parse(await file.text());
     obj = NE.normalizeNetworkImport(raw);
-    if (raw && raw.drawing && Array.isArray(raw.drawing.roads) && raw.drawing.origin) drawing = raw.drawing;
+    if (raw && isDrawing(raw.drawing)) drawing = raw.drawing;
   } catch (e) {
     toast(`Import failed: ${e.message}`, { kind: "error", key: "status" });
     return;
   }
-  const done = await installNetworks(obj, { dialog: { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" } });
-  if (done && drawing) openDraw({ drawing, previous: state.networks.baseline });   // a file with a drawing reopens the editor and is rebuilt from the drawing
+  let converted = false;
+  if (drawing) {   // v0.17.1: a file from Draw roads is converted once into junctions (and roads) of the junction editor; the drawing is dropped
+    const net = await convertDrawingToNetwork(drawing, obj.baseline);
+    if (net) { obj = { baseline: net, proposed: obj.proposed }; converted = true; }
+  }
+  const done = await installNetworks(obj, { dialog: { title: "Replace your current work?", lead: "The imported file replaces your current work. What will be lost:", ok: "Save and import", skip: "Import without saving" }, toastText: converted ? CONVERTED_TOAST : null });
 }
 
 /**
@@ -2571,7 +2530,6 @@ async function onImportFile(ev) {
  */
 async function installNetworks(obj, { confirm = true, dialog = {}, toastText = null, play = false } = {}) {
   const run = () => {
-    closeDraw();
     state.networks = { baseline: obj.baseline, proposed: obj.proposed };
     state.comparison = null; state.stale = false; state.compared = null; state.warnToasted = false;
     state.compare = !!obj.proposed; state.split = false;  // both designs in the file: open in compare mode
@@ -2713,8 +2671,6 @@ function wire() {
   $("new-paste").addEventListener("click", () => { const i = $("locate-input"); i.focus(); i.select(); toast("Paste a map link or type latitude, longitude, then press Go.", { kind: "info", key: "status" }); });
   $("blank3-btn").addEventListener("click", () => { stopPick(); startOver(() => onBlank(3)); });
   $("blank4-btn").addEventListener("click", () => { stopPick(); startOver(() => onBlank(4)); });
-  $("draw-btn").addEventListener("click", () => { stopPick(); drawEditor().showStart(); });
-  $("empty-draw").addEventListener("click", () => { stopPick(); drawEditor().showStart(); });
   $("import-btn").addEventListener("click", () => $("import-file").click());
   $("import-file").addEventListener("change", onImportFile);
   $("export-btn").addEventListener("click", () => onExport());
@@ -2794,7 +2750,7 @@ function wire() {
 const freshFlag = () => { try { return localStorage.getItem(FRESH_KEY) === "1"; } catch { return false; } };
 
 async function init() {
-  const hadSaved = load();
+  let hadSaved = load();
   wire(); wireSimBar();
   buildStrip("baseline"); buildStrip("proposed");
   const [hz, mapCfg] = await Promise.all([api.health().catch(() => null), api.config().catch(() => null), loadOptionalModules()]);
@@ -2811,6 +2767,7 @@ async function init() {
     }
   }
   $("engine").value = state.engine;
+  if (pendingDrawing) { await convertSavedDrawing(); hadSaved = !!state.networks.baseline; }   // v0.17.1: an old Draw roads session becomes a junction-editor network
   initMap();
   applyMode();
   if (hadSaved) {
@@ -2843,8 +2800,8 @@ async function init() {
     if (new URLSearchParams(location.search).has("nodemo")) await onBlank(4, { demo: true });
     else await loadDemoFirstVisit();
   }
-  if (state.drawing && ws.maps.baseline) openDraw({ drawing: state.drawing, previous: state.networks.baseline });   // a saved drawing reopens in the editor and is rebuilt from the drawing
-  window.__imvt = { state, drawEditor, ws, toast, NE, setActiveJunction, doConnect, addJunctionAt, importNearby }; // handy for debugging and the e2e tests
+  if (convertedToast) { toast(CONVERTED_TOAST, { kind: "ok", key: "status" }); save(); }
+  window.__imvt = { state, ws, toast, NE, setActiveJunction, doConnect, addJunctionAt, importNearby }; // handy for debugging and the e2e tests
 }
 
 init();

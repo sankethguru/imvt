@@ -6,7 +6,7 @@ from netfix import corridor, grid_2x2, junction, single
 from imvt import engine as engine_pkg
 from imvt import greenwave, network
 from imvt.engine import analytic
-from imvt.models import ArmRef, Link, Movement, Network
+from imvt.models import ArmRef, Link, Movement, NetJunction, Network
 
 
 def only_inflows(n: Network, **flows: float) -> None:
@@ -260,3 +260,48 @@ def test_approach_level_to_defaults_and_normalises():
     assert Approach(id="N", bearing_deg=0, level="flyover", level_to="flyover").level_to is None
     ramp = Approach(id="N", bearing_deg=0, level="ground", level_to="flyover")
     assert ramp.level_to == "flyover"
+
+
+def _road_junction(jid: str = "R1", lanes: int = 2):
+    """A 2-arm uncontrolled pseudo-junction (a road without a junction on it): W <-> E, level flyover."""
+    from imvt import osm
+
+    sc = osm.blank_junction(4).model_copy(deep=True)
+    sc.approaches = [a for a in sc.approaches if a.id in ("E", "W")]
+    for a in sc.approaches:
+        a.lanes = lanes
+        a.exit_lanes = lanes
+        a.level = "flyover"
+        a.zebra = False
+        a.length_m = 300
+    sc.movements = [m for m in sc.movements if m.from_approach in ("E", "W") and m.turn == "through"]
+    for m in sc.movements:
+        m.volume_vph = 900
+    sc.control.type = "uncontrolled"
+    sc.control.phases = []
+    return NetJunction(id=jid, scenario=sc, kind="road")
+
+
+def test_road_pseudo_junction_has_near_zero_delay_and_does_not_count_toward_the_cap():
+    from imvt.models import MAX_NETWORK_ENTRIES, MAX_NETWORK_JUNCTIONS
+
+    net = Network(junctions=[_road_junction("R1")], inflows={"R1:W": 900, "R1:E": 900})
+    assert net.junctions[0].kind == "road"
+    res = network.evaluate_network(net)
+    assert res.junctions["R1"].avg_delay_s < 1.0
+    # 16 junctions + 8 roads is valid, a 17th junction is not
+    js = [NetJunction(id=f"J{i}", scenario=_road_junction().scenario) for i in range(1, MAX_NETWORK_JUNCTIONS + 1)]
+    rs = [_road_junction(f"R{i}") for i in range(1, MAX_NETWORK_ENTRIES - MAX_NETWORK_JUNCTIONS + 1)]
+    Network(junctions=js + rs)
+    with pytest.raises(ValueError):
+        Network(junctions=[*js, NetJunction(id="J17", scenario=_road_junction().scenario)])
+    with pytest.raises(ValueError):
+        Network(junctions=[*js[:2], *[_road_junction(f"R{i}") for i in range(1, 24)]])
+
+
+def test_road_pseudo_junction_exports_to_sumo(tmp_path):
+    from imvt.engine import sumo
+
+    net = Network(junctions=[_road_junction("R1")], inflows={"R1:W": 900, "R1:E": 900})
+    files = sumo.build_network_files(network.solve_volumes(net), tmp_path)
+    assert files["edg"].exists() and files["rou"].exists()

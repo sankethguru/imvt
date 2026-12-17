@@ -194,7 +194,7 @@ function setLevels(net, jid, armId, from, to) {
  * toward each side, joined by links. A boundary host keeps its open end on the new junction's far arm (its entry traffic moves with it).
  */
 export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
-  if (net.junctions.length >= NE.MAX_JUNCTIONS) return { error: `A network can have up to ${NE.MAX_JUNCTIONS} junctions.` };
+  if (NE.realJunctions(net).length >= NE.MAX_JUNCTIONS) return { error: `A network can have up to ${NE.MAX_JUNCTIONS} junctions.` };
   const body = hit.body;
   const bodies = hit.bodies || roadBodies(net, o);
   const out = NE.cloneNetwork(net);
@@ -264,6 +264,50 @@ export function splitRoadAt(net, hit, { template, o = frameOf(net) }) {
     if (old != null) net2.inflows[NE.armKey(N, r.id)] = old;
   }
   return res;
+}
+
+
+/* ---------------------------------------------------------------------------------------------- roads without junctions (v0.17.1) */
+export const MIN_ROAD_M = 2 * (E.LIMITS.length[0] + 12);   // a lone road is two arms (a stop line's 12 m + at least 40 m each)
+/**
+ * A road that meets nothing at its level (a flyover over everything, or a lone road) is a 2-arm "through" pseudo-junction (`kind: "road"`) at the middle of
+ * the drawn line: one arm toward each end, carrying the road's shape and level; uncontrolled, no zebra. Traffic enters at the far end(s) and leaves at the
+ * other end, so every engine runs it like a junction with a single through movement (near-zero delay).
+ * `poly` = world points (metres in frame `o`) from the road's start to its end. props: { lanes_fwd, lanes_back, level, level_to, speed_kmh, lane_width_m, median_m, name }.
+ * Returns { network, id, arms: [startArmId, endArmId] } (a new network) or { error }.
+ */
+export function addRoadJunction(net, poly, { template, o = frameOf(net), lanes_fwd = 2, lanes_back = 2, level = "ground", level_to = null, speed_kmh = null, lane_width_m = null, median_m = null, name = "" } = {}) {
+  const pts = dedupe(poly);
+  if (pts.length < 2) return { error: "Click at least one more point, then double-click to finish." };
+  const L = len(pts);
+  if (L < MIN_ROAD_M) return { error: `That road is too short: draw it at least ${MIN_ROAD_M} m long.` };
+  if (net.junctions.length >= NE.MAX_ENTRIES) return { error: `A network can have up to ${NE.MAX_ENTRIES} junctions and roads in all.` };
+  if (!template) return { error: "A junction template is needed to add a road." };
+  const out = NE.cloneNetwork(net);
+  const P = pointAtS(pts, L / 2);
+  const ll = toLatLon(o, P[0], P[1]);
+  const sc0 = blankJunctionScenario(template, ll.lat, ll.lon, null);
+  if (name) sc0.junction_name = name;
+  const added = NE.addJunction(out, sc0, { kind: "road" });
+  if (added.error) return { error: added.error };
+  const net2 = added.network, id = added.id;
+  const lvTo = level_to && level_to !== level ? level_to : level;
+  const mid = level;                                      // a ramp road keeps its middle at the start level; its far arm climbs
+  const common = { speed_kmh, lane_width_m, median_m };
+  const thin = (a, n = E.MAX_SHAPE_POINTS - 2) => (a.length <= n ? a : dedupe(Array.from({ length: n }, (_, i) => a[Math.round((i * (a.length - 1)) / (n - 1))])));   // a road holds <= 20 shape points
+  const toStart = thin([...cutHead(pts, L / 2)].reverse()), toEnd = thin(cutTail(pts, L / 2));
+  const a1 = placeArm(net2, o, { junction: id }, toStart, { ...common, lanes: lanes_fwd, exit_lanes: lanes_back, level: mid, level_to: level });
+  if (a1.error) return a1;
+  const a2 = placeArm(net2, o, { junction: id }, toEnd, { ...common, lanes: lanes_back, exit_lanes: lanes_fwd, level: mid, level_to: lvTo });
+  if (a2.error) return a2;
+  const jn = NE.junctionOf(net2, id);
+  jn.scenario = JSON.parse(JSON.stringify(jn.scenario));
+  for (const a of jn.scenario.approaches) a.zebra = false;
+  applyDefaultControl(jn.scenario);
+  jn.scenario.control.type = "uncontrolled"; jn.scenario.control.phases = []; jn.scenario.control.auto_timing = false;
+  E.finalize(jn.scenario);
+  NE.syncFromVolumes(net2, { only: id, force: false });
+  return { network: net2, id, arms: [a1.id, a2.id] };
 }
 
 /* ---------------------------------------------------------------------------------------------- the pen planner */
@@ -384,7 +428,14 @@ export function planPenNetwork(net, points, opts = {}) {
 
   // --- nothing met: the plain pen (extend / new road), then the levels
   if (!nodes.length) {
-    if (!sT) return { error: "Start at a road end or junction, or draw onto or across an existing road of the same level to make a junction." };
+    if (!sT && joinTo) return planPenNetwork(net, [...points].reverse(), { ...opts, startLevel: endLevel, endLevel: startLevel, targets });   // ends on a free road end: draw it from there
+    if (!sT) {
+      // v0.17.1: a road that meets nothing at its level is a road of its own (a through pseudo-junction), e.g. a flyover over everything or a lone road
+      const r = addRoadJunction(net, path, { template, o, level: startLevel, level_to: endLevel });
+      if (r.error) return r;
+      NE.repairNetwork(r.network);
+      return { network: r.network, kind: "road", junction: r.id, arm: r.arms[0], link: null, created: [], notes };
+    }
     const r = PR.planDraw(net, points, { endM, centreM, targets });
     if (r.error) return r;
     const jn = NE.junctionOf(r.network, r.junction);

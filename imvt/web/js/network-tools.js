@@ -1,7 +1,8 @@
 // Network overlay and tools on the map (v0.8): junction rings and chips, link markers (with green-wave chevrons), the "Add junction"
 // tool (click the map) and the "Connect" tool (drag from one junction's road end to another's, or tap one then the other).
 // Pure Leaflet; all the decisions (what a link does to the arms, refusals) live in network-edit.js and the host callbacks.
-import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm } from "./network-edit.js";
+import { armEnd, linkLength, routeLinks, centreOffset, linkOfArm, isRoadJ, realJunctions } from "./network-edit.js";
+import { buildGeometry, armLine } from "./geom.js";
 import { bearingOfXY, toLatLon } from "./geo.js";
 import * as PR from "./pen-road.js";
 import * as PJ from "./pen-junction.js";
@@ -36,10 +37,23 @@ export function createNetworkTools(L, map, host) {
     group.clearLayers();
     clearHandles();
     if (!net) return;
-    const multi = net.junctions.length > 1;
+    const multi = realJunctions(net).length > 1;
     const onRoute = new Set(routeLinks(net));
+    // v0.17.1: roads without junctions (2-arm pseudo-junctions) have no chip or ring; a transparent line along the road selects one (not while the pen / Add / Connect is on)
+    if (!mode) for (const j of net.junctions) {
+      if (!isRoadJ(j) || j.id === active || !Number.isFinite(j.scenario.lat)) continue;
+      const sc = j.scenario, g = buildGeometry(sc);
+      for (const ga of g.arms) {
+        if (ga.role === "service") continue;
+        const line = armLine(ga, ga.stopDist, ga.stopDist + ga.length, 0).map((p) => ll(toLatLon({ lat: sc.lat, lon: sc.lon }, p[0], p[1])));
+        const hit = L.polyline(line, { pane: paneName, weight: 18, opacity: 0, interactive: true, className: "net-road-hit", bubblingMouseEvents: false });
+        hit.on("click", (e) => { L.DomEvent.stopPropagation(e); host.onSelect(j.id); });
+        group.addLayer(hit);
+      }
+    }
     if (multi) {
       for (const j of net.junctions) {
+        if (isRoadJ(j)) continue;
         const sc = j.scenario;
         if (!Number.isFinite(sc.lat)) continue;
         const isActive = j.id === active;

@@ -1297,6 +1297,7 @@ export function createMapEditor(map, getScenario, setScenario, opts = {}) {
   }
   function doDelete(withServices) {
     const id = selected; confirmDelete = false;
+    if (id && opts.onDeleteRoad && opts.onDeleteRoad(id)) { select(null); return; }   // a road without a junction (2-arm pseudo-junction): the whole road goes
     if (id && commit(E.deleteArm(scenario(), id, { services: withServices }), "A junction needs at least 2 roads.")) select(null); else syncCard();
   }
   function lanes(which, d) {

@@ -19,6 +19,7 @@ import re
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -364,43 +365,24 @@ def drive_network(pg, au, shot=None):
         clear_toasts(pg)
 
 
-def drive_draw_roads(pg, au, mobile):
-    """v0.14: the Start card, the draw-roads editor (bar, legend, junction panel, badges, Set up tag) with a crossing, then a ramp."""
-    pg.click("#new-btn")
-    pg.click("#draw-btn")
-    pg.wait_for_selector(".rn-start")
-    au.check("draw-start-card")
-    pg.click("#rn-start-trace")
-    pg.wait_for_selector("#fresh-dlg[open]")
-    pg.click("#fresh-nosave")
-    pg.wait_for_selector(".rn-bar")
-    b = pg.locator("#map").bounding_box()
-    cx, cy = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2 + (30 if mobile else 0)
-    pg.mouse.click(cx - 120, cy)
-    pg.mouse.dblclick(cx + 120, cy)
-    pg.mouse.click(cx, cy - 70)
-    pg.mouse.move(cx + 30, cy + 20)
-    au.check("draw-roads-drafting")
-    pg.mouse.dblclick(cx, cy + 70)
-    pg.wait_for_selector(".rn-setup", timeout=8000)
-    pg.wait_for_timeout(500)
-    au.check("draw-roads-junction-setup")
-    if mobile:
-        pg.click("#rn-ptoggle")
+def drive_converted_drawing(pg, au, mobile):
+    """v0.17.1: an old Draw roads file opens as ordinary junctions (Levels key, tracing guide, a flyover deck, the road panel)."""
+    path = Path(__file__).resolve().parents[1] / "web-tests" / "fixtures" / "drawn-interchange.json"
+    pg.set_input_files("#import-file", str(path))
+    pg.wait_for_selector("#fresh-dlg[open], #confirm-dlg[open]", timeout=8000)
+    if pg.locator("#fresh-dlg[open]").count():
+        pg.click("#fresh-nosave")
     else:
-        pg.click(".rn-tool[data-tool=select]")
-    pg.wait_for_timeout(200)
-    au.check("draw-roads-panel")
-    pg.click(".rn-j[data-kind=junction] [data-control=signal]")
+        pg.click("#confirm-ok")
+    pg.wait_for_function("window.__imvt && window.__imvt.state.networks.baseline.junctions.length === 9", timeout=10000)
     pg.wait_for_timeout(600)
-    au.check("draw-roads-signal")
-    # v0.16: the junction's road buttons and the template road panel docked beside the map
-    pg.click(".rn-j[data-kind=junction] .rn-jh")
-    pg.wait_for_selector(".rn-arm", timeout=5000)
-    pg.click(".rn-arm >> nth=0")
-    pg.wait_for_selector(".road-dock .ime-card:not([hidden])", timeout=5000)
+    au.check("converted-network")
+    pg.click("#lv-btn")
+    pg.wait_for_selector("#lv-body", state="visible")
+    au.check("converted-levels-key")
+    pg.evaluate("window.__imvt.ws.editors.baseline && window.__imvt.ws.editors.baseline.select(window.__imvt.state.networks.baseline.junctions[0].scenario.approaches[0].id)")
     pg.wait_for_timeout(300)
-    au.check("draw-roads-road-panel")
+    au.check("converted-road-panel")
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -422,10 +404,10 @@ def test_no_unreadable_text(browser, base_url, vp, scheme):
     drive_compare(pg, au)
     found += au.found
     ctx.close()
-    # 3. v0.14 draw-roads editor
+    # 3. v0.17.1: an old Draw roads file, converted to junctions
     ctx, pg = open_page(browser, base_url, vp, scheme, demo=False)
     au = Auditor(pg, f"{vp}-{scheme}-draw")
-    drive_draw_roads(pg, au, vp == "mobile")
+    drive_converted_drawing(pg, au, vp == "mobile")
     found += au.found
     ctx.close()
     seen, lines = set(), []

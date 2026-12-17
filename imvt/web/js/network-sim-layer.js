@@ -254,8 +254,8 @@ export function createNetworkSimLayer(L, map, opts = {}) {
       DR.drawVehicles(ctx, vehs, tf, { palette: cl, gradeSeparated: layered ? undefined : false, geometry: g, lod });
       vehMs += performance.now() - tv0;
       if (!layered && DR.hasDecks(g)) { const off = newCanvas(tf.width, tf.height); DR.drawDeck(off.getContext("2d"), g, tf, { palette: cl }); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0); DR.drawVehicles(ctx, sim.vehicles, tf, { palette: cl, gradeSeparated: true, geometry: g, lod }); }
-      if (st) drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);
-      if (state.ring && j.id === core.active && core.network.junctions.length > 1) drawRing(ctx, g, tf);
+      if (st && j.kind !== "road") drawBadges(ctx, g, j, st.junctions[j.id], tf, cl, st);   // v0.17.1: a road without junctions has no queue badges
+      if (state.ring && j.id === core.active && j.kind !== "road" && core.network.junctions.length > 1) drawRing(ctx, g, tf);
     }
     lodGov.record(vehMs);
     if (st) drawSpillback(ctx, st, tfs, cl);

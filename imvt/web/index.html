@@ -34,7 +34,6 @@
         <div class="menu-lead">Start over (you can save your work first)</div>
         <button type="button" role="menuitem" id="new-pick">Pick a spot on the map</button>
         <button type="button" role="menuitem" id="new-paste">Paste a link or coordinates</button>
-        <button type="button" role="menuitem" id="draw-btn">Draw roads&hellip;</button>
         <button type="button" role="menuitem" id="blank3-btn">Blank 3-arm junction</button>
         <button type="button" role="menuitem" id="blank4-btn">Blank 4-arm junction</button>
         <button type="button" role="menuitem" id="import-btn">Import JSON&hellip;</button>
@@ -108,7 +107,7 @@
             <div class="map-wrap">
               <div id="map" class="map" role="application" aria-label="Map of the junction. Vehicles animate on the road drawing."></div>
               <div id="toasts" class="toasts" aria-live="polite"></div>
-              <div class="empty-hint" id="empty-hint"><strong>Paste a map link or pick a spot to start</strong><span>Paste a link or coordinates above and press <b>Go</b>, click the map where the junction is, or use <b>New</b> for a blank junction.</span><button type="button" id="empty-pick" class="primary">Pick a spot on the map</button><button type="button" id="empty-draw">Draw roads instead</button></div>
+              <div class="empty-hint" id="empty-hint"><strong>Paste a map link or pick a spot to start</strong><span>Paste a link or coordinates above and press <b>Go</b>, click the map where the junction is, or use <b>New</b> for a blank junction. Then draw roads with the <b>Draw road</b> pen.</span><button type="button" id="empty-pick" class="primary">Pick a spot on the map</button></div>
               <div class="simbar" id="simbar" role="group" aria-label="Simulation controls">
                 <button type="button" id="play-btn" class="play" aria-label="Pause simulation" title="Play / pause (space)"></button>
                 <div class="seg" role="group" aria-label="Simulation speed">
@@ -196,6 +195,7 @@
         <li>Results are only as good as your inputs: enter <strong>real traffic counts</strong> (veh/h per movement) from a survey. Volumes marked <em>estimated</em> are typical values for the road class.</li>
         <li>OSM geometry is a starting point. Check lanes, widths and turn bans on site.</li>
         <li>It does not model pedestrians, parking, spillback between junctions or detailed driver behaviour. Bus stops, barricades, median barriers and speed breakers (the <strong>Build</strong> tool) are modelled in a simple way: check their effect against local knowledge.</li>
+        <li>One editor: the <strong>Draw road</strong> pen makes junctions where a road meets or crosses another at the same level. A road that meets nothing at its level (a flyover over everything, a lone road) is a road of its own: traffic enters at its ends and runs through with almost no delay. Old files from the separate Draw roads mode are converted to junctions once when opened.</li>
         <li>Treat differences between designs as more reliable than absolute numbers. This is not a substitute for a traffic engineering study.</li>
       </ul>
     </details>

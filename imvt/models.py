@@ -420,6 +420,10 @@ class LatLon(BaseModel):
 # --------------------------------------------------------------------------------------------------------------------
 
 MAX_NETWORK_JUNCTIONS = 16  # v0.14: drawn road networks (interchanges have many merge/diverge points)
+# v0.17.1: a plain road with no junction on it (a flyover passing over everything, a lone road) is modelled as a
+# 2-arm "through" pseudo-junction (``NetJunction.kind == "road"``). Those do not count toward the 16-junction cap;
+# the whole network may hold up to 24 entries.
+MAX_NETWORK_ENTRIES = 24
 
 
 class ArmRef(BaseModel):
@@ -442,6 +446,10 @@ class NetJunction(BaseModel):
     id: str = Field(min_length=1, max_length=8, description="e.g. J1")
     scenario: Scenario
     offset_s: float = Field(default=0, ge=0, le=300, description="Signal offset relative to the network clock")
+    kind: Literal["junction", "road"] = Field(
+        default="junction",
+        description='"road" = a 2-arm pseudo-junction: a road that meets nothing at its level (uncontrolled)',
+    )
 
 
 class GreenWave(BaseModel):
@@ -466,8 +474,12 @@ class Network(BaseModel):
 
     @model_validator(mode="after")
     def _check_network(self) -> Network:
-        if not 1 <= len(self.junctions) <= MAX_NETWORK_JUNCTIONS:
-            raise ValueError(f"a network has 1 to {MAX_NETWORK_JUNCTIONS} junctions")
+        real = sum(1 for j in self.junctions if j.kind != "road")
+        if not 1 <= len(self.junctions) <= MAX_NETWORK_ENTRIES or real > MAX_NETWORK_JUNCTIONS:
+            raise ValueError(
+                f"a network has 1 to {MAX_NETWORK_JUNCTIONS} junctions "
+                f"(plus roads without junctions, {MAX_NETWORK_ENTRIES} in all)"
+            )
         jids = [j.id for j in self.junctions]
         if len(set(jids)) != len(jids):
             raise ValueError("junction ids must be unique")

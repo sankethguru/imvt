@@ -315,7 +315,7 @@ def _check_size(scenario: Scenario, label: str) -> None:
 
 def _check_network(network: Network, label: str = "network") -> None:
     """Guards: the model's junction cap, and per junction at most 12 roads, 48 movements, 40 objects."""
-    if len(network.junctions) > MAX_NETWORK_JUNCTIONS:
+    if sum(1 for j in network.junctions if j.kind != "road") > MAX_NETWORK_JUNCTIONS:
         raise HTTPException(status_code=422, detail=f"{label}: at most {MAX_NETWORK_JUNCTIONS} junctions allowed")
     for j in network.junctions:
         _check_size(j.scenario, f"{label} junction {j.id}")

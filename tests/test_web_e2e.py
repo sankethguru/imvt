@@ -732,7 +732,7 @@ def test_old_saved_state_with_both_designs_opens_in_compare(page):
 def test_new_menu_blank_replaces_and_fits(page):
     page.click("#new-btn")
     items = page.locator("#new-menu [role=menuitem]").all_inner_texts()
-    assert items == ["Pick a spot on the map", "Paste a link or coordinates", "Draw roads…", "Blank 3-arm junction",
+    assert items == ["Pick a spot on the map", "Paste a link or coordinates", "Blank 3-arm junction",
                      "Blank 4-arm junction", "Import JSON…"]
     page.screenshot(path="/tmp/v05-ui-newmenu-1280.png")
     page.click("#new-btn")

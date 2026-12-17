@@ -1,4 +1,4 @@
-# IMVT v0.17 spec: one editor (Part 1: the template editor gains pen junctions, road levels, flyovers, tracing guide)
+# IMVT v0.17 spec: one editor (Part 1: pen junctions, road levels, flyovers, tracing guide; Part 2 (v0.17.1): roads without junctions, Draw roads retired)
 
 Goal: ONE editor. The template / junction editor (proper junction boxes, stop lines, zebras, flares, road panel) gets Draw roads' freedom:
 draw roads anywhere, levels (ground / flyover / underpass), ramps, flyover decks over ground traffic, tracing guide, Levels key.
@@ -35,4 +35,23 @@ Draw roads is retired in a later step. Left-hand traffic; no real place names.
 Levels key vs `#play-btn`), `tests/test_network.py::test_approach_level_to_*`. `test_web_e2e_drawpen.py` start-in-empty-space test updated for the new rule.
 
 ## Not in Part 1
-Retiring Draw roads; ramps' climb is spread over the whole arm; one new junction needs a 92 m reach on a template-length arm (default arms are 120 m).
+Ramps' climb is spread over the whole arm; one new junction needs a 92 m reach on a template-length arm (default arms are 120 m).
+
+## Part 2 (v0.17.1): roads without junctions, old files, Draw roads retired
+- **Roads without junctions.** A road that meets nothing at its level (a flyover over everything, a lone road) is a `NetJunction` with `kind: "road"`
+  (default `"junction"`): a 2-arm pseudo-junction at the middle of the drawn line, one arm per end carrying the shape and level (`addRoadJunction` in
+  `pen-junction.js`; ids `R1..`; label "Road"; uncontrolled, no zebra). Traffic enters at the far end of each arm that has entry lanes (two-way: both ends,
+  one-way: the start) and runs through. Browser sim, analytic engine and SUMO export treat it as a normal 2-arm junction. Analytic: a scenario with exactly two
+  main roads runs continuously (capacity = lanes x 1800 PCU/h, overflow delay only), so the delay is ~0.
+- **Caps.** At most 16 real junctions (`MAX_NETWORK_JUNCTIONS`, `NE.MAX_JUNCTIONS`) plus roads; 24 entries in all (`MAX_NETWORK_ENTRIES`, `NE.MAX_ENTRIES`).
+  `NE.isRoadJ`, `NE.realJunctions`, `NE.isMulti` (a network of one road still runs as a network).
+- **Pen.** `planPenNetwork`: no same-level meeting and no start snap -> a road (`kind: "road"`); a stroke from empty space onto a free road end is drawn in reverse from that end.
+  A road must be >= 104 m long (two 40 m arms + stop lines).
+- **UI.** Roads have no junction chip, ring or queue badges; a transparent line along the road selects it (no tool active); the junction picker lists real junctions only;
+  "Delete road" removes the whole road; levels / decks / vehicles use the existing level code.
+- **Old files.** A top-level `drawing` in a saved session or imported JSON is compiled once (`roadnet/convert.js convertDrawing`: `compileDrawing` + lone roads) into a
+  Network of template junctions and roads, installed in the junction editor, the `drawing` is dropped, and the toast "Converted your drawn roads to the junction editor" shows once.
+  Stored inflows / turn percentages carry over where keys match. Files without `drawing` load unchanged.
+- **Retired.** "Draw roads..." (New menu, start screen), `roadnet-editor/`, its CSS and `state.drawing`. `roadnet/*` stays (compile, smoothing, levels, kerb offset);
+  `draw-roads.js` is the canvas drawing code shared by the sim layers.
+- **Tests.** `web-tests/roads-v1701.test.mjs`, `tests/test_web_e2e_roads_v1701.py`, `tests/test_network.py::test_road_*`.

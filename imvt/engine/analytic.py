@@ -969,6 +969,19 @@ def evaluate(
             cap *= mv.f_obj * mv.cap_scale
             mv.extra.update(app_cap=cap, entry_lanes=n, v_c=v_c)
         _finish_unsignalized(main, totals, t_h)
+    elif sum(1 for a in scenario.approaches if a.role != "service") == 2:
+        # v0.17.1: two roads meeting end to end (a bend, or a road without a junction on it) never cross: traffic
+        # runs through continuously. Capacity is the roads' flow capacity; the only delay is overflow beyond it.
+        for mv in main:
+            cap = GS_CAPACITY_PER_LANE * mv.approach.lanes * mv.f_obj * mv.cap_scale
+            mv.extra.update(app_cap=cap, entry_lanes=mv.approach.lanes, v_c=0.0)
+            total = totals[mv.from_id]
+            mv.c = cap * (mv.v_pcu / total if total > 0 else 1.0)
+            mv.lane_share = mv.approach.lanes * (mv.v_pcu / total if total > 0 else 1.0)
+            if mv.v_veh <= 0:
+                continue
+            mv.x = total / cap if cap > 1e-9 else math.inf
+            mv.delay = _overflow_delay_s(mv.x, cap, t_h) if cap > 1e-9 else DELAY_CAP_S
     else:  # uncontrolled
         warnings.append(
             "uncontrolled junction uses a crude gap-acceptance approximation; treat results as indicative only"
